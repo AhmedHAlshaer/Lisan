@@ -1,0 +1,150 @@
+"""Produce an offline English dialogue draft from the prepared WAV."""
+
+import argparse
+import json
+import math
+import wave
+from pathlib import Path
+
+SAMPLE_RATE = 16_000
+WHISPER = "openai/whisper-small.en"
+WHISPER_REVISION = "e8727524f962ee844a7319d92be39ac1bd25655a"
+NEMOTRON = "nvidia/Nemotron-3-Diarization"
+NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
+
+
+def make_draft(words, speakers, spans, overlaps, duration):
+    """Align word times to speakers, then reconcile short boundary fragments."""
+    timed_words = []
+    for word in words:
+        text = word["text"].strip()
+        start, end = word["timestamp"]
+        if start is None or end is None or not all(map(math.isfinite, (start, end))):
+            raise ValueError("Whisper returned a word without valid timing.")
+        start = max(0, min(duration, start))
+        end = max(start, min(duration, end))
+        if start == end or not text:
+            continue
+
+        coverage = {}
+        for left, right, speaker in spans:
+            seconds = min(end, right) - max(start, left)
+            if seconds > 0:
+                coverage[speaker] = coverage.get(speaker, 0) + seconds
+        speaker = max(coverage, key=coverage.get) if coverage else None
+        if speaker is not None and coverage[speaker] < (end - start) / 2:
+            speaker = None
+        overlap = any(min(end, right) - max(start, left) >= 0.02 for left, right in overlaps)
+        timed_words.append((start, end, text, speaker, overlap, coverage))
+
+    turns = []
+    for index, (start, end, text, speaker, overlap, coverage) in enumerate(timed_words):
+        suggested = False
+        if speaker is None and not overlap and end - start <= 2:
+            candidates = set()
+            for neighbor in (index - 1, index + 1):
+                if not 0 <= neighbor < len(timed_words):
+                    continue
+                left, right, neighbor_text, label, neighbor_overlap, _ = timed_words[neighbor]
+                if label is None or neighbor_overlap or coverage.keys() - {label}:
+                    continue
+                if neighbor < index:
+                    gap = start - right
+                    first, second = neighbor_text, text
+                else:
+                    gap = left - end
+                    first, second = text, neighbor_text
+                if (abs(gap) <= (0.12 if coverage else 0.04)
+                        and not first.rstrip('”"’\')]}').endswith((".", "?", "!"))
+                        and second[0].islower()):
+                    candidates.add(label)
+            if len(candidates) == 1:
+                speaker = candidates.pop()
+                suggested = True
+        previous = turns[-1] if turns else None
+        if (previous and previous["speakerId"] == speaker and previous["overlap"] == overlap
+                and start - previous["end"] <= 0.65 and end - previous["start"] <= 8):
+            previous["text"] += " " + text
+            previous["end"] = max(previous["end"], end)
+            previous["speakerSuggested"] |= suggested
+        else:
+            turns.append({
+                "id": f"turn-{len(turns) + 1}", "start": start, "end": end,
+                "text": text, "speakerId": speaker, "overlap": overlap,
+                "speakerSuggested": suggested,
+            })
+    return {"version": 1, "speakers": speakers, "turns": turns}
+
+
+def analyze(path, cache):
+    import numpy as np
+    import torch
+    from transformers import (
+        AutoModelForAudioFrameClassification, AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline,
+    )
+
+    torch.set_num_threads(3)
+    with wave.open(str(path)) as audio:
+        if (audio.getnchannels(), audio.getframerate(), audio.getsampwidth()) != (1, SAMPLE_RATE, 2):
+            raise ValueError("Analysis audio must be mono 16 kHz PCM.")
+        samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
+    waveform = samples.astype(np.float32) / 32768
+    duration = len(waveform) / SAMPLE_RATE
+
+    settings = {"cache_dir": cache, "local_files_only": True}
+    processor = AutoProcessor.from_pretrained(WHISPER, revision=WHISPER_REVISION, **settings)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        WHISPER, revision=WHISPER_REVISION, use_safetensors=True, attn_implementation="eager", **settings,
+    )
+    recognize = pipeline(
+        "automatic-speech-recognition", model=model, tokenizer=processor.tokenizer,
+        feature_extractor=processor.feature_extractor, device=-1,
+        chunk_length_s=15, stride_length_s=(2, 2),
+    )
+    result = recognize(
+        {"raw": waveform, "sampling_rate": SAMPLE_RATE}, return_timestamps="word",
+        generate_kwargs={"num_beams": 3, "no_repeat_ngram_size": 4},
+    )
+    del recognize, model, processor
+    # Overlapping ASR windows can return a few words out of order.
+    words = sorted(result["chunks"], key=lambda word: word["timestamp"][0] or 0)
+
+    processor = AutoProcessor.from_pretrained(NEMOTRON, revision=NEMOTRON_REVISION, **settings)
+    model = AutoModelForAudioFrameClassification.from_pretrained(
+        NEMOTRON, revision=NEMOTRON_REVISION, use_safetensors=True, dtype=torch.float32, **settings,
+    ).eval()
+    inputs = processor(waveform, sampling_rate=SAMPLE_RATE).to(model.device, dtype=model.dtype)
+    with torch.inference_mode():
+        logits = model(**inputs).logits
+    scores, winners = logits.max(dim=-1, keepdim=True)
+    exclusive = torch.full_like(logits, -torch.inf).scatter(-1, winners, scores)
+    segments = processor.extract_speaker_dict(exclusive, inputs.attention_mask)[0]
+
+    speakers = []
+    labels = {}
+    spans = []
+    for segment in segments:
+        number = segment["Speaker"]
+        if number not in labels:
+            label = f"speaker-{len(labels) + 1}"
+            labels[number] = label
+            speakers.append({"id": label, "name": f"Speaker {len(labels)}"})
+        spans.append((segment["Start"], segment["End"], labels[number]))
+
+    active = ((logits.sigmoid() > 0.5).sum(dim=-1) > 1) & inputs.attention_mask.bool()
+    boundaries = np.flatnonzero(np.diff(active[0].cpu().numpy(), prepend=False, append=False))
+    step = processor.feature_extractor.hop_length / SAMPLE_RATE
+    overlaps = [(start * step, end * step) for start, end in zip(boundaries[::2], boundaries[1::2])]
+    return make_draft(words, speakers, spans, overlaps, duration)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("audio", type=Path)
+    parser.add_argument("--cache", type=Path, required=True)
+    args = parser.parse_args()
+    print(json.dumps(analyze(args.audio, args.cache), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

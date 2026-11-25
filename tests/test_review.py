@@ -1,0 +1,107 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from app.server import IntakeServer
+
+
+SOURCE = "5" * 64
+DRAFT = {
+    "version": 1,
+    "speakers": [{"id": "speaker-1", "name": "Speaker 1"}],
+    "turns": [
+        {"id": "turn-1", "start": 0.75, "end": 1.23, "text": "See the pear.",
+         "speakerId": "speaker-1", "overlap": False, "speakerSuggested": False},
+        {"id": "turn-2", "start": 1.4, "end": 2.1, "text": "Look up!",
+         "speakerId": "speaker-1", "overlap": True, "speakerSuggested": True},
+    ],
+}
+
+
+class ReviewTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "uploads"
+        self.saved = self.root / "reviews"
+        self.prepare("1" * 32)
+        self.server = IntakeServer(0, self.work, None, None, None, self.saved)
+        self.addCleanup(self.server.server_close)
+        thread = Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def prepare(self, upload_id, *, initial=True):
+        working = self.work / upload_id
+        working.mkdir(parents=True)
+        (working / "sha256").write_text(SOURCE)
+        (working / "analysis.wav").touch()
+        if initial:
+            (working / "draft.json").write_text(json.dumps(DRAFT))
+
+    def post(self, upload_id, route, body=None):
+        url = f"http://127.0.0.1:{self.server.server_port}/media/{upload_id}/{route}"
+        data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
+        request = Request(url, data, {"Content-Type": "application/json"}, method="POST")
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    def test_text_and_speaker_edits_keep_original_and_reopen(self):
+        upload = "1" * 32
+        new_upload = "2" * 32
+        self.prepare(new_upload, initial=False)
+        edited = self.post(upload, "review", {"turnId": "turn-1", "text": "See the bear."})
+        self.assertEqual(edited["turns"][0]["text"], "See the bear.")
+        edited = self.post(upload, "review", {"turnId": "turn-2", "speakerId": "new"})
+        self.assertEqual(edited["turns"][1]["speakerId"], "speaker-2")
+        self.assertEqual(edited["turns"][1]["id"], "turn-2")
+        self.assertEqual((edited["turns"][1]["start"], edited["turns"][1]["end"]), (1.4, 2.1))
+        self.assertTrue(edited["turns"][1]["overlap"])
+        self.assertEqual(edited["sourceId"], SOURCE)
+        self.assertEqual(edited["originalDraft"], DRAFT)
+        self.assertEqual(self.post(new_upload, "analyze"), edited)
+
+    def test_reject_invalid_text_and_stale_or_unassigned_approval(self):
+        upload = "1" * 32
+        for edit in [
+            {"turnId": "turn-1", "text": "   "},
+            {"turnId": "turn-1", "start": 5, "text": "Hey."},
+            {"turnId": "turn-1", "speakerId": "speaker-9"},
+            b'{"turnId":"turn-1","text":"one","text":"two"}',
+        ]:
+            with self.assertRaises(HTTPError) as error:
+                self.post(upload, "review", edit)
+            self.assertEqual(error.exception.code, 400)
+        edited = self.post(upload, "review", {"turnId": "turn-1", "speakerId": None})
+        with self.assertRaises(HTTPError) as error:
+            self.post(upload, "review", {"approveRevision": edited["revision"]})
+        self.assertEqual(error.exception.code, 409)
+        fixed = self.post(upload, "review", {"turnId": "turn-1", "speakerId": "speaker-1"})
+        with self.assertRaises(HTTPError) as error:
+            self.post(upload, "review", {"approveRevision": edited["revision"]})
+        self.assertEqual(error.exception.code, 409)
+        approved = self.post(upload, "review", {"approveRevision": fixed["revision"]})
+        self.assertTrue(approved["approved"])
+        self.assertFalse(self.post(upload, "review", {"turnId": "turn-1", "text": "Hello."})["approved"])
+
+    def test_recovers_original_for_an_earlier_saved_speaker_edit(self):
+        upload = "1" * 32
+        earlier = json.loads(json.dumps(DRAFT))
+        earlier["speakers"].append({"id": "speaker-2", "name": "Speaker 2"})
+        earlier["turns"][1]["speakerId"] = "speaker-2"
+        self.saved.mkdir()
+        (self.saved / (SOURCE + ".json")).write_text(json.dumps(earlier))
+        review = self.post(upload, "analyze")
+        self.assertEqual(review["turns"], earlier["turns"])
+        self.assertEqual(review["originalDraft"], DRAFT)
+        self.assertEqual(json.loads((self.saved / (SOURCE + ".json")).read_text()), review)
+
+
+if __name__ == "__main__":
+    unittest.main()

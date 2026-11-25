@@ -1,0 +1,374 @@
+"""Loopback-only MP4 intake and preview for Language Converter."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+import wave
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, urlsplit
+
+if __package__:
+    from .review import ReviewError, apply_edit, make_review, parse_edit, read_json, save_review
+else:
+    from review import ReviewError, apply_edit, make_review, parse_edit, read_json, save_review
+
+APP_DIR = Path(__file__).resolve().parent
+MAX_UPLOAD_BYTES = 150 * 1024 * 1024
+BLOCK_BYTES = 64 * 1024
+MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
+ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
+REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
+DATA_DIR = Path.home() / "Library/Application Support/Language Converter"
+VOICE_TEST_DIR = DATA_DIR / "Voice Test"
+BYTE_RANGE = re.compile(r"bytes=(\d{0,20})-(\d{0,20})")
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/upload.js": ("upload.js", "text/javascript; charset=utf-8"),
+    "/review.js": ("review.js", "text/javascript; charset=utf-8"),
+}
+
+
+class UploadError(Exception):
+    def __init__(self, message, status=HTTPStatus.BAD_REQUEST):
+        super().__init__(message)
+        self.status = status
+
+
+def extract_audio(original, analysis, probe):
+    try:
+        metadata = json.loads(subprocess.run(
+            [probe, original], capture_output=True, check=True, timeout=20,
+        ).stdout)
+    except subprocess.TimeoutExpired as error:
+        raise UploadError("Reading this video took too long. Try another MP4.") from error
+    except (subprocess.CalledProcessError, ValueError) as error:
+        raise UploadError("This MP4 could not be read. Try exporting it again.") from error
+
+    if not metadata["hasVideo"]:
+        raise UploadError("This MP4 has no video track.")
+    if not metadata["hasAudio"]:
+        raise UploadError("This MP4 has no audio track. Choose a clip with dialogue.")
+    duration = metadata["duration"]
+    if duration is None or not 30 <= round(duration, 2) <= 60:
+        raise UploadError("Choose an MP4 between 30 and 60 seconds long.")
+
+    try:
+        subprocess.run(
+            ["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1",
+             "--mix", original, analysis],
+            capture_output=True, check=True, timeout=30,
+        )
+        with wave.open(str(analysis)) as track:
+            if (track.getnchannels(), track.getframerate(), track.getsampwidth()) != (1, 16000, 2):
+                raise wave.Error("Unexpected analysis format")
+            if track.getnframes() == 0:
+                raise wave.Error("Empty analysis audio")
+    except (subprocess.SubprocessError, OSError, wave.Error, EOFError) as error:
+        raise UploadError("The audio could not be extracted. Try exporting the clip with AAC audio.") from error
+    return round(duration, 2)
+
+
+def byte_bounds(header, size):
+    match = BYTE_RANGE.fullmatch(header)
+    if not match or not any(match.groups()):
+        raise ValueError("Unsupported byte range")
+    start, end = match.groups()
+    if not start:
+        suffix = int(end)
+        if suffix == 0:
+            raise ValueError("Empty byte range")
+        return max(0, size - suffix), size - 1
+    first = int(start)
+    last = min(int(end), size - 1) if end else size - 1
+    if first > last:
+        raise ValueError("Range outside the file")
+    return first, last
+
+
+class IntakeServer(ThreadingHTTPServer):
+    def __init__(self, port, work_dir, probe, analysis_python, model_cache, review_dir):
+        self.work_dir = work_dir
+        self.probe = probe
+        self.analysis_python = analysis_python
+        self.model_cache = model_cache
+        self.review_dir = review_dir
+        self.review_lock = Lock()
+        self.analysis_lock = Lock()
+        super().__init__(("127.0.0.1", port), IntakeHandler)
+
+
+class IntakeHandler(BaseHTTPRequestHandler):
+    timeout = 30
+
+    @property
+    def local_hosts(self):
+        port = self.server.server_port
+        return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def check_host(self):
+        if self.headers.get("Host") in self.local_hosts:
+            return True
+        self.send_error(HTTPStatus.FORBIDDEN)
+        return False
+
+    def do_GET(self):
+        if self.check_host():
+            self.serve_resource()
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def serve_resource(self):
+        route = urlsplit(self.path).path
+        if route in STATIC_FILES:
+            name, content_type = STATIC_FILES[route]
+            data = (APP_DIR / "static" / name).read_bytes()
+            self.send_content(HTTPStatus.OK, content_type, data)
+            return
+        match = MEDIA_ROUTE.fullmatch(route)
+        if match:
+            original = self.server.work_dir / match[1] / "original.mp4"
+            if original.is_file():
+                self.serve_video(original)
+                return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+    def serve_video(self, path):
+        size = path.stat().st_size
+        header = self.headers.get("Range")
+        first, last = 0, size - 1
+        if header is not None:
+            try:
+                first, last = byte_bounds(header, size)
+            except ValueError:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        self.send_response(HTTPStatus.PARTIAL_CONTENT if header else HTTPStatus.OK)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(last - first + 1))
+        if header:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with path.open("rb") as video:
+            video.seek(first)
+            remaining = last - first + 1
+            try:
+                while remaining:
+                    block = video.read(min(BLOCK_BYTES, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+            except (BrokenPipeError, ConnectionResetError):
+                # Browsers may cancel a range request when the viewer seeks.
+                pass
+
+    def do_POST(self):
+        if not self.check_host():
+            return
+        route = urlsplit(self.path)
+        origin = self.headers.get("Origin")
+        if origin is not None and origin != f"http://{self.headers.get('Host')}":
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        try:
+            match = ANALYSIS_ROUTE.fullmatch(route.path)
+            review = REVIEW_ROUTE.fullmatch(route.path)
+            if match:
+                result = self.analyze_upload(match[1])
+                status = HTTPStatus.OK
+            elif review:
+                result = self.edit_review(review[1])
+                status = HTTPStatus.OK
+            elif route.path == "/upload":
+                result = self.receive_upload(parse_qs(route.query).get("name", [""])[0])
+                status = HTTPStatus.CREATED
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+        except UploadError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except OSError:
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                "error": "The local request could not finish. Try again.",
+            })
+        else:
+            self.send_json(status, result)
+
+    def analyze_upload(self, upload_id):
+        working = self.server.work_dir / upload_id
+        audio = working / "analysis.wav"
+        cached = working / "draft.json"
+        if not audio.is_file():
+            raise UploadError("Prepare the video again before analyzing it.", HTTPStatus.NOT_FOUND)
+        saved = self.review_path(working)
+        if saved.is_file():
+            review = read_json(saved)
+            if "originalDraft" in review:
+                return review
+        if cached.is_file():
+            return self.review_from_draft(saved, read_json(cached))
+        if not self.server.analysis_lock.acquire(blocking=False):
+            raise UploadError("Another clip is being analyzed. Try again when it finishes.", HTTPStatus.CONFLICT)
+        try:
+            if cached.is_file():
+                return self.review_from_draft(saved, read_json(cached))
+            if not self.server.analysis_python.is_file() or not self.server.model_cache.is_dir():
+                raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
+                                  HTTPStatus.SERVICE_UNAVAILABLE)
+            env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
+            process = subprocess.run(
+                [self.server.analysis_python, "-B", APP_DIR / "analyze.py", audio,
+                 "--cache", self.server.model_cache],
+                capture_output=True, check=True, timeout=180, env=env,
+            )
+            result = json.loads(process.stdout)
+            temporary = working / "draft.json.tmp"
+            temporary.write_bytes(process.stdout)
+            temporary.replace(cached)
+            return self.review_from_draft(saved, result)
+        except subprocess.TimeoutExpired as error:
+            raise UploadError("Dialogue analysis timed out. Try analyzing again.",
+                              HTTPStatus.GATEWAY_TIMEOUT) from error
+        except (subprocess.CalledProcessError, ValueError) as error:
+            raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
+                              HTTPStatus.SERVICE_UNAVAILABLE) from error
+        finally:
+            self.server.analysis_lock.release()
+
+    def review_from_draft(self, saved, draft):
+        with self.server.review_lock:
+            if not saved.is_file():
+                return make_review(saved.stem, draft)
+            prior = read_json(saved)
+            if "originalDraft" in prior:
+                return prior
+            review = make_review(saved.stem, draft, edited=prior)
+            save_review(saved, review)
+            return review
+
+    def review_path(self, working):
+        if not (working / "sha256").is_file():
+            raise UploadError("Prepare the video again before reviewing it.", HTTPStatus.NOT_FOUND)
+        return self.server.review_dir / ((working / "sha256").read_text() + ".json")
+
+    def edit_review(self, upload_id):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < length <= 8192:
+                raise ValueError()
+            edit = parse_edit(self.rfile.read(length))
+        except ValueError as error:
+            raise UploadError("The review edit could not be read.") from error
+
+        working = self.server.work_dir / upload_id
+        saved = self.review_path(working)
+        with self.server.review_lock:
+            cached = working / "draft.json"
+            if saved.is_file():
+                review = read_json(saved)
+                if "originalDraft" not in review:
+                    raise UploadError("Restore the original draft before editing.", HTTPStatus.CONFLICT)
+            elif cached.is_file():
+                review = make_review(saved.stem, read_json(cached))
+            else:
+                raise UploadError("Analyze dialogue before reviewing it.", HTTPStatus.CONFLICT)
+            try:
+                apply_edit(review, edit)
+            except ReviewError as error:
+                status = HTTPStatus.CONFLICT if error.conflict else HTTPStatus.BAD_REQUEST
+                raise UploadError(str(error), status) from error
+            save_review(saved, review)
+        return review
+
+    def receive_upload(self, name):
+        if not name.lower().endswith(".mp4"):
+            raise UploadError("Choose an MP4 file.")
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+        except ValueError as error:
+            raise UploadError("The upload could not be read. Try selecting the file again.") from error
+        if remaining <= 0:
+            raise UploadError("The file is empty. Choose a different MP4.")
+        if remaining > MAX_UPLOAD_BYTES:
+            raise UploadError("Choose an MP4 under 150 MB.", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+
+        upload_id = uuid.uuid4().hex
+        digest = hashlib.sha256()
+        with tempfile.TemporaryDirectory(prefix="upload-", dir=self.server.work_dir) as staging:
+            working = Path(staging)
+            original = working / "original.mp4"
+            with original.open("wb") as stream:
+                while remaining:
+                    block = self.rfile.read(min(BLOCK_BYTES, remaining))
+                    if not block:
+                        raise UploadError("The upload was incomplete. Try again.")
+                    stream.write(block)
+                    digest.update(block)
+                    remaining -= len(block)
+            duration = extract_audio(original, working / "analysis.wav", self.server.probe)
+            (working / "sha256").write_text(digest.hexdigest())
+            saved = self.review_path(working)
+            review = read_json(saved) if saved.is_file() else None
+            working.rename(self.server.work_dir / upload_id)
+        return {
+            "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
+            "analysisUrl": f"/media/{upload_id}/analyze",
+            "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
+        }
+
+    def send_json(self, status, contents):
+        self.send_content(status, "application/json; charset=utf-8", json.dumps(contents).encode())
+
+    def send_content(self, status, content_type, data):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--analysis-python", type=Path, default=VOICE_TEST_DIR / "omnivoice-venv/bin/python")
+    parser.add_argument("--model-cache", type=Path, default=VOICE_TEST_DIR / "hf-cache/hub")
+    parser.add_argument("--review-dir", type=Path, default=DATA_DIR / "Reviews")
+    args = parser.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
+        work_dir = Path(work_dir)
+        probe = work_dir / "media-probe"
+        subprocess.run(["/usr/bin/swiftc", "-parse-as-library", APP_DIR / "media.swift",
+                        "-o", probe], check=True)
+        with IntakeServer(args.port, work_dir, probe, args.analysis_python.absolute(),
+                          args.model_cache.absolute(), args.review_dir.absolute()) as server:
+            print(f"Language Converter · http://127.0.0.1:{server.server_port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+
+
+if __name__ == "__main__":
+    main()
