@@ -1,0 +1,51 @@
+# Local Arabic voice stage
+
+Run from the repository root with the existing isolated Chatterbox runtime.
+Put inputs and results in a private local job directory.
+
+```sh
+voice_home="$HOME/Library/Application Support/Language Converter/Voice Test"
+"$voice_home/chatterbox-venv/bin/python" -B -m app.voice \
+  "$job_dir" "$job_dir/review.json" palestinian "$job_dir/adapted.json" \
+  --source-wav "$job_dir/analysis.wav"
+```
+
+`--source-wav` uses mono PCM16 audio on the source timeline. It chooses one
+reference per speaker from the longest usable turn without overlap. A dialogue
+stem on the same timeline can improve the reference. Use
+`--references "$job_dir/references.json"` with already extracted clean WAVs.
+The JSON is the v1 array of rows with `speakerId`, `start`, `end`, and
+`audioPath`. Each reference window must be inside a reviewed, non-overlapping
+turn of that speaker. Check the reference by ear if music, noise or another
+speaker may have bled into its audio.
+
+For the faster candidate, use `"$voice_home/omnivoice-venv/bin/python"` and add
+`--provider omnivoice`. Chatterbox samples on CPU. OmniVoice uses MPS when
+available and otherwise CPU. Both use the installed Lahgtna checkpoints and
+local Whisper Base. The cache defaults to `$voice_home/hf-cache` and can be
+set with `--cache`. `--checkpoint` selects a compatible local checkpoint
+directory. Keep the dialect choice consistent with the adapted manifest.
+
+The stage tries each confirmed line up to three times with the same words and
+speaker reference. It screens decoded mono PCM, word coverage, unexpected
+repetition and the ending using Arabic Whisper. Chatterbox also requires a
+natural EOS without a forced stop. OmniVoice checks that its fixed-length
+decoder filled the codec tokens. Its fixed-length check records decoder
+completion. The tests for spoken completeness are still based on ASR.
+The decoded take must also fit between the cue boundaries after rounding them
+to 48 kHz frames and accounting for the export resampler's output length.
+An overlong take triggers a retry. OmniVoice budgets for its built-in padding
+when targeting a cue. Rejected attempts are discarded whole.
+
+`voice.json` is the v1 result. `takes` preserve the reviewed cue windows and list
+the decoded WAV duration. A take can be shorter than its cue. `failures`
+record why each unsuccessful turn needs attention. Zero attempts means the
+stage needs a usable reference or spoken script before it can synthesize.
+An unresolved adapted line stays in the adaptation manifest. After resolving
+the input or choosing another provider, rerun the command. The new manifest is
+written atomically and prior audio remains available.
+
+For callers, `extract_references`, `generate_takes`, and the manifest reader
+and writer can also be imported directly. The result describes automated
+screening. Listen to the source and each accepted take to check speaker
+resemblance, emotion, continuity, dialect pronunciation and any ASR errors.

@@ -1,0 +1,231 @@
+import copy
+import struct
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+from app.voice.generate import generate_takes
+from app.voice.manifest import read_manifest, validate_references, write_manifest
+from app.voice.references import extract_references
+from tools.take_selection import StopReason
+
+
+def audio(path):
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        stream.writeframes(struct.pack("<hh", -100, 100) * 2000)
+
+
+def inputs():
+    turns = [
+        {"id": "t1", "speakerId": "a", "start": 0, "end": 2, "overlap": False},
+        {"id": "t2", "speakerId": "b", "start": 3, "end": 4, "overlap": False},
+        {"id": "t3", "speakerId": "a", "start": 5, "end": 6, "overlap": False},
+        {"id": "t4", "speakerId": "b", "start": 6, "end": 7, "overlap": False},
+    ]
+    review = {"version": 1, "sourceId": "a" * 64, "revision": 2, "approved": True, "turns": turns}
+    adapted = {
+        "version": 1, "sourceId": "a" * 64, "reviewRevision": 2, "dialect": "palestinian",
+        "lines": [dict(turn, text="بدنا نخيّم هون.", issues=[]) for turn in turns],
+    }
+    for line in adapted["lines"]:
+        line["turnId"] = line.pop("id")
+    adapted["lines"][-1]["issues"] = ["uncertain"]
+    refs = [
+        {"speakerId": "a", "start": 0, "end": 2, "audioPath": "a.wav"},
+        {"speakerId": "b", "start": 3, "end": 4, "audioPath": "b.wav"},
+    ]
+    return review, adapted, refs
+
+
+class VoiceStageTests(unittest.TestCase):
+    def test_retries_keep_script_and_speaker_and_exhaustion_stays_visible(self):
+        review, adapted, refs = inputs()
+
+        class Provider:
+            name = "test"
+            calls = []
+
+            def synthesize(self, line, reference, dialect, attempt, path):
+                self.calls.append((line["turnId"], line["text"], reference.name, dialect, attempt))
+                audio(path)
+                if line["turnId"] == "t2":
+                    return StopReason.REPETITION_GUARD
+                if line["turnId"] == "t1" and attempt == 1:
+                    return StopReason.TOKEN_LIMIT
+                return StopReason.COMPLETE
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio(root / "a.wav")
+            audio(root / "b.wav")
+            provider = Provider()
+            manifest = generate_takes(root, review, "palestinian", adapted, refs, provider,
+                                      lambda _: "بدنا نخيم هون")
+            self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1", "t3"])
+            self.assertEqual(manifest["failures"][0]["turnId"], "t2")
+            self.assertEqual(manifest["failures"][0]["attempts"], 3)
+            self.assertIn("repetition_guard", manifest["failures"][0]["reason"])
+            self.assertEqual(len(manifest["failures"]), 1)
+            self.assertEqual([(r[0], r[2], r[4]) for r in provider.calls], [
+                ("t1", "a.wav", 1), ("t1", "a.wav", 2),
+                ("t2", "b.wav", 1), ("t2", "b.wav", 2), ("t2", "b.wav", 3),
+                ("t3", "a.wav", 1),
+            ])
+            self.assertEqual({(r[1], r[3]) for r in provider.calls}, {("بدنا نخيّم هون.", "palestinian")})
+            self.assertEqual([(take["start"], take["end"], take["duration"]) for take in manifest["takes"]],
+                             [(0, 2, 0.5), (5, 6, 0.5)])
+            self.assertEqual(len(list(root.rglob("take-*.wav"))), 2)
+
+    def test_real_screening_rejects_missing_and_repeated_words(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "اليوم بدنا نروح سوا عالسوق"
+        adapted["lines"][1]["issues"] = ["uncertain"]
+        adapted["lines"][2]["issues"] = ["uncertain"]
+        heard = iter(["اليوم بدنا نروح عالسوق", "اليوم بدنا نروح سوا سوا عالسوق",
+                      "اليوم بدنا نروح سوا عالسوق"])
+
+        class Provider:
+            name = "test"
+
+            def synthesize(self, line, reference, dialect, attempt, path):
+                audio(path)
+                return StopReason.FIXED_LENGTH_COMPLETE
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio(root / "a.wav")
+            screened = []
+
+            def transcribe(path):
+                screened.append(path.name)
+                return next(heard)
+
+            result = generate_takes(root, review, "palestinian", adapted, refs, Provider(), transcribe)
+            self.assertEqual(screened, ["1-1.wav", "1-2.wav", "1-3.wav"])
+            self.assertEqual(len(result["takes"]), 1)
+            self.assertEqual(result["failures"], [])
+            self.assertIn("fixed_length_decode_complete", result["takes"][0]["checks"])
+            self.assertNotIn("natural_eos", result["takes"][0]["checks"])
+
+    def test_transcript_passing_overrun_retries_to_fit_or_reports_exhaustion(self):
+        review, adapted, refs = inputs()
+        # The rounded cue is 12001 frames. Subtracting times first would give 12000.
+        window = {"start": 0.4 / 48000, "end": 12000.6 / 48000}
+        review["turns"][0].update(window)
+        adapted["lines"][0].update(window)
+        refs[0].update(window)
+        for line in adapted["lines"][1:]:
+            line["issues"] = ["uncertain"]
+
+        class Provider:
+            name = "test"
+
+            def __init__(self, fits_on_retry):
+                self.fits_on_retry = fits_on_retry
+
+            def synthesize(self, line, reference, dialect, attempt, path):
+                # 11026 frames at 44.1 kHz round to 12001 but resample to 12002.
+                rate, frames = ((48000, 12001) if self.fits_on_retry and attempt == 2
+                                else (44100, 11026))
+                with wave.open(str(path), "wb") as stream:
+                    stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                    stream.writeframes(struct.pack("<h", attempt) * frames)
+                return StopReason.COMPLETE
+
+        for fits in (True, False):
+            with self.subTest(fits=fits), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                audio(root / "a.wav")
+                screened = []
+
+                def transcribe(path):
+                    screened.append(path.name)
+                    return "بدنا نخيم هون"
+
+                result = generate_takes(root, review, "palestinian", adapted, refs, Provider(fits), transcribe)
+                self.assertEqual(screened, ["1-1.wav", "1-2.wav"] if fits
+                                 else ["1-1.wav", "1-2.wav", "1-3.wav"])
+                if fits:
+                    take, = result["takes"]
+                    self.assertEqual((take["start"], take["end"]), (window["start"], window["end"]))
+                    self.assertEqual(take["duration"], 12001 / 48000)
+                    self.assertIn("fits_cue", take["checks"])
+                    self.assertEqual(result["failures"], [])
+                    with wave.open(str(root / take["audioPath"]), "rb") as stream:
+                        self.assertEqual(stream.readframes(12002), struct.pack("<h", 2) * 12001)
+                else:
+                    self.assertEqual(result["takes"], [])
+                    self.assertEqual(list(root.rglob("take-*.wav")), [])
+                    failure, = result["failures"]
+                    self.assertEqual((failure["turnId"], failure["speakerId"], failure["attempts"]),
+                                     ("t1", "a", 3))
+                    self.assertIn("shorter take", failure["reason"])
+
+    def test_unreadable_reference_becomes_actionable_failure_without_generation(self):
+        review, adapted, refs = inputs()
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = generate_takes(temporary, review, "palestinian", adapted, refs, None, None)
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual([(row["turnId"], row["attempts"]) for row in manifest["failures"]],
+                         [("t1", 0), ("t2", 0), ("t3", 0)])
+        self.assertIn("reference", manifest["failures"][0]["reason"])
+
+    def test_reference_extraction_uses_source_samples_and_skips_overlapping_window(self):
+        review, _, _ = inputs()
+        review["turns"][1]["overlap"] = True
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as track:
+                track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                for marker in range(1, 8):
+                    track.writeframes(struct.pack("<h", marker) * 8000)
+
+            refs = extract_references(root, source, review)
+            self.assertEqual([(r["speakerId"], r["start"], r["end"]) for r in refs],
+                             [("a", 0, 2), ("b", 6, 7)])
+            paths = validate_references(refs, review, root)
+            for speaker, first, last in (("a", 1, 2), ("b", 7, 7)):
+                with wave.open(str(paths[speaker]), "rb") as track:
+                    self.assertEqual(track.readframes(1), struct.pack("<h", first))
+                    track.setpos(track.getnframes() - 1)
+                    self.assertEqual(track.readframes(1), struct.pack("<h", last))
+            with self.assertRaisesRegex(ValueError, "clean turn"):
+                validate_references([dict(refs[0], speakerId="b")], review, root)
+
+    def test_manifest_checks_cue_identity_completeness_and_path_containment(self):
+        review, adapted, _ = inputs()
+        manifest = {key: adapted[key] for key in ("version", "sourceId", "reviewRevision", "dialect")}
+        manifest.update(takes=[dict(turnId="t1", speakerId="a", start=0, end=2,
+                                    audioPath="take.wav", duration=0.5, provider="test", checks=["decoded_pcm"])],
+                        failures=[dict(turnId=turn, speakerId=speaker, attempts=3, reason="Retry voice.")
+                                  for turn, speaker in (("t2", "b"), ("t3", "a"))])
+        with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryDirectory() as outside:
+            root = Path(temporary)
+            (root / "escape").symlink_to(outside, target_is_directory=True)
+            path = root / "manifest.json"
+            write_manifest(path, manifest, review, "palestinian", adapted, root)
+            saved = path.read_bytes()
+            self.assertEqual(read_manifest(path, review, "palestinian", adapted, root), manifest)
+            for patch, reason in [
+                ({"audioPath": "../take.wav"}, "job directory"),
+                ({"audioPath": "escape/take.wav"}, "job directory"),
+                ({"duration": float("inf")}, "duration"),
+                ({"speakerId": "b"}, "speaker"),
+                ({"end": 3}, "cue window"),
+            ]:
+                with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, reason):
+                    broken = copy.deepcopy(manifest)
+                    broken["takes"][0].update(patch)
+                    write_manifest(path, broken, review, "palestinian", adapted, root)
+                    self.fail("Bad results replaced the manifest")
+            self.assertEqual(path.read_bytes(), saved)
+            with self.assertRaisesRegex(ValueError, "missing its voice result"):
+                write_manifest(path, dict(manifest, failures=[]), review, "palestinian", adapted, root)
+            with self.assertRaisesRegex(ValueError, "different source, revision, or dialect"):
+                read_manifest(path, dict(review, revision=3), "palestinian", adapted, root)
+            path.write_bytes(saved.replace(b'"version": 1', b'"version": 1, "version": 1'))
+            with self.assertRaisesRegex(ValueError, "repeated"):
+                read_manifest(path, review, "palestinian", adapted, root)
