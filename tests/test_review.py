@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
@@ -41,7 +42,9 @@ class ReviewTest(unittest.TestCase):
         working = self.work / upload_id
         working.mkdir(parents=True)
         (working / "sha256").write_text(SOURCE)
-        (working / "analysis.wav").touch()
+        with wave.open(str(working / "analysis.wav"), "wb") as audio:
+            audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            audio.writeframes(bytes(3 * 16000 * 2))
         if initial:
             (working / "draft.json").write_text(json.dumps(DRAFT))
 
@@ -89,6 +92,61 @@ class ReviewTest(unittest.TestCase):
         approved = self.post(upload, "review", {"approveRevision": fixed["revision"]})
         self.assertTrue(approved["approved"])
         self.assertFalse(self.post(upload, "review", {"turnId": "turn-1", "text": "Hello."})["approved"])
+
+    def test_split_retime_and_reapprove_persists_both_rows(self):
+        upload = "1" * 32
+        new_upload = "2" * 32
+        self.prepare(new_upload, initial=False)
+        approved = self.post(upload, "review", {"approveRevision": 0})
+        self.assertTrue(approved["approved"])
+
+        try:
+            split = self.post(upload, "review", {"turnId": "turn-1", "splitAt": 1.0})
+        except HTTPError as error:
+            self.fail(f"Splitting within the selected turn should succeed, got HTTP {error.code}.")
+        left, right, next_turn = split["turns"]
+        self.assertEqual((left["id"], left["start"], left["end"]), ("turn-1", 0.75, 1.0))
+        self.assertEqual((right["start"], right["end"], right["text"], right["speakerId"]),
+                         (1.0, 1.23, "", None))
+        self.assertNotIn(right["id"], {"turn-1", "turn-2"})
+        self.assertEqual(next_turn, DRAFT["turns"][1])
+        self.assertEqual(split["originalDraft"], DRAFT)
+        self.assertFalse(split["approved"])
+        with self.assertRaises(HTTPError) as stale:
+            self.post(upload, "review", {"approveRevision": 0})
+        self.assertEqual(stale.exception.code, 409)
+
+        self.post(upload, "review", {"turnId": "turn-1", "text": "See."})
+        self.post(upload, "review", {"turnId": right["id"], "speakerId": "new"})
+        edited = self.post(upload, "review", {"turnId": right["id"], "start": 1.02, "end": 1.3})
+        with self.assertRaises(HTTPError) as incomplete:
+            self.post(upload, "review", {"approveRevision": edited["revision"]})
+        self.assertEqual(incomplete.exception.code, 409)
+        edited = self.post(upload, "review", {"turnId": right["id"], "text": "The pear!"})
+        final = self.post(upload, "review", {"approveRevision": edited["revision"]})
+        self.assertTrue(final["approved"])
+        second = final["turns"][1]
+        self.assertEqual((second["id"], second["start"], second["end"], second["speakerId"], second["text"]),
+                         (right["id"], 1.02, 1.3, "speaker-2", "The pear!"))
+        self.assertEqual(self.post(new_upload, "analyze"), final)
+
+    def test_timing_rejects_invalid_media_bounds_and_new_overlap_atomically(self):
+        upload = "1" * 32
+        initial = self.post(upload, "review", {"approveRevision": 0})
+        for edit in [
+            {"splitAt": 0.75},
+            {"splitAt": 1.23},
+            {"splitAt": True},
+            {"start": -0.01, "end": 1.0},
+            {"start": 1.0, "end": 1.0},
+            {"start": 0.75, "end": 1.5},
+            {"start": 0.75, "end": 3.01},
+            {"start": 0.75, "end": float("nan")},
+        ]:
+            with self.subTest(edit=edit), self.assertRaises(HTTPError) as error:
+                self.post(upload, "review", {"turnId": "turn-1", **edit})
+            self.assertEqual(error.exception.code, 400)
+        self.assertEqual(self.post(upload, "analyze"), initial)
 
     def test_recovers_original_for_an_earlier_saved_speaker_edit(self):
         upload = "1" * 32

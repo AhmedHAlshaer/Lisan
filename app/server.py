@@ -290,8 +290,16 @@ class IntakeHandler(BaseHTTPRequestHandler):
                 review = make_review(saved.stem, read_json(cached))
             else:
                 raise UploadError("Analyze dialogue before reviewing it.", HTTPStatus.CONFLICT)
+            duration = None
+            if isinstance(edit, dict) and {"start", "end"} <= edit.keys():
+                try:
+                    with wave.open(str(working / "analysis.wav"), "rb") as audio:
+                        duration = audio.getnframes() / audio.getframerate()
+                except (OSError, wave.Error, EOFError) as error:
+                    raise UploadError("Prepare the video again before editing timing.",
+                                      HTTPStatus.CONFLICT) from error
             try:
-                apply_edit(review, edit)
+                apply_edit(review, edit, duration=duration)
             except ReviewError as error:
                 status = HTTPStatus.CONFLICT if error.conflict else HTTPStatus.BAD_REQUEST
                 raise UploadError(str(error), status) from error

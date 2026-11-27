@@ -80,6 +80,22 @@ video { display: block; width: 100%; height: 100%; background: #0b0910; }
 .dialogue-turns summary { width: fit-content; cursor: pointer; }
 .dialogue-turns details p { margin: 5px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
 .dialogue-turns .save-line { width: auto; margin-top: 8px; padding-inline: 12px; }
+.turn-tools { margin-top: 10px; }
+.turn-tools button { width: auto; min-height: 36px; padding-inline: 12px; }
+.turn-timing { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 8px; }
+.turn-timing label { display: grid; gap: 4px; }
+.turn-timing input {
+  width: min(8em, 100%);
+  min-height: 36px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #17121e;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.turn-timing input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--line); padding-top: 15px; }
 .review-actions button { width: auto; }
 .review-actions p { margin: 0; }

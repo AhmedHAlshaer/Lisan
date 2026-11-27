@@ -13,6 +13,7 @@ let currentDraft = null;
 let playbackEnd = null;
 let saving = false;
 const pendingText = new Map();
+const pendingTiming = new Map();
 
 originalVideo.addEventListener("timeupdate", () => {
   if (playbackEnd !== null && originalVideo.currentTime >= playbackEnd) {
@@ -32,11 +33,80 @@ function updateApproval() {
   reviewActions.hidden = !ready;
   if (!ready) return;
   const unassigned = currentDraft.turns.filter((turn) => turn.speakerId === null).length;
-  approveButton.disabled = saving || currentDraft.approved || pendingText.size > 0 || unassigned > 0;
+  const missingText = currentDraft.turns.some((turn) => !turn.text.trim());
+  approveButton.disabled = saving || currentDraft.approved || Boolean(pendingText.size || pendingTiming.size
+    || unassigned || missingText);
   if (currentDraft.approved) approvalStatus.textContent = "Transcript approved for dubbing.";
-  else if (pendingText.size) approvalStatus.textContent = "Save your text edits before approving.";
+  else if (pendingText.size || pendingTiming.size) approvalStatus.textContent = "Save your edits before approving.";
   else if (unassigned) approvalStatus.textContent = "Assign a speaker to each line before approving.";
+  else if (missingText) approvalStatus.textContent = "Enter dialogue for each line before approving.";
   else approvalStatus.textContent = "Approve once the dialogue and speakers are correct.";
+}
+
+function timingControls(turn) {
+  const controls = document.createElement("div");
+  controls.className = "turn-tools";
+  const split = document.createElement("button");
+  split.type = "button";
+  split.textContent = "Split at playhead";
+  split.setAttribute("aria-label", `Split at playhead for dialogue at ${turn.start.toFixed(2)} seconds`);
+  split.id = turn.id + "-split";
+  split.addEventListener("click", () => {
+    if (pendingText.has(turn.id) || pendingTiming.has(turn.id)) {
+      analysisMessage("Save this line’s edits before splitting it.", true);
+      return;
+    }
+    const point = Math.round(originalVideo.currentTime * 1000) / 1000;
+    if (!(turn.start < point && point < turn.end)) {
+      analysisMessage("Move the playhead inside this dialogue turn before splitting.", true);
+      return;
+    }
+    originalVideo.pause();
+    saveReview({ turnId: turn.id, splitAt: point }, split.id, "Turn split. Correct the text and speaker for both rows.");
+  });
+  const timing = document.createElement("details");
+  timing.open = pendingTiming.has(turn.id);
+  const summary = document.createElement("summary");
+  summary.textContent = "Edit timing";
+  const form = document.createElement("form");
+  form.className = "turn-timing";
+  const fields = ["start", "end"].map((key) => {
+    const label = document.createElement("label");
+    label.textContent = key === "start" ? "Start (s)" : "End (s)";
+    const field = document.createElement("input");
+    field.id = turn.id + "-" + key;
+    field.type = "number";
+    field.required = true;
+    field.min = 0;
+    field.step = "any";
+    field.value = pendingTiming.get(turn.id)?.[key] ?? turn[key];
+    label.append(field);
+    form.append(label);
+    return field;
+  });
+  const [start, end] = fields;
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.textContent = "Save timing";
+  save.disabled = !pendingTiming.has(turn.id);
+  form.addEventListener("input", () => {
+    const changed = start.valueAsNumber !== turn.start || end.valueAsNumber !== turn.end;
+    if (changed) pendingTiming.set(turn.id, { start: start.value, end: end.value });
+    else pendingTiming.delete(turn.id);
+    save.disabled = !changed;
+    updateApproval();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    saveReview({ turnId: turn.id, start: start.valueAsNumber, end: end.valueAsNumber },
+      summary.id, "Timing saved on this Mac.");
+  });
+  summary.id = turn.id + "-timing";
+  form.append(save);
+  timing.append(summary, form);
+  controls.append(split, timing);
+  return controls;
 }
 
 function showDraft(draft, message, focusTarget) {
@@ -90,6 +160,7 @@ function showDraft(draft, message, focusTarget) {
     text.maxLength = 1000;
     text.readOnly = !canEdit;
     text.value = pendingText.get(turn.id) ?? turn.text;
+    if (!turn.text) text.placeholder = "Enter English dialogue";
     const save = document.createElement("button");
     save.type = "button";
     save.className = "save-line";
@@ -112,7 +183,7 @@ function showDraft(draft, message, focusTarget) {
       saveReview({ turnId: turn.id, text: text.value }, text.id, "Dialogue edit saved on this Mac.");
     });
     dialogue.append(speaker, caption, text);
-    const original = originals.get(turn.id);
+    const original = originals.get(turn.originalTurnId ?? turn.id);
     if (original) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");
@@ -124,6 +195,7 @@ function showDraft(draft, message, focusTarget) {
       dialogue.append(details);
     }
     dialogue.append(save);
+    if (canEdit) dialogue.append(timingControls(turn));
     row.append(seek, dialogue);
     dialogueTurns.append(row);
   }
@@ -140,7 +212,7 @@ async function saveReview(edit, focusTarget, successMessage) {
   const requested = reviewUrl;
   saving = true;
   analyzeButton.disabled = true;
-  for (const control of dialogueTurns.querySelectorAll("select, textarea, .save-line")) control.disabled = true;
+  for (const control of dialogueTurns.querySelectorAll("select, textarea, input, button")) control.disabled = true;
   updateApproval();
   analysisMessage("Saving review…");
   let message = successMessage;
@@ -157,6 +229,11 @@ async function saveReview(edit, focusTarget, successMessage) {
       failed = true;
     } else if (requested === reviewUrl) {
       if ("text" in edit) pendingText.delete(edit.turnId);
+      if ("start" in edit) pendingTiming.delete(edit.turnId);
+      if ("splitAt" in edit) {
+        const left = saved.turns.findIndex((turn) => turn.id === edit.turnId);
+        focusTarget = saved.turns[left + 1].id + "-text";
+      }
       currentDraft = saved;
     }
   } catch {
@@ -184,6 +261,7 @@ document.addEventListener("video-prepared", (event) => {
   currentDraft = event.detail.savedReview;
   saving = false;
   pendingText.clear();
+  pendingTiming.clear();
   playbackEnd = null;
   dialogueTurns.replaceChildren();
   draftSection.hidden = false;

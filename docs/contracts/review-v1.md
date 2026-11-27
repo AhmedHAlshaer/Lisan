@@ -11,7 +11,7 @@ analysis WAV live in the server's temporary upload directory.
 | --- | --- |
 | `version` | Integer `1` |
 | `sourceId` | 64-character lowercase SHA-256 hex string |
-| `revision` | Nonnegative integer, incremented by each saved dialogue or speaker edit |
+| `revision` | Nonnegative integer, incremented by each saved dialogue, speaker, split or timing edit |
 | `approved` | Boolean, initially false and cleared by each edit |
 | `speakers` | Array of `{id, name}` with unique string IDs scoped to this source |
 | `turns` | Array of reviewed turns in source order |
@@ -23,14 +23,17 @@ A turn contains the following fields.
 | --- | --- |
 | `id` | Stable string, unique within the source |
 | `start`, `end` | Seconds from clip start, with `0 <= start < end` within the analysis timeline |
-| `text` | English dialogue. Edits are trimmed and limited to 1,000 characters |
+| `text` | English dialogue. Edits are trimmed and limited to 1,000 characters. A new split row is blank until edited |
 | `speakerId` | A speaker ID from the containing snapshot, or null when unassigned |
 | `overlap` | Boolean flag for detected simultaneous speech |
 | `speakerSuggested` | Boolean flag for an inferred boundary assignment. A manual assignment clears it |
+| `originalTurnId` | Optional original draft turn ID on a new split row |
 
 Text and speaker edits keep the turn's ID, time bounds, and overlap flag.
-Adding a speaker creates a stable new ID. The editor exposes the original
-wording and label for each turn. Reviews saved by the earlier speaker-only
+Splitting keeps the left ID and inserts a new stable right ID. Both halves keep
+the original overlap flag. Retiming preserves row order and rejects overlap
+with a neighboring row. Adding a speaker creates a stable new ID. The editor
+exposes the original wording and label for each turn. Reviews saved by the earlier speaker-only
 prototype keep their edits. Restoring their missing draft runs the local models
 on the same source and stores that analysis alongside the existing turns.
 
@@ -47,7 +50,9 @@ reviews. `POST` to `reviewUrl` accepts one JSON action and returns the updated r
 
 - `{"turnId":"turn-1","text":"See the bear."}` saves the English dialogue.
 - `{"turnId":"turn-1","speakerId":"speaker-2"}` assigns a speaker. Use `null` to clear it or `"new"` to create and assign a speaker.
-- `{"approveRevision":2}` approves exactly that revision, provided the transcript has at least one turn and every turn has a speaker.
+- `{"turnId":"turn-1","splitAt":1.2}` splits strictly inside the turn at the specified time in seconds. The left row keeps its text and speaker. Fill in the new row's text and speaker before reapproval.
+- `{"turnId":"turn-1","start":0.75,"end":1.2}` saves new bounds in seconds on the uploaded analysis timeline.
+- `{"approveRevision":2}` approves exactly that revision, provided the transcript has at least one turn and every turn has dialogue and a speaker.
 
 Invalid actions return HTTP 400 and a JSON `error`. Conflicts such as stale
 approval or missing original draft return HTTP 409. Successful writes replace

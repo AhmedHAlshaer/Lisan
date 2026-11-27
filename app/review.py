@@ -1,9 +1,10 @@
-"""Versioned transcript reviews. Turn identity and timing belong to the draft."""
+"""Versioned transcript reviews with an immutable original draft."""
 
 import copy
 import json
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 
 class ReviewError(ValueError):
@@ -23,7 +24,33 @@ def make_review(source_id, original, edited=None):
     }
 
 
-def apply_edit(review, edit):
+def timing_edit(review, index, edit, duration):
+    turns = review["turns"]
+    turn = turns[index]
+    if "splitAt" in edit:
+        point = edit["splitAt"]
+        if type(point) not in (int, float) or not turn["start"] < point < turn["end"]:
+            raise ReviewError("Move the playhead inside this dialogue turn before splitting.")
+        right = {
+            **turn, "id": f"turn-{uuid4().hex}", "start": point, "text": "",
+            "speakerId": None, "speakerSuggested": False,
+            "originalTurnId": turn.get("originalTurnId", turn["id"]),
+        }
+        turn["end"] = point
+        turns.insert(index + 1, right)
+        return
+
+    start, end = edit["start"], edit["end"]
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or duration is None or not 0 <= start < end <= duration):
+        raise ReviewError("Enter a start and end within the clip, with the start before the end.")
+    if (index > 0 and start < turns[index - 1]["end"]
+            or index + 1 < len(turns) and end > turns[index + 1]["start"]):
+        raise ReviewError("Adjust the timing so it does not overlap a neighboring turn.")
+    turn.update(start=start, end=end)
+
+
+def apply_edit(review, edit, *, duration=None):
     if not isinstance(edit, dict):
         raise ReviewError("The review edit could not be read.")
     if set(edit) == {"approveRevision"} and type(edit["approveRevision"]) is int:
@@ -31,21 +58,26 @@ def apply_edit(review, edit):
             raise ReviewError("The review changed. Upload the same clip again before approving.", conflict=True)
         if not review["turns"] or any(turn["speakerId"] is None for turn in review["turns"]):
             raise ReviewError("Assign a speaker to every line before approving.", conflict=True)
+        if any(not turn["text"].strip() for turn in review["turns"]):
+            raise ReviewError("Enter dialogue for every line before approving.", conflict=True)
         review["approved"] = True
         return
 
     fields = set(edit) - {"turnId"}
-    if fields not in ({"text"}, {"speakerId"}) or not isinstance(edit.get("turnId"), str):
-        raise ReviewError("Choose a line and edit its text or speaker.")
-    turn = next((turn for turn in review["turns"] if turn["id"] == edit["turnId"]), None)
-    if turn is None:
+    if (fields not in ({"text"}, {"speakerId"}, {"start", "end"}, {"splitAt"})
+            or not isinstance(edit.get("turnId"), str)):
+        raise ReviewError("Choose a line and edit its text, speaker or timing, or split it.")
+    index = next((index for index, turn in enumerate(review["turns"])
+                  if turn["id"] == edit["turnId"]), None)
+    if index is None:
         raise ReviewError("That dialogue turn does not exist.")
+    turn = review["turns"][index]
     if "text" in fields:
         text = edit["text"]
         if not isinstance(text, str) or not text.strip() or len(text.strip()) > 1000:
             raise ReviewError("Enter 1 to 1,000 characters of dialogue.")
         turn["text"] = text.strip()
-    else:
+    elif "speakerId" in fields:
         speaker_id = edit["speakerId"]
         if speaker_id == "new":
             number = len(review["speakers"]) + 1
@@ -55,6 +87,8 @@ def apply_edit(review, edit):
             raise ReviewError("Choose a speaker from the list.")
         turn["speakerId"] = speaker_id
         turn["speakerSuggested"] = False
+    else:
+        timing_edit(review, index, edit, duration)
     review["approved"] = False
     review["revision"] += 1
 
