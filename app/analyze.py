@@ -7,6 +7,9 @@ import wave
 from pathlib import Path
 
 SAMPLE_RATE = 16_000
+SPEECH_PAD = 0.2
+ZERO_WORD = 0.01
+MIN_CUE = 0.05
 WHISPER = "openai/whisper-small.en"
 WHISPER_REVISION = "e8727524f962ee844a7319d92be39ac1bd25655a"
 NEMOTRON = "nvidia/Nemotron-3-Diarization"
@@ -23,29 +26,43 @@ def make_draft(words, speakers, spans, overlaps, duration):
             raise ValueError("Whisper returned a word without valid timing.")
         start = max(0, min(duration, start))
         end = max(start, min(duration, end))
-        if start == end or not text:
+        if not text:
             continue
+        if start == end:
+            # Whisper can give a short word no duration; keep it as a brief word at that time.
+            start, end = max(0, end - ZERO_WORD), min(duration, start + ZERO_WORD)
 
         coverage = {}
+        heard = []
         for left, right, speaker in spans:
             seconds = min(end, right) - max(start, left)
             if seconds > 0:
                 coverage[speaker] = coverage.get(speaker, 0) + seconds
+                heard.append((left, right))
+        cue = (start, end)
+        if heard:
+            # Trim a word Whisper stretched across silence to the speech around it.
+            # The cue uses the trimmed time; joining rules keep Whisper's own spacing.
+            cue = (max(start, min(left for left, _ in heard) - SPEECH_PAD),
+                   min(end, max(right for _, right in heard) + SPEECH_PAD))
         speaker = max(coverage, key=coverage.get) if coverage else None
-        if speaker is not None and coverage[speaker] < (end - start) / 2:
+        # Whisper can stretch a word across silence; only competing speech makes it ambiguous.
+        if speaker is not None and coverage[speaker] <= sum(coverage.values()) / 2:
             speaker = None
         overlap = any(min(end, right) - max(start, left) >= 0.02 for left, right in overlaps)
-        timed_words.append((start, end, text, speaker, overlap, coverage))
+        timed_words.append((start, end, text, speaker, overlap, coverage, cue, bool(heard)))
 
     turns = []
-    for index, (start, end, text, speaker, overlap, coverage) in enumerate(timed_words):
+    previous_end = previous_cue_end = 0
+    previous_heard = False
+    for index, (start, end, text, speaker, overlap, coverage, cue, heard) in enumerate(timed_words):
         suggested = False
-        if speaker is None and not overlap and end - start <= 2:
+        if speaker is None and not overlap:
             candidates = set()
             for neighbor in (index - 1, index + 1):
                 if not 0 <= neighbor < len(timed_words):
                     continue
-                left, right, neighbor_text, label, neighbor_overlap, _ = timed_words[neighbor]
+                left, right, neighbor_text, label, neighbor_overlap, _, _, _ = timed_words[neighbor]
                 if label is None or neighbor_overlap or coverage.keys() - {label}:
                     continue
                 if neighbor < index:
@@ -62,17 +79,27 @@ def make_draft(words, speakers, spans, overlaps, duration):
                 speaker = candidates.pop()
                 suggested = True
         previous = turns[-1] if turns else None
+        # Two words with diarized speech are as far apart as that speech; a stretched
+        # timestamp must not join lines across a music break.
+        gap = cue[0] - previous_cue_end if heard and previous_heard else start - previous_end
         if (previous and previous["speakerId"] == speaker and previous["overlap"] == overlap
-                and start - previous["end"] <= 0.65 and end - previous["start"] <= 8):
+                and gap <= 0.65 and cue[1] - previous["start"] <= 8):
             previous["text"] += " " + text
-            previous["end"] = max(previous["end"], end)
+            previous["end"] = max(previous["end"], cue[1])
             previous["speakerSuggested"] |= suggested
         else:
+            begin, finish = cue
+            if previous and begin < previous["end"]:
+                # Nested word estimates at a handoff: share the boundary so both cues stay positive.
+                begin = max(previous["start"] + MIN_CUE, min(previous["end"], (begin + previous["end"]) / 2))
+                previous["end"] = begin
+                finish = max(finish, begin + MIN_CUE)
             turns.append({
-                "id": f"turn-{len(turns) + 1}", "start": start, "end": end,
+                "id": f"turn-{len(turns) + 1}", "start": begin, "end": finish,
                 "text": text, "speakerId": speaker, "overlap": overlap,
                 "speakerSuggested": suggested,
             })
+        previous_end, previous_cue_end, previous_heard = end, cue[1], heard
     return {"version": 1, "speakers": speakers, "turns": turns}
 
 
@@ -99,11 +126,12 @@ def analyze(path, cache):
     recognize = pipeline(
         "automatic-speech-recognition", model=model, tokenizer=processor.tokenizer,
         feature_extractor=processor.feature_extractor, device=-1,
-        chunk_length_s=15, stride_length_s=(2, 2),
+        chunk_length_s=30, stride_length_s=(5, 5),
     )
     result = recognize(
         {"raw": waveform, "sampling_rate": SAMPLE_RATE}, return_timestamps="word",
-        generate_kwargs={"num_beams": 3, "no_repeat_ngram_size": 4},
+        # Pin the decoder the seam comparison measured (the runtime's own default).
+        generate_kwargs={"num_beams": 5, "do_sample": False},
     )
     del recognize, model, processor
     # Overlapping ASR windows can return a few words out of order.
