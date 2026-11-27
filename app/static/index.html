@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Language Converter</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/dub.css">
   <script src="/upload.js" defer></script>
   <script src="/review.js" defer></script>
+  <script src="/dub.js" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -37,13 +39,20 @@
           <h2 id="preview-title">Original preview</h2>
           <span id="duration" class="duration" hidden></span>
         </div>
+        <div id="dub-preview-controls" class="dub-preview-controls" role="group" aria-label="Preview audio" hidden>
+          <button id="dub-english" type="button" aria-pressed="true">English</button>
+          <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
+          <a id="dub-download" download>Download MP4</a>
+        </div>
         <div class="player">
           <div id="empty-preview" class="empty-preview">
             <span class="play-symbol" aria-hidden="true"></span>
             <p>Upload a video to preview it here.</p>
           </div>
           <video id="preview-video" controls playsinline preload="metadata" aria-label="Original video" hidden></video>
+          <video id="dub-video" controls playsinline preload="metadata" aria-label="Arabic dub" hidden></video>
         </div>
+        <p id="dub-playback-error" class="message error" role="status" hidden></p>
         <p id="preview-name" class="preview-name" hidden></p>
         <p id="playback-error" class="message error" role="status" hidden></p>
       </section>
@@ -59,6 +68,20 @@
         <p id="approval-status" class="message" tabindex="-1"></p>
         <button type="button" id="approve-button">Approve transcript</button>
       </div>
+    </section>
+    <section class="card dub-studio" id="dub-studio" aria-labelledby="dub-title" hidden>
+      <h2 id="dub-title">Create an Arabic dub</h2>
+      <div class="dub-actions">
+        <label for="dub-dialect">Arabic dialect</label>
+        <select id="dub-dialect">
+          <option value="palestinian">Palestinian Arabic</option>
+          <option value="egyptian">Egyptian Arabic</option>
+          <option value="saudi">Saudi Arabic</option>
+        </select>
+        <button id="dub-generate" type="button">Adapt dialogue</button>
+      </div>
+      <p class="message" id="dub-status" role="status" tabindex="-1"></p>
+      <ol class="dub-lines" id="dub-lines"></ol>
     </section>
   </main>
 </body>

@@ -1,0 +1,23 @@
+.dub-studio { margin-top: 20px; }
+.dub-actions, .dub-preview-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.dub-actions { margin: 14px 0; }
+.dub-actions select, .dub-lines textarea {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: inherit;
+  font: inherit;
+}
+.dub-actions button, .dub-preview-controls button, .dub-lines button { width: auto; }
+.dub-preview-controls { margin-bottom: 12px; }
+.dub-preview-controls button[aria-pressed="false"] { background: #382c42; color: inherit; }
+.dub-preview-controls a { color: var(--accent); }
+.dub-preview-controls a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.dub-lines { display: grid; gap: 12px; list-style: none; margin: 0; padding: 0; }
+.dub-lines li { border-top: 1px solid var(--line); padding-top: 12px; }
+.dub-lines p { margin: 0 0 8px; overflow-wrap: anywhere; }
+.dub-lines form { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px; }
+.dub-lines textarea { flex: 1 1 14rem; resize: vertical; }
+#dub-status { overflow-wrap: anywhere; }

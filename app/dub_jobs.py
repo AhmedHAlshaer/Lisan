@@ -1,0 +1,312 @@
+"""Run and track local dub stages for an immutable approved transcript."""
+
+import json
+import logging
+import math
+import os
+import subprocess
+import uuid
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+
+from app.dialect.adapt import adapt, review_line
+from app.dialect.local import translate
+from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
+from app.review import read_json, save_review
+
+
+class DubError(Exception):
+    def __init__(self, message, status=HTTPStatus.BAD_REQUEST):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class LocalStages:
+    voice_python: Path
+    voice_provider: str
+    export_python: Path
+    separator_model: Path | None
+
+    def adapt(self, review, dialect):
+        return adapt(review, dialect, translate)
+
+    def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
+        try:
+            from app.voice import manifest
+        except ImportError as error:
+            raise ValueError("The local voice stage is unavailable in this checkout.") from error
+
+        confirmed = manifest.confirmed_lines(adapted, review, dialect)
+        checkpoint = job / "screened.json"
+        reusable = {}
+        try:
+            prior = manifest.read_json(checkpoint)
+            if not isinstance(prior, dict) or set(prior) != {"adapted", "voice"}:
+                raise ValueError("Invalid screened voice checkpoint.")
+            previous = manifest.confirmed_lines(prior["adapted"], review, dialect)
+            voice = manifest.validate_manifest(prior["voice"], review, dialect, prior["adapted"], job)
+        except (FileNotFoundError, ValueError):
+            pass
+        else:
+            for take in voice["takes"]:
+                turn_id = take["turnId"]
+                if (turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
+                        and manifest.job_path(job, take["audioPath"]).is_file()):
+                    reusable[turn_id] = take
+
+        fresh = {"takes": [], "failures": []}
+        if confirmed.keys() - reusable.keys():
+            # The voice CLI renders confirmed rows only. Keep the full timeline
+            # for reference selection and withhold already screened rows in this input.
+            pending = {**adapted, "lines": [
+                {**line, "issues": ["uncertain"]} if line["turnId"] in reusable else line
+                for line in adapted["lines"]
+            ]}
+            with TemporaryDirectory(prefix="screening-", dir=job) as work:
+                adaptation = Path(work) / "adapted.json"
+                output = Path(work) / "voice.json"
+                write_manifest(adaptation, pending, review, dialect)
+                self.run(self.voice_python, "voice", job, job / "review.json", dialect, adaptation,
+                         "--source-wav", wav, "--provider", self.voice_provider,
+                         "--output", str(output.relative_to(job)), timeout=3600)
+                fresh = manifest.read_manifest(output, review, dialect, pending, job)
+
+        takes = {**reusable, **{take["turnId"]: take for take in fresh["takes"]}}
+        combined = {**source_identity(review, dialect),
+                    "takes": [takes[turn_id] for turn_id in confirmed if turn_id in takes],
+                    "failures": fresh["failures"]}
+        manifest.validate_manifest(combined, review, dialect, adapted, job)
+        for take in combined["takes"]:
+            if not manifest.job_path(job, take["audioPath"]).is_file():
+                raise ValueError(f"Audio for {take['turnId']} is unavailable. Retry voice generation.")
+        save_review(checkpoint, {"adapted": adapted, "voice": combined})
+        manifest.write_manifest(job / "voice.json", combined, review, dialect, adapted, job)
+        return combined
+
+    def export(self, job, original, review, dialect, voice):
+        try:
+            from app.export.manifest import validate_manifest as validate_export
+        except ImportError as error:
+            raise ValueError("The local export stage is unavailable in this checkout.") from error
+        if self.separator_model is None or not self.separator_model.is_file():
+            raise ValueError("Set --separator-model to the installed voice-separation ONNX model and try again.")
+        output = self.run(self.export_python, "export", original, job / "review.json",
+                          job / "voice.json", dialect, job, "--separator-model",
+                          self.separator_model, timeout=900)
+        return validate_export(json.loads(output), review, dialect, job)
+
+    @staticmethod
+    def run(python, stage, *args, timeout):
+        if not python.is_file():
+            raise ValueError(f"Set --{stage}-python to the installed local {stage} runtime and try again.")
+        env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+        try:
+            result = subprocess.run([python, "-B", "-m", f"app.{stage}", *args],
+                                    cwd=Path(__file__).resolve().parents[1],
+                                    env=env, capture_output=True, text=True, timeout=timeout, check=True)
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(f"Local {stage} timed out. Check the installed runtime and try again.") from error
+        except subprocess.CalledProcessError as error:
+            detail = error.stderr.strip().splitlines()
+            raise ValueError(f"Local {stage} failed. " + (detail[-1] if detail else
+                             "Check the installed runtime and model and try again.")) from error
+        return result.stdout
+
+
+@dataclass
+class DubJob:
+    upload: Path
+    directory: Path
+    url: str
+    review: dict
+    dialect: str
+    stage: str = "adapting"
+    adapted: dict | None = None
+    invalidated: set[str] = field(default_factory=set)
+    video: Path | None = None
+    error: str | None = None
+
+    def snapshot(self):
+        result = {"statusUrl": self.url, "stage": self.stage,
+                  "dialect": self.dialect, "reviewRevision": self.review["revision"]}
+        if self.stage in {"review", "failed"} and self.adapted is not None:
+            result["lines"] = self.adapted["lines"]
+        if self.stage == "done":
+            result.update(videoUrl=self.url + "/preview", downloadUrl=self.url + "/download")
+        if self.error:
+            result["error"] = self.error
+        return result
+
+
+class DubJobs:
+    def __init__(self, work_dir, review_dir, stages):
+        self.work_dir = work_dir
+        self.review_dir = review_dir
+        self.stages = stages
+        self.lock = Lock()
+        self.jobs = {}
+        self.by_revision = {}
+        self.running = False
+
+    def approved_review(self, upload):
+        try:
+            source = (upload / "sha256").read_text()
+            review = read_json(self.review_dir / (source + ".json"))
+        except FileNotFoundError as error:
+            raise DubError("Approve the saved transcript before generating a dub.", HTTPStatus.CONFLICT) from error
+        if review.get("approved") is not True or review.get("sourceId") != source or not review.get("originalDraft"):
+            raise DubError("Approve the saved transcript before generating a dub.", HTTPStatus.CONFLICT)
+        return review
+
+    def start(self, upload_id, data):
+        if (set(data) != {"dialect", "reviewRevision"} or data["dialect"] not in DIALECTS
+                or type(data["reviewRevision"]) is not int or data["reviewRevision"] < 0):
+            raise DubError("Choose an Arabic dialect and an approved transcript revision.")
+        with self.lock:
+            upload = self.work_dir / upload_id
+            review = self.approved_review(upload)
+            revision, dialect = data["reviewRevision"], data["dialect"]
+            if review["revision"] != revision:
+                raise DubError("The transcript changed. Reopen the source and approve it again.", HTTPStatus.CONFLICT)
+            key = (upload_id, revision, dialect)
+            if key in self.by_revision:
+                return self.by_revision[key].snapshot()
+            self.check_idle()
+            previous_end = 0
+            for turn in review["turns"]:
+                if turn["overlap"] or turn["start"] < previous_end:
+                    raise DubError(f"Dialogue overlaps at {turn['id']} ({turn['start']:.2f} s). "
+                                   "Choose a clip with speakers who take turns.", HTTPStatus.CONFLICT)
+                previous_end = turn["end"]
+            job_id = uuid.uuid4().hex
+            directory = upload / job_id
+            directory.mkdir(mode=0o700)
+            save_review(directory / "review.json", review)
+            job = DubJob(upload, directory, f"/media/{upload_id}/dub/{job_id}", review, dialect)
+            self.jobs[upload_id, job_id] = job
+            self.by_revision[key] = job
+            self.launch(job, "adapting")
+            return job.snapshot()
+
+    def current(self, job):
+        return self.approved_review(job.upload) == job.review
+
+    def lookup(self, upload_id, job_id):
+        job = self.jobs.get((upload_id, job_id))
+        try:
+            if job is not None and self.current(job):
+                return job
+        except DubError:
+            pass
+        raise DubError("This dub belongs to a different or outdated review. Generate a new dub.", HTTPStatus.NOT_FOUND)
+
+    def get(self, upload_id, job_id, *, video=False):
+        with self.lock:
+            job = self.lookup(upload_id, job_id)
+            if video:
+                if job.stage != "done":
+                    raise DubError("No finished dub is available.", HTTPStatus.NOT_FOUND)
+                return job.video
+            return job.snapshot()
+
+    def update(self, upload_id, job_id, data):
+        with self.lock:
+            job = self.lookup(upload_id, job_id)
+            editable = job.stage in {"review", "failed"}
+            if data:
+                if (set(data) != {"turnId", "text"} or not isinstance(data["turnId"], str)
+                        or not isinstance(data["text"], str) or not 0 < len(data["text"].strip()) <= 1000):
+                    raise DubError("Choose a line and enter 1 to 1,000 characters of Arabic dialogue.")
+                if not editable or job.adapted is None:
+                    raise DubError("The Arabic wording cannot be changed during this stage.", HTTPStatus.CONFLICT)
+                try:
+                    updated = review_line(job.adapted, job.review, data["turnId"], data["text"])
+                    if updated != job.adapted:
+                        job.invalidated.add(data["turnId"])
+                    job.adapted = updated
+                except ValueError as error:
+                    raise DubError(str(error)) from error
+                return HTTPStatus.OK, job.snapshot()
+            if editable:
+                if job.adapted and any(line["issues"] for line in job.adapted["lines"]):
+                    raise DubError("Confirm every flagged Arabic line before generating voices.", HTTPStatus.CONFLICT)
+                self.check_idle()
+                self.launch(job, "voice" if job.adapted else "adapting")
+            return HTTPStatus.ACCEPTED, job.snapshot()
+
+    def check_idle(self):
+        if self.running:
+            raise DubError("Another dub is processing. Try again when it finishes.", HTTPStatus.CONFLICT)
+
+    def launch(self, job, stage):
+        job.stage, job.error = stage, None
+        self.running = True
+        Thread(target=self.run, args=(job, stage), daemon=True).start()
+
+    def run(self, job, stage):
+        next_stage, error, video = "failed", None, None
+        review, dialect = job.review, job.dialect
+        try:
+            if stage == "adapting":
+                adapted = validate_manifest(self.stages.adapt(review, dialect), review, dialect)
+                with self.lock:
+                    job.adapted = adapted
+                    if any(line["issues"] for line in adapted["lines"]):
+                        next_stage = "review"
+                        return
+                    job.stage = "voice"
+            if not self.current(job):
+                raise ValueError("The transcript changed. Approve it again before generating voices.")
+            voice = self.stages.voice(job.directory, job.upload / "analysis.wav",
+                                      review, dialect, job.adapted, invalidated=job.invalidated)
+            job.invalidated.clear()
+            accepted = {take["turnId"] for take in voice["takes"]}
+            failures = {row["turnId"]: row for row in voice["failures"]}
+            missing = [(turn, failures.get(turn["id"])) for turn in review["turns"]
+                       if turn["id"] not in accepted or turn["id"] in failures]
+            if missing:
+                details = []
+                for turn, failure in missing:
+                    reason = (f"{failure['reason']} ({failure['attempts']} attempts)"
+                              if failure else "No screened take was returned.")
+                    details.append(f"{turn['id']} ({turn['start']:.2f} s): {reason}")
+                raise ValueError("Missing screened voices. Review the Arabic wording or retry voice generation. "
+                                 + " ".join(details))
+            if not self.current(job):
+                raise ValueError("The transcript changed. Approve it again before exporting.")
+            with self.lock:
+                job.stage = "exporting"
+            output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
+            video = self.export_path(output, job)
+            next_stage = "done"
+        except (DubError, ValueError) as failure:
+            error = str(failure)
+        except Exception:
+            logging.exception("Local dub stage failed")
+            error = "The local dub could not finish. Check the local runtime and try again."
+        finally:
+            with self.lock:
+                job.stage, job.error, job.video = next_stage, error, video
+                self.running = False
+
+    @staticmethod
+    def export_path(output, job):
+        identity = source_identity(job.review, job.dialect)
+        if (not isinstance(output, dict) or set(output) != {*identity, "videoPath", "duration"}
+                or any(type(output[k]) is not type(v) or output[k] != v for k, v in identity.items())
+                or type(output["duration"]) not in (int, float)
+                or not math.isfinite(output["duration"]) or output["duration"] < job.review["turns"][-1]["end"]):
+            raise ValueError("The export does not match the approved source, revision and dialect.")
+        relative = output["videoPath"]
+        if not isinstance(relative, str) or not relative or "\x00" in relative:
+            raise ValueError("The export did not return a valid MP4 path.")
+        path = Path(relative)
+        resolved = (job.directory / path).resolve()
+        if (path.is_absolute() or ".." in path.parts or not resolved.is_relative_to(job.directory.resolve())
+                or path.suffix.lower() != ".mp4" or not resolved.is_file()):
+            raise ValueError("The finished MP4 is missing or outside this dub job. Retry export.")
+        return resolved

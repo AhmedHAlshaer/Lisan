@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import uuid
 import wave
@@ -19,6 +20,9 @@ if __package__:
     from .review import ReviewError, apply_edit, make_review, parse_edit, read_json, save_review
 else:
     from review import ReviewError, apply_edit, make_review, parse_edit, read_json, save_review
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.dub_jobs import DubError, DubJobs, LocalStages
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
@@ -26,6 +30,7 @@ BLOCK_BYTES = 64 * 1024
 MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
 ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
 REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
+DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview|download))?)?")
 DATA_DIR = Path.home() / "Library/Application Support/Language Converter"
 VOICE_TEST_DIR = DATA_DIR / "Voice Test"
 BYTE_RANGE = re.compile(r"bytes=(\d{0,20})-(\d{0,20})")
@@ -34,6 +39,8 @@ STATIC_FILES = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/upload.js": ("upload.js", "text/javascript; charset=utf-8"),
     "/review.js": ("review.js", "text/javascript; charset=utf-8"),
+    "/dub.js": ("dub.js", "text/javascript; charset=utf-8"),
+    "/dub.css": ("dub.css", "text/css; charset=utf-8"),
 }
 
 
@@ -95,7 +102,7 @@ def byte_bounds(header, size):
 
 
 class IntakeServer(ThreadingHTTPServer):
-    def __init__(self, port, work_dir, probe, analysis_python, model_cache, review_dir):
+    def __init__(self, port, work_dir, probe, analysis_python, model_cache, review_dir, *, dub_stages=None):
         self.work_dir = work_dir
         self.probe = probe
         self.analysis_python = analysis_python
@@ -103,6 +110,7 @@ class IntakeServer(ThreadingHTTPServer):
         self.review_dir = review_dir
         self.review_lock = Lock()
         self.analysis_lock = Lock()
+        self.dub_jobs = DubJobs(work_dir, review_dir, dub_stages)
         super().__init__(("127.0.0.1", port), IntakeHandler)
 
 
@@ -134,6 +142,19 @@ class IntakeHandler(BaseHTTPRequestHandler):
             data = (APP_DIR / "static" / name).read_bytes()
             self.send_content(HTTPStatus.OK, content_type, data)
             return
+        dub = DUB_ROUTE.fullmatch(route)
+        if dub and dub[2]:
+            try:
+                result = self.server.dub_jobs.get(dub[1], dub[2], video=bool(dub[3]))
+                if dub[3]:
+                    self.serve_video(result, download=dub[3] == "download")
+                else:
+                    self.send_json(HTTPStatus.OK, result)
+            except DubError as error:
+                self.send_json(error.status, {"error": str(error)})
+            except OSError:
+                self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "The dub could not be read."})
+            return
         match = MEDIA_ROUTE.fullmatch(route)
         if match:
             original = self.server.work_dir / match[1] / "original.mp4"
@@ -142,7 +163,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
                 return
         self.send_error(HTTPStatus.NOT_FOUND)
 
-    def serve_video(self, path):
+    def serve_video(self, path, *, download=False):
         size = path.stat().st_size
         header = self.headers.get("Range")
         first, last = 0, size - 1
@@ -160,6 +181,8 @@ class IntakeHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Accept-Ranges", "bytes")
+        if download:
+            self.send_header("Content-Disposition", 'attachment; filename="dubbed.mp4"')
         self.send_header("Content-Length", str(last - first + 1))
         if header:
             self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
@@ -191,7 +214,15 @@ class IntakeHandler(BaseHTTPRequestHandler):
         try:
             match = ANALYSIS_ROUTE.fullmatch(route.path)
             review = REVIEW_ROUTE.fullmatch(route.path)
-            if match:
+            dub = DUB_ROUTE.fullmatch(route.path)
+            if dub and not dub[3]:
+                data = self.read_dub_request()
+                if dub[2]:
+                    status, result = self.server.dub_jobs.update(dub[1], dub[2], data)
+                else:
+                    result = self.server.dub_jobs.start(dub[1], data)
+                    status = HTTPStatus.ACCEPTED
+            elif match:
                 result = self.analyze_upload(match[1])
                 status = HTTPStatus.OK
             elif review:
@@ -203,7 +234,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-        except UploadError as error:
+        except (UploadError, DubError) as error:
             self.send_json(error.status, {"error": str(error)})
         except OSError:
             self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
@@ -211,6 +242,18 @@ class IntakeHandler(BaseHTTPRequestHandler):
             })
         else:
             self.send_json(status, result)
+
+    def read_dub_request(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < length <= 8192:
+                raise ValueError()
+            data = parse_edit(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except ValueError as error:
+            raise DubError("The dub request could not be read.") from error
 
     def analyze_upload(self, upload_id):
         working = self.server.work_dir / upload_id
@@ -340,6 +383,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
+            "dubUrl": f"/media/{upload_id}/dub",
         }
 
     def send_json(self, status, contents):
@@ -362,7 +406,14 @@ def main():
     parser.add_argument("--analysis-python", type=Path, default=VOICE_TEST_DIR / "omnivoice-venv/bin/python")
     parser.add_argument("--model-cache", type=Path, default=VOICE_TEST_DIR / "hf-cache/hub")
     parser.add_argument("--review-dir", type=Path, default=DATA_DIR / "Reviews")
+    parser.add_argument("--voice-python", type=Path, help="Python in the installed local voice runtime")
+    parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
+    parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
+    parser.add_argument("--separator-model", type=Path)
     args = parser.parse_args()
+    voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
+    dub_stages = LocalStages(voice_python.absolute(), args.voice_provider, args.export_python.absolute(),
+                             args.separator_model.absolute() if args.separator_model else None)
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)
@@ -370,7 +421,8 @@ def main():
         subprocess.run(["/usr/bin/swiftc", "-parse-as-library", APP_DIR / "media.swift",
                         "-o", probe], check=True)
         with IntakeServer(args.port, work_dir, probe, args.analysis_python.absolute(),
-                          args.model_cache.absolute(), args.review_dir.absolute()) as server:
+                          args.model_cache.absolute(), args.review_dir.absolute(),
+                          dub_stages=dub_stages) as server:
             print(f"Language Converter · http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 server.serve_forever()
