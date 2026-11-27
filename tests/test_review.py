@@ -102,6 +102,98 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual(error.exception.code, 400)
                 self.assertEqual(saved.read_bytes(), original_bytes)
 
+    def test_rejects_overlap_mixed_with_text_without_saving(self):
+        upload = "1" * 32
+        self.post(upload, "review", {"approveRevision": 0})
+        saved = self.saved / (SOURCE + ".json")
+        original_bytes = saved.read_bytes()
+        with self.assertRaises(HTTPError) as error:
+            self.post(upload, "review", {"turnId": "turn-2", "overlap": False, "text": "Look down!"})
+        self.assertEqual(error.exception.code, 400)
+        self.assertEqual(saved.read_bytes(), original_bytes)
+
+    def test_merge_moves_all_source_turns_and_preserves_original(self):
+        upload = "1" * 32
+        draft = json.loads(json.dumps(DRAFT))
+        draft["speakers"].append({"id": "speaker-2", "name": "Speaker 2"})
+        draft["turns"][0]["speakerSuggested"] = True
+        draft["turns"][1]["speakerId"] = "speaker-2"
+        draft["turns"].append({**draft["turns"][1], "id": "turn-3", "start": 2.2, "end": 2.6})
+        (self.work / upload / "draft.json").write_text(json.dumps(draft))
+        approved = self.post(upload, "review", {"approveRevision": 0})
+        self.assertTrue(approved["approved"])
+
+        try:
+            merged = self.post(upload, "review", {"mergeSpeaker": "speaker-2", "into": "speaker-1"})
+        except HTTPError as error:
+            self.fail(f"Merging two existing speakers should succeed, got HTTP {error.code}.")
+        self.assertEqual(merged["speakers"], [draft["speakers"][0]])
+        self.assertEqual(merged["turns"], [
+            draft["turns"][0],
+            {**draft["turns"][1], "speakerId": "speaker-1", "speakerSuggested": False},
+            {**draft["turns"][2], "speakerId": "speaker-1", "speakerSuggested": False},
+        ])
+        self.assertEqual(merged["revision"], 1)
+        self.assertIs(merged["approved"], False)
+        self.assertEqual(merged["originalDraft"], draft)
+        self.assertEqual(self.post(upload, "analyze"), merged)
+
+    def test_merge_rejects_invalid_ids_and_mixed_actions_without_saving(self):
+        upload = "1" * 32
+        self.post(upload, "review", {"turnId": "turn-2", "speakerId": "new"})
+        self.post(upload, "review", {"approveRevision": 1})
+        saved = self.saved / (SOURCE + ".json")
+        original_bytes = saved.read_bytes()
+        for edit in (
+            {"mergeSpeaker": "speaker-9", "into": "speaker-1"},
+            {"mergeSpeaker": "speaker-2", "into": "speaker-9"},
+            {"mergeSpeaker": "speaker-1", "into": "speaker-1"},
+            {"mergeSpeaker": ["speaker-2"], "into": "speaker-1"},
+            {"mergeSpeaker": "speaker-2", "into": None},
+            {"mergeSpeaker": "speaker-2"},
+            {"mergeSpeaker": "speaker-2", "into": "speaker-1", "approveRevision": 1},
+        ):
+            with self.subTest(edit=edit):
+                with self.assertRaises(HTTPError) as error:
+                    self.post(upload, "review", edit)
+                self.assertEqual(error.exception.code, 400)
+                self.assertEqual(saved.read_bytes(), original_bytes)
+
+    def test_add_speaker_after_merging_a_manually_added_speaker(self):
+        upload = "1" * 32
+        self.post(upload, "review", {"turnId": "turn-2", "speakerId": "new"})
+        self.post(upload, "review", {"turnId": "turn-1", "speakerId": "new"})
+        try:
+            self.post(upload, "review", {"mergeSpeaker": "speaker-2", "into": "speaker-1"})
+        except HTTPError as error:
+            self.fail(f"Merging a manually added speaker should succeed, got HTTP {error.code}.")
+
+        reopened = "2" * 32
+        self.prepare(reopened, initial=False)
+        self.post(reopened, "analyze")
+        edited = self.post(reopened, "review", {"turnId": "turn-2", "speakerId": "new"})
+        self.assertEqual([speaker["id"] for speaker in edited["speakers"]],
+                         ["speaker-1", "speaker-3", "speaker-4"])
+        self.assertEqual(edited["turns"][1]["speakerId"], "speaker-4")
+        self.assertEqual(edited["originalDraft"], DRAFT)
+
+    def test_add_speaker_reserves_ids_from_original_draft_and_turns(self):
+        upload = "1" * 32
+        original = json.loads(json.dumps(DRAFT))
+        original["speakers"].append({"id": "speaker-2", "name": "Speaker 2"})
+        original["turns"][1]["speakerId"] = "speaker-3"
+        legacy = json.loads(json.dumps(DRAFT))
+        legacy["turns"][0]["speakerId"] = "speaker-4"
+        self.saved.mkdir()
+        saved = self.saved / (SOURCE + ".json")
+        saved.write_text(json.dumps({**legacy, "sourceId": SOURCE, "revision": 0,
+                                     "approved": False, "originalDraft": original}))
+
+        edited = self.post(upload, "review", {"turnId": "turn-2", "speakerId": "new"})
+        self.assertEqual(edited["turns"][1]["speakerId"], "speaker-5")
+        self.assertEqual(edited["turns"][0]["speakerId"], "speaker-4")
+        self.assertEqual(edited["originalDraft"], original)
+
     def test_reject_invalid_text_and_stale_or_unassigned_approval(self):
         upload = "1" * 32
         for edit in [

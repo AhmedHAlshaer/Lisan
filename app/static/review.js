@@ -1,6 +1,9 @@
 const draftSection = document.querySelector("#transcript");
 const analyzeButton = document.querySelector("#analyze-button");
 const analysisStatus = document.querySelector("#analysis-status");
+const speakersSection = document.querySelector("#review-speakers");
+const speakersTitle = document.querySelector("#review-speakers-title");
+const speakerList = document.querySelector("#speaker-list");
 const dialogueTurns = document.querySelector("#dialogue-turns");
 const originalVideo = document.querySelector("#preview-video");
 const reviewActions = document.querySelector("#review-actions");
@@ -135,9 +138,39 @@ function timingControls(turn) {
   return controls;
 }
 
+function showSpeakers(speakers, canEdit) {
+  speakerList.replaceChildren();
+  speakersSection.hidden = speakers.length === 0;
+  for (const source of speakers) {
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = source.name;
+    const merge = document.createElement("select");
+    merge.id = source.id + "-merge";
+    merge.setAttribute("aria-label", `Merge ${source.name} into another speaker`);
+    merge.disabled = !canEdit || saving || speakers.length < 2;
+    merge.add(new Option("Merge into…", ""));
+    for (const target of speakers) {
+      if (target.id !== source.id) merge.add(new Option(target.name, target.id));
+    }
+    merge.addEventListener("change", () => {
+      const target = speakers.find((speaker) => speaker.id === merge.value);
+      merge.value = "";
+      if (merge.disabled || !target) return;
+      if (!window.confirm(`Merge ${source.name} into ${target.name}? All of ${source.name}'s lines move to ${target.name}.`)) return;
+      speakersTitle.focus({ preventScroll: true });
+      saveReview({ mergeSpeaker: source.id, into: target.id }, merge.id,
+        `Merged ${source.name} into ${target.name}.`);
+    });
+    row.append(name, merge);
+    speakerList.append(row);
+  }
+}
+
 function showDraft(draft, message, focusTarget) {
   dialogueTurns.replaceChildren();
   const canEdit = Boolean(reviewUrl && draft.originalDraft);
+  showSpeakers(draft.speakers, canEdit);
   analyzeButton.hidden = canEdit;
   const originals = new Map(draft.originalDraft?.turns.map((turn) => [turn.id, turn]));
   const originalSpeakers = new Map(draft.originalDraft?.speakers.map((speaker) => [speaker.id, speaker.name]));
@@ -217,7 +250,7 @@ function showDraft(draft, message, focusTarget) {
       overlap.id = turn.id + "-overlap";
       overlap.disabled = !canEdit || saving;
       overlap.textContent = turn.overlap ? "Speakers take turns here" : "Mark as overlapping";
-      overlap.setAttribute("aria-label", `${overlap.textContent}, dialogue at ${start} seconds`);
+      overlap.setAttribute("aria-label", `${overlap.textContent} for dialogue at ${start} seconds`);
       overlap.addEventListener("click", () => saveReview(
         { turnId: turn.id, overlap: !turn.overlap }, overlap.id, "Overlap edit saved on this Mac.",
       ));
@@ -252,6 +285,7 @@ async function saveReview(edit, focusTarget, successMessage) {
   const requested = reviewUrl;
   saving = true;
   analyzeButton.disabled = true;
+  for (const select of speakerList.querySelectorAll("select")) select.disabled = true;
   for (const control of dialogueTurns.querySelectorAll("select, textarea, input, button")) control.disabled = true;
   updateApproval();
   rowNotice = null;
@@ -274,6 +308,9 @@ async function saveReview(edit, focusTarget, successMessage) {
       if ("splitAt" in edit) {
         const left = saved.turns.findIndex((turn) => turn.id === edit.turnId);
         focusTarget = saved.turns[left + 1].id + "-text";
+      }
+      if ("mergeSpeaker" in edit) {
+        focusTarget = saved.speakers.length > 1 ? edit.into + "-merge" : speakersTitle.id;
       }
       currentDraft = saved;
     }
@@ -307,6 +344,8 @@ document.addEventListener("video-prepared", (event) => {
   rowNotice = null;
   playbackEnd = null;
   dialogueTurns.replaceChildren();
+  speakerList.replaceChildren();
+  speakersSection.hidden = true;
   draftSection.hidden = false;
   analyzeButton.disabled = false;
   analyzeButton.hidden = false;

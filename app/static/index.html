@@ -63,6 +63,10 @@
         <button type="button" id="analyze-button">Analyze dialogue</button>
       </div>
       <p class="message" id="analysis-status" role="status">Generate draft text and speaker labels on this Mac.</p>
+      <section id="review-speakers" aria-labelledby="review-speakers-title" hidden>
+        <h3 id="review-speakers-title" tabindex="-1">Speakers</h3>
+        <ul id="speaker-list"></ul>
+      </section>
       <ol id="dialogue-turns" class="dialogue-turns"></ol>
       <div id="review-actions" class="review-actions" hidden>
         <p id="approval-status" class="message" tabindex="-1"></p>

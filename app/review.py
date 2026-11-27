@@ -54,19 +54,34 @@ def timing_edit(review, index, edit, duration):
     turn.update(start=start, end=end)
 
 
-def apply_edit(review, edit, *, duration=None):
-    if not isinstance(edit, dict):
-        raise ReviewError("The review edit could not be read.")
-    if set(edit) == {"approveRevision"} and type(edit["approveRevision"]) is int:
-        if edit["approveRevision"] != review["revision"]:
-            raise ReviewError("The review changed. Upload the same clip again before approving.", conflict=True)
-        if not review["turns"] or any(turn["speakerId"] is None for turn in review["turns"]):
-            raise ReviewError("Assign a speaker to every line before approving.", conflict=True)
-        if any(not turn["text"].strip() for turn in review["turns"]):
-            raise ReviewError("Enter dialogue for every line before approving.", conflict=True)
-        review["approved"] = True
-        return
+def merge_speakers(review, source, target):
+    speakers = review["speakers"]
+    if (not isinstance(source, str) or not isinstance(target, str) or source == target
+            or not {source, target} <= {speaker["id"] for speaker in speakers}):
+        raise ReviewError("Choose two different speakers from the list to merge.")
 
+    for turn in review["turns"]:
+        if turn["speakerId"] == source:
+            turn.update(speakerId=target, speakerSuggested=False)
+    review["speakers"] = [speaker for speaker in speakers if speaker["id"] != source]
+    review.setdefault("retiredSpeakerIds", []).append(source)
+
+
+def add_speaker(review):
+    reserved_ids = set(review.get("retiredSpeakerIds", []))
+    for snapshot in (review, review.get("originalDraft", {})):
+        reserved_ids.update(speaker["id"] for speaker in snapshot.get("speakers", []))
+        reserved_ids.update(turn["speakerId"] for turn in snapshot.get("turns", []))
+
+    number = 1
+    while f"speaker-{number}" in reserved_ids:
+        number += 1
+    speaker_id = f"speaker-{number}"
+    review["speakers"].append({"id": speaker_id, "name": f"Speaker {number}"})
+    return speaker_id
+
+
+def edit_turn(review, edit, duration):
     fields = set(edit) - {"turnId"}
     if (fields not in ({"text"}, {"speakerId"}, {"overlap"}, {"start", "end"}, {"splitAt"})
             or not isinstance(edit.get("turnId"), str)):
@@ -84,9 +99,7 @@ def apply_edit(review, edit, *, duration=None):
     elif "speakerId" in fields:
         speaker_id = edit["speakerId"]
         if speaker_id == "new":
-            number = len(review["speakers"]) + 1
-            speaker_id = f"speaker-{number}"
-            review["speakers"].append({"id": speaker_id, "name": f"Speaker {number}"})
+            speaker_id = add_speaker(review)
         elif speaker_id is not None and all(s["id"] != speaker_id for s in review["speakers"]):
             raise ReviewError("Choose a speaker from the list.")
         turn["speakerId"] = speaker_id
@@ -98,6 +111,25 @@ def apply_edit(review, edit, *, duration=None):
         turn["overlap"] = overlap
     else:
         timing_edit(review, index, edit, duration)
+
+
+def apply_edit(review, edit, *, duration=None):
+    if not isinstance(edit, dict):
+        raise ReviewError("The review edit could not be read.")
+    if set(edit) == {"approveRevision"} and type(edit["approveRevision"]) is int:
+        if edit["approveRevision"] != review["revision"]:
+            raise ReviewError("The review changed. Upload the same clip again before approving.", conflict=True)
+        if not review["turns"] or any(turn["speakerId"] is None for turn in review["turns"]):
+            raise ReviewError("Assign a speaker to every line before approving.", conflict=True)
+        if any(not turn["text"].strip() for turn in review["turns"]):
+            raise ReviewError("Enter dialogue for every line before approving.", conflict=True)
+        review["approved"] = True
+        return
+
+    if set(edit) == {"mergeSpeaker", "into"}:
+        merge_speakers(review, edit["mergeSpeaker"], edit["into"])
+    else:
+        edit_turn(review, edit, duration)
     review["approved"] = False
     review["revision"] += 1
 

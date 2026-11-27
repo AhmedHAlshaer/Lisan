@@ -11,9 +11,10 @@ analysis WAV live in the server's temporary upload directory.
 | --- | --- |
 | `version` | Integer `1` |
 | `sourceId` | 64-character lowercase SHA-256 hex string |
-| `revision` | Nonnegative integer, incremented by each saved dialogue, speaker, overlap, split or timing edit |
+| `revision` | Nonnegative integer, incremented once per saved dialogue, speaker (assignment or merge), overlap, split or timing edit |
 | `approved` | Boolean, initially false and cleared by each edit |
 | `speakers` | Array of `{id, name}` with unique string IDs scoped to this source |
+| `retiredSpeakerIds` | Optional array of speaker IDs removed by merges and reserved against reuse |
 | `turns` | Array of reviewed turns in source order |
 | `originalDraft` | The analysis snapshot with its own `version`, `speakers`, and `turns` |
 
@@ -26,17 +27,19 @@ A turn contains the following fields.
 | `text` | English dialogue. Edits are trimmed and limited to 1,000 characters. A new split row is blank until edited |
 | `speakerId` | A speaker ID from the containing snapshot, or null when unassigned |
 | `overlap` | User-editable boolean flag for simultaneous speech, initially set by analysis |
-| `speakerSuggested` | Boolean flag for an inferred boundary assignment. A manual assignment clears it |
+| `speakerSuggested` | Boolean flag for an inferred boundary assignment. An assignment or merge clears it on the affected turns |
 | `originalTurnId` | Optional original draft turn ID on a new split row |
 
 Text and speaker edits keep the turn's ID, time bounds, and overlap flag.
 An overlap edit changes only the selected turn's flag and leaves `originalDraft` intact.
 Splitting keeps the left ID and inserts a new stable right ID. Both halves keep
 the turn's reviewed overlap flag. Retiming preserves row order and rejects overlap
-with a neighboring row. Adding a speaker creates a stable new ID. The editor
-exposes the original wording and label for each turn. Reviews saved by the earlier speaker-only
-prototype keep their edits. Restoring their missing draft runs the local models
-on the same source and stores that analysis alongside the existing turns.
+with a neighboring row. Adding a speaker uses the first available `speaker-N`
+ID, skipping IDs listed in the reviewed and original speakers and turns, as
+well as retired IDs. The editor exposes the original wording and label for each
+turn. Reviews saved by the earlier speaker-only prototype keep their edits.
+Restoring their missing draft runs the local models on the same source and stores
+that analysis alongside the existing turns.
 
 ## Local HTTP
 
@@ -51,6 +54,7 @@ reviews. `POST` to `reviewUrl` accepts one JSON action and returns the updated r
 
 - `{"turnId":"turn-1","text":"See the bear."}` saves the English dialogue.
 - `{"turnId":"turn-1","speakerId":"speaker-2"}` assigns a speaker. Use `null` to clear it or `"new"` to create and assign a speaker.
+- `{"mergeSpeaker":"speaker-3","into":"speaker-1"}` moves every reviewed turn from Speaker 3 to Speaker 1, clears `speakerSuggested` on those turns, and retires Speaker 3 from the current speaker list. Both IDs must be distinct and exist in the current list, or the action returns HTTP 400 and saves nothing. The merge clears approval, increments the revision once, and preserves `originalDraft`.
 - `{"turnId":"turn-1","overlap":false}` clears the reviewed overlap flag. Use `true` to mark the turn as overlapping. A non-boolean value returns HTTP 400 and saves nothing.
 - `{"turnId":"turn-1","splitAt":1.2}` splits strictly inside the turn at the specified time in seconds. The left row keeps its text and speaker. Fill in the new row's text and speaker before reapproval. A split later than the next row's start is refused with HTTP 400 and saves nothing, because the new row would break source order; retime the overlapping rows first.
 - `{"turnId":"turn-1","start":0.75,"end":1.2}` saves new bounds in seconds on the uploaded analysis timeline.
