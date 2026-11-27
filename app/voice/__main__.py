@@ -9,7 +9,7 @@ from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 from .generate import generate_takes
 from .local import CACHE, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
-from .references import extract_references
+from .references import extract_reference_sets
 
 
 def main():
@@ -31,17 +31,22 @@ def main():
         adapted = read_adapted(args.adapted, review, args.dialect)
         output = job_path(args.job_dir, args.output)
         confirmed_lines(adapted, review, args.dialect)
-        references = (read_json(args.references) if args.references else
-                      extract_references(args.job_dir, args.source_wav, review))
+        if args.references:
+            references, alternates = read_json(args.references), []
+        else:
+            references, alternates = extract_reference_sets(args.job_dir, args.source_wav, review, count=2)
         paths = validate_references(references, review, args.job_dir)
-        inputs = [args.review, args.adapted, args.references, args.source_wav, *paths.values()]
+        alternate_paths = validate_references(alternates, review, args.job_dir)
+        inputs = [args.review, args.adapted, args.references, args.source_wav,
+                  *paths.values(), *alternate_paths.values()]
         if any(output.resolve() == path.resolve() for path in inputs if path is not None):
             raise ValueError("Choose an output path separate from the voice inputs.")
         try:
             provider, transcribe = local_models(args.cache, args.checkpoint, args.provider)
         except (ImportError, OSError, RuntimeError, ValueError):
             parser.exit(1, "Could not load local Lahgtna and Whisper. Check the voice runtime and model cache.\n")
-        manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider, transcribe)
+        manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
+                                  transcribe, alternate_references=alternates)
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")

@@ -2,6 +2,7 @@
 
 import shutil
 import wave
+from enum import Enum
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -18,6 +19,25 @@ CHECKS = ("asr_similarity", "asr_word_coverage",
 
 class TakeError(Exception):
     """A recoverable provider or speech-recognition error with a share-safe reason."""
+
+
+class Strategy(Enum):
+    DEFAULT = "default"
+    FIT_CUE = "fit_cue"
+    CLEAR_SPEECH = "clear_speech"
+    STABLE_DECODE = "stable_decode"
+
+
+SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
+                 "no_verified_speech", "unexpected_repeat", "unconfirmed_reference_speech"}
+
+
+def retry_strategy(issues):
+    if "take_exceeds_cue" in issues:
+        return Strategy.FIT_CUE
+    if SPEECH_ISSUES.intersection(issues):
+        return Strategy.CLEAR_SPEECH
+    return Strategy.STABLE_DECODE
 
 
 def cue_frames(line):
@@ -46,23 +66,33 @@ def decoded_duration(path):
     return count / rate
 
 
-def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe):
+def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
+                   alternate_references=()):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
-    The provider writes mono PCM16 WAV and returns the observed StopReason.
+    A provider writes mono PCM16 WAV and returns the observed StopReason.
+    Providers with synthesize_retry also receive the strategy on retries.
     The transcriber receives the decoded-file path and returns Arabic text.
     """
     lines = confirmed_lines(adapted, review, dialect)
     root = Path(job_dir).resolve(strict=True)
-    refs = validate_references(references, review, root)
-    unusable_refs = set()
-    for speaker, path in refs.items():
-        try:
-            decoded_duration(path)
-        except TakeError:
-            unusable_refs.add(speaker)
+    refs = {}
+    owners = {}
+    for reference_set in (references, list(alternate_references)):
+        for speaker, path in validate_references(reference_set, review, root).items():
+            path = path.resolve()
+            if owners.setdefault(path, speaker) != speaker:
+                raise ValueError("Speaker references must use distinct audio files.")
+            try:
+                decoded_duration(path)
+            except TakeError:
+                continue
+            choices = refs.setdefault(speaker, [])
+            if path not in choices:
+                choices.append(path)
 
     manifest = dict(source_identity(review, dialect), takes=[], failures=[])
+    synthesize_retry = getattr(provider, "synthesize_retry", None)
     run = Path(mkdtemp(prefix="voice-", dir=root))
     try:
         with TemporaryDirectory(dir=run) as scratch:
@@ -73,28 +103,37 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                 attempts = 0
                 if not normalized_words(line["text"]):
                     reason = "Review the adapted wording and provide spoken text before retrying."
-                elif speaker in refs and speaker not in unusable_refs:
+                elif speaker in refs:
                     issues = []
+                    last_issues = []
+                    choices = refs[speaker]
+                    reference_index = 0
                     available_frames = cue_frames(line)
                     for attempts in range(1, MAX_ATTEMPTS + 1):
                         path = Path(scratch) / f"{index}-{attempts}.wav"
+                        strategy = retry_strategy(last_issues) if last_issues else Strategy.DEFAULT
+                        if SPEECH_ISSUES.intersection(last_issues):
+                            reference_index = min(reference_index + 1, len(choices) - 1)
                         try:
-                            stop = provider.synthesize(dict(line), refs[speaker], dialect, attempts, path)
+                            args = (dict(line), choices[reference_index], dialect, attempts, path)
+                            if last_issues and synthesize_retry is not None:
+                                stop = synthesize_retry(*args, strategy=strategy)
+                            else:
+                                stop = provider.synthesize(*args)
                             if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
-                                issues.append(stop.value if isinstance(stop, StopReason) else "unknown")
-                                continue
-                            count, rate = decoded_pcm(path)
-                            result = review_take(line["text"], transcribe(path), stop)
-                            if not result.eligible:
-                                issues.extend(result.issues)
-                                continue
-                            # Export's polyphase resampler rounds output length up.
-                            export_frames = (count * EXPORT_RATE + rate - 1) // rate
-                            if export_frames > available_frames:
-                                issues.append("take_exceeds_cue")
-                                continue
+                                last_issues = [stop.value if isinstance(stop, StopReason) else "unknown"]
+                            else:
+                                count, rate = decoded_pcm(path)
+                                result = review_take(line["text"], transcribe(path), stop)
+                                last_issues = list(result.issues)
+                                # Export's polyphase resampler rounds output length up.
+                                export_frames = (count * EXPORT_RATE + rate - 1) // rate
+                                if export_frames > available_frames:
+                                    last_issues.append("take_exceeds_cue")
                         except TakeError as failure:
-                            issues.append(str(failure))
+                            last_issues = [str(failure)]
+                        if last_issues:
+                            issues.extend(last_issues)
                             continue
                         target = run / f"take-{index}.wav"
                         path.replace(target)

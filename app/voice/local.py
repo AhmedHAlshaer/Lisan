@@ -8,7 +8,7 @@ from threading import Lock
 
 from tools.take_selection import StopReason, generation_stop
 
-from .generate import EXPORT_RATE, TakeError, cue_frames
+from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
 
 VOICE_HOME = Path.home() / "Library/Application Support/Language Converter/Voice Test"
 CACHE = VOICE_HOME / "hf-cache"
@@ -55,13 +55,17 @@ class Chatterbox:
         self.model = ChatterboxMultilingualTTS.from_local(Path(checkpoint), "cpu")
         self.conditions = {}
 
-    def synthesize(self, line, reference, dialect, attempt, path):
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
         model = self.model
         # This hook sees raw sampling output before Chatterbox filters special tokens.
         handler = ForcedStop()
         logger = logging.getLogger(ALIGNMENT_LOG)
         budget = round(25 * max(7, (line["end"] - line["start"]) * 2 + 0.75))
+        if strategy is Strategy.FIT_CUE:
+            budget = min(budget, max(12, round(25 * cue_frames(line) / EXPORT_RATE) + 8))
         speech_limit = model.s3gen.flow.input_embedding.num_embeddings
+        temperature = 0.64 if strategy is Strategy.DEFAULT else 0.54
+        repetition_penalty = 2.8 if strategy is Strategy.STABLE_DECODE else 2.55
 
         with _INFERENCE_LOCK:
             if not model.t3.hp.is_multilingual or logger.disabled or logger.manager.disable >= logging.WARNING:
@@ -96,7 +100,7 @@ class Chatterbox:
                     model.conds = self.conditions[reference]
                     signal = model.generate(
                         line["text"], language_id=LANGUAGES[dialect], exaggeration=0.44,
-                        cfg_weight=0.48, temperature=0.64, repetition_penalty=2.55, top_p=0.93,
+                        cfg_weight=0.48, temperature=temperature, repetition_penalty=repetition_penalty, top_p=0.93,
                     ).detach().cpu().numpy().reshape(-1)
             except RejectedStop as failure:
                 return failure.reason
@@ -111,6 +115,8 @@ class Chatterbox:
             raise TakeError("invalid_generated_audio")
         self.soundfile.write(path, signal, model.sr, subtype="PCM_16")
         return StopReason.COMPLETE
+
+    synthesize_retry = synthesize
 
 
 class Whisper:
@@ -178,7 +184,7 @@ class OmniVoice:
                                                         target_is_directory=True)
             self.model = Model.from_pretrained(str(folder), device_map=device, dtype=dtype, local_files_only=True)
 
-    def synthesize(self, line, reference, dialect, attempt, path):
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
         model = self.model
         with _INFERENCE_LOCK, self.torch.inference_mode():
             observed = []
@@ -208,12 +214,18 @@ class OmniVoice:
                     )
                 # OmniVoice adds 100 ms of padding to each edge even with postprocessing off.
                 spoken_seconds = cue_frames(line) / EXPORT_RATE - 0.2
-                target = max(0.0, spoken_seconds if attempt == 1 else 0.95 * spoken_seconds)
+                target = max(0.0, spoken_seconds)
+                options = {"num_step": 32, "duration": target}
+                if strategy is Strategy.FIT_CUE:
+                    options["duration"] = target * (0.95 if attempt == 2 else 0.9)
+                elif strategy is Strategy.CLEAR_SPEECH:
+                    # Try the model's natural pacing first; still screen the decoded cue length.
+                    options.update(num_step=40, duration=None if attempt == 2 else target)
+                elif strategy is Strategy.STABLE_DECODE:
+                    options.update(num_step=40, position_temperature=2.0)
                 signal, = model.generate(
                     text=line["text"], language=self.languages[dialect],
-                    voice_clone_prompt=self.prompts[reference], num_step=32,
-                    duration=None if attempt == 2 else target,
-                    postprocess_output=False,
+                    voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
                 )
             except RejectedStop as failure:
                 return failure.reason
@@ -228,6 +240,8 @@ class OmniVoice:
             raise TakeError("invalid_generated_audio")
         self.soundfile.write(path, signal, model.sampling_rate, subtype="PCM_16")
         return StopReason.FIXED_LENGTH_COMPLETE
+
+    synthesize_retry = synthesize
 
 
 def local_models(cache, checkpoint=None, provider="chatterbox"):

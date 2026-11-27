@@ -11,11 +11,12 @@ from .manifest import overlaps_other_speech
 
 
 def extract_references(job_dir, source_wav, review):
-    """Pick the longest clean source turn with usable audio for each speaker.
+    """Pick the longest usable clean source turn per speaker."""
+    return extract_reference_sets(job_dir, source_wav, review, count=1)[0]
 
-    Use the mono PCM16 analysis copy or a dialogue stem on that same timeline.
-    Unusable speakers are omitted so generation can report their missing references.
-    """
+
+def extract_reference_sets(job_dir, source_wav, review, *, count):
+    """Return ranked sets of clean source turns, at most one per speaker in each set."""
     turns = [line_identity(turn) for turn in review["turns"]]
     candidates = [
         turn for turn in turns
@@ -24,21 +25,25 @@ def extract_references(job_dir, source_wav, review):
     candidates.sort(key=lambda turn: turn["end"] - turn["start"], reverse=True)
     root = Path(job_dir).resolve(strict=True)
     found = {}
+    result = [[] for _ in range(count)]
     with wave.open(str(source_wav), "rb") as source:
         rate = source.getframerate()
         if source.getnchannels() != 1 or source.getsampwidth() != 2:
             raise ValueError("Reference extraction requires the source timeline as mono PCM16 WAV.")
         with TemporaryDirectory(dir=root) as scratch:
-            for turn in candidates:
+            for index, turn in enumerate(candidates, 1):
                 speaker, start, end = turn["speakerId"], turn["start"], turn["end"]
-                if speaker in found or round(end * rate) > source.getnframes():
+                choices = found.setdefault(speaker, [])
+                if len(choices) == count or round(end * rate) > source.getnframes():
                     continue
                 source.setpos(round(start * rate))
-                count = round(end * rate) - source.tell()
-                frames = source.readframes(count)
-                if len(frames) != count * 2:
+                sample_count = round(end * rate) - source.tell()
+                if sample_count <= 0:
                     continue
-                path = Path(scratch) / f"speaker-{len(found) + 1}.wav"
+                frames = source.readframes(sample_count)
+                if len(frames) != sample_count * 2:
+                    continue
+                path = Path(scratch) / f"reference-{index}.wav"
                 with wave.open(str(path), "wb") as output:
                     output.setparams(source.getparams())
                     output.writeframes(frames)
@@ -46,17 +51,17 @@ def extract_references(job_dir, source_wav, review):
                     decoded_duration(path)
                 except TakeError:
                     continue
-                found[speaker] = (start, end, path)
-            if not found:
-                return []
+                choices.append((start, end, path))
+            if not any(found.values()):
+                return result
             directory = Path(mkdtemp(prefix="references-", dir=root))
-            result = []
             try:
-                for speaker, (start, end, path) in found.items():
-                    target = directory / path.name
-                    path.replace(target)
-                    result.append({"speakerId": speaker, "start": start, "end": end,
-                                   "audioPath": target.relative_to(root).as_posix()})
+                for speaker, choices in found.items():
+                    for index, (start, end, path) in enumerate(choices):
+                        target = directory / path.name
+                        path.replace(target)
+                        result[index].append({"speakerId": speaker, "start": start, "end": end,
+                                              "audioPath": target.relative_to(root).as_posix()})
             except BaseException:
                 for path in directory.iterdir():
                     path.unlink()

@@ -5,9 +5,9 @@ import unittest
 import wave
 from pathlib import Path
 
-from app.voice.generate import generate_takes
+from app.voice.generate import Strategy, generate_takes
 from app.voice.manifest import read_manifest, validate_references, write_manifest
-from app.voice.references import extract_references
+from app.voice.references import extract_references, extract_reference_sets
 from tools.take_selection import StopReason
 
 
@@ -47,14 +47,16 @@ class VoiceStageTests(unittest.TestCase):
             name = "test"
             calls = []
 
-            def synthesize(self, line, reference, dialect, attempt, path):
-                self.calls.append((line["turnId"], line["text"], reference.name, dialect, attempt))
+            def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+                self.calls.append((line["turnId"], line["text"], reference.name, dialect, attempt, strategy))
                 audio(path)
                 if line["turnId"] == "t2":
                     return StopReason.REPETITION_GUARD
                 if line["turnId"] == "t1" and attempt == 1:
                     return StopReason.TOKEN_LIMIT
                 return StopReason.COMPLETE
+
+            synthesize_retry = synthesize
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -74,6 +76,10 @@ class VoiceStageTests(unittest.TestCase):
                 ("t3", "a.wav", 1),
             ])
             self.assertEqual({(r[1], r[3]) for r in provider.calls}, {("بدنا نخيّم هون.", "palestinian")})
+            self.assertEqual([r[-1] for r in provider.calls], [
+                Strategy.DEFAULT, Strategy.STABLE_DECODE, Strategy.DEFAULT,
+                Strategy.STABLE_DECODE, Strategy.STABLE_DECODE, Strategy.DEFAULT,
+            ])
             self.assertEqual([(take["start"], take["end"], take["duration"]) for take in manifest["takes"]],
                              [(0, 2, 0.5), (5, 6, 0.5)])
             self.assertEqual(len(list(root.rglob("take-*.wav"))), 2)
@@ -88,22 +94,33 @@ class VoiceStageTests(unittest.TestCase):
 
         class Provider:
             name = "test"
+            calls = []
 
-            def synthesize(self, line, reference, dialect, attempt, path):
+            def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+                self.calls.append((reference.name, strategy))
                 audio(path)
                 return StopReason.FIXED_LENGTH_COMPLETE
+
+            synthesize_retry = synthesize
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             audio(root / "a.wav")
+            audio(root / "a-alt.wav")
             screened = []
 
             def transcribe(path):
                 screened.append(path.name)
                 return next(heard)
 
-            result = generate_takes(root, review, "palestinian", adapted, refs, Provider(), transcribe)
+            alternate = [{"speakerId": "a", "start": 5, "end": 6, "audioPath": "a-alt.wav"}]
+            provider = Provider()
+            result = generate_takes(root, review, "palestinian", adapted, refs, provider, transcribe,
+                                    alternate_references=alternate)
             self.assertEqual(screened, ["1-1.wav", "1-2.wav", "1-3.wav"])
+            self.assertEqual(provider.calls, [("a.wav", Strategy.DEFAULT),
+                                              ("a-alt.wav", Strategy.CLEAR_SPEECH),
+                                              ("a-alt.wav", Strategy.CLEAR_SPEECH)])
             self.assertEqual(len(result["takes"]), 1)
             self.assertEqual(result["failures"], [])
             self.assertIn("fixed_length_decode_complete", result["takes"][0]["checks"])
@@ -124,8 +141,10 @@ class VoiceStageTests(unittest.TestCase):
 
             def __init__(self, fits_on_retry):
                 self.fits_on_retry = fits_on_retry
+                self.strategies = []
 
-            def synthesize(self, line, reference, dialect, attempt, path):
+            def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+                self.strategies.append(strategy)
                 # 11026 frames at 44.1 kHz round to 12001 but resample to 12002.
                 rate, frames = ((48000, 12001) if self.fits_on_retry and attempt == 2
                                 else (44100, 11026))
@@ -133,6 +152,8 @@ class VoiceStageTests(unittest.TestCase):
                     stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
                     stream.writeframes(struct.pack("<h", attempt) * frames)
                 return StopReason.COMPLETE
+
+            synthesize_retry = synthesize
 
         for fits in (True, False):
             with self.subTest(fits=fits), tempfile.TemporaryDirectory() as temporary:
@@ -144,7 +165,9 @@ class VoiceStageTests(unittest.TestCase):
                     screened.append(path.name)
                     return "بدنا نخيم هون"
 
-                result = generate_takes(root, review, "palestinian", adapted, refs, Provider(fits), transcribe)
+                provider = Provider(fits)
+                result = generate_takes(root, review, "palestinian", adapted, refs, provider, transcribe)
+                self.assertEqual(provider.strategies, [Strategy.DEFAULT] + [Strategy.FIT_CUE] * (1 if fits else 2))
                 self.assertEqual(screened, ["1-1.wav", "1-2.wav"] if fits
                                  else ["1-1.wav", "1-2.wav", "1-3.wav"])
                 if fits:
@@ -172,6 +195,37 @@ class VoiceStageTests(unittest.TestCase):
                          [("t1", 0), ("t2", 0), ("t3", 0)])
         self.assertIn("reference", manifest["failures"][0]["reason"])
 
+    def test_alternate_references_stay_with_their_speaker(self):
+        review, adapted, refs = inputs()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio(root / "a.wav")
+            borrowed = [{"speakerId": "b", "start": 6, "end": 7, "audioPath": "a.wav"}]
+            with self.assertRaisesRegex(ValueError, "distinct audio files"):
+                generate_takes(root, review, "palestinian", adapted, refs, None, None,
+                               alternate_references=borrowed)
+
+            # b's primary file is missing, so only its own clean alternate may stand in.
+            (root / "a.wav").unlink()
+            audio(root / "b-alt.wav")
+            used = []
+
+            class Provider:
+                name = "test"
+
+                def synthesize(self, line, reference, dialect, attempt, path):
+                    used.append((line["speakerId"], reference.name))
+                    audio(path)
+                    return StopReason.COMPLETE
+
+            alternate = [{"speakerId": "b", "start": 6, "end": 7, "audioPath": "b-alt.wav"}]
+            manifest = generate_takes(root, review, "palestinian", adapted, refs[:1] + [
+                dict(refs[1], audioPath="b-missing.wav")], Provider(), lambda path: "بدنا نخيم هون",
+                alternate_references=alternate)
+        self.assertEqual(used, [("b", "b-alt.wav")])
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t2"])
+        self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
+
     def test_reference_extraction_uses_source_samples_and_skips_overlapping_window(self):
         review, _, _ = inputs()
         review["turns"][1]["overlap"] = True
@@ -194,6 +248,11 @@ class VoiceStageTests(unittest.TestCase):
                     self.assertEqual(track.readframes(1), struct.pack("<h", last))
             with self.assertRaisesRegex(ValueError, "clean turn"):
                 validate_references([dict(refs[0], speakerId="b")], review, root)
+            primary, alternate = extract_reference_sets(root, source, review, count=2)
+            self.assertEqual([(r["speakerId"], r["start"], r["end"]) for r in primary],
+                             [("a", 0, 2), ("b", 6, 7)])
+            self.assertEqual([(r["speakerId"], r["start"], r["end"]) for r in alternate], [("a", 5, 6)])
+            self.assertNotEqual(primary[0]["audioPath"], alternate[0]["audioPath"])
 
     def test_manifest_checks_cue_identity_completeness_and_path_containment(self):
         review, adapted, _ = inputs()
