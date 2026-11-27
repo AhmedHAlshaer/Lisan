@@ -9,14 +9,19 @@ def word(text, start, end):
     return {"text": " " + text, "timestamp": (start, end)}
 
 
-def turns(words, spans, overlaps=()):
-    draft = make_draft(words, SPEAKERS, spans, list(overlaps), 60)
+def turns(words, spans, overlaps=(), *, duration=60):
+    draft = make_draft(words, SPEAKERS, spans, list(overlaps), duration)
     return [(t["start"], t["end"], t["speakerId"], t["text"]) for t in draft["turns"]]
 
 
 class DraftTests(unittest.TestCase):
     def test_overlapping_duplicate_keeps_earlier_start_and_later_punctuation(self):
         words = [word("FOUR", 23.10, 23.38), word("four,", 23.30, 23.50)]
+        result = turns(words, [(23.0, 24.0, "speaker-1")])
+        self.assertEqual(result, [(23.10, 23.50, "speaker-1", "four,")])
+
+    def test_overlapping_duplicate_keeps_longer_end_from_earlier_copy(self):
+        words = [word("FOUR", 23.10, 23.50), word("four,", 23.30, 23.38)]
         result = turns(words, [(23.0, 24.0, "speaker-1")])
         self.assertEqual(result, [(23.10, 23.50, "speaker-1", "four,")])
 
@@ -71,6 +76,33 @@ class DraftTests(unittest.TestCase):
         (_, first_end, _, _), (second_start, second_end, _, _) = result
         self.assertGreaterEqual(second_start, first_end)
         self.assertLess(second_start, second_end)
+
+    def test_final_handoff_cues_fit_thirty_second_clip(self):
+        words = [word("Fine.", 29.20, 29.98), word("No", 29.96, 30.00)]
+        result = turns(words, [(29.0, 29.96, "speaker-1"), (29.96, 30.0, "speaker-2")],
+                       duration=30.0)
+        self.assertEqual([speaker for _, _, speaker, _ in result], ["speaker-1", "speaker-2"])
+        (first_start, first_end, _, _), (second_start, second_end, _, _) = result
+        self.assertGreaterEqual(first_start, 0)
+        self.assertLess(first_start, first_end)
+        self.assertLessEqual(first_end, second_start)
+        self.assertLess(second_start, second_end)
+        self.assertLessEqual(second_end, 30.0)
+
+    def test_all_turns_stay_inside_clip_with_short_handoff_and_continuation(self):
+        words = [word("Fine.", 29.97, 30.01), word("No", 29.985, 30.0),
+                 word("way", 29.994, 30.02)]
+        result = turns(words, [(29.95, 29.988, "speaker-1"), (29.988, 30.0, "speaker-2")],
+                       duration=30.0)
+        self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                         [("speaker-1", "Fine."), ("speaker-2", "No way")])
+        previous_end = 0
+        for start, end, _, text in result:
+            with self.subTest(text=text):
+                self.assertLessEqual(end, 30.0)
+                self.assertLess(start, end)
+                self.assertLessEqual(previous_end, start)
+            previous_end = end
 
     def test_lines_separated_by_music_stay_separate_cues(self):
         # Whisper's raw gap is 0.1 s, but the diarized speech is 5.4 s apart.

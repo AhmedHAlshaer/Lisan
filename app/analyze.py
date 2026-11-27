@@ -34,7 +34,7 @@ def reconcile_words(words, duration):
         if key and reconciled:
             previous_start, previous_end, _, previous_key = reconciled[-1]
             if key == previous_key and min(end, previous_end) > max(start, previous_start):
-                reconciled[-1] = (min(start, previous_start), end, text, key)
+                reconciled[-1] = (min(start, previous_start), max(end, previous_end), text, key)
                 continue
         reconciled.append((start, end, text, key))
     return reconciled
@@ -101,15 +101,18 @@ def make_draft(words, speakers, spans, overlaps, duration):
         if (previous and previous["speakerId"] == speaker and previous["overlap"] == overlap
                 and gap <= 0.65 and cue[1] - previous["start"] <= 8):
             previous["text"] += " " + text
-            previous["end"] = max(previous["end"], cue[1])
+            previous["end"] = min(duration, max(previous["end"], cue[1]))
             previous["speakerSuggested"] |= suggested
         else:
             begin, finish = cue
             if previous and begin < previous["end"]:
-                # Nested word estimates at a handoff: share the boundary so both cues stay positive.
-                begin = max(previous["start"] + MIN_CUE, min(previous["end"], (begin + previous["end"]) / 2))
+                # Leave room for both cues when a handoff falls close to the clip end.
+                remaining = duration - previous["start"]
+                earliest = previous["start"] + min(MIN_CUE, remaining / 2)
+                midpoint = (begin + previous["end"]) / 2
+                begin = min(max(earliest, midpoint), math.nextafter(duration, 0))
                 previous["end"] = begin
-                finish = max(finish, begin + MIN_CUE)
+                finish = min(duration, max(finish, begin + MIN_CUE))
             turns.append({
                 "id": f"turn-{len(turns) + 1}", "start": begin, "end": finish,
                 "text": text, "speakerId": speaker, "overlap": overlap,
