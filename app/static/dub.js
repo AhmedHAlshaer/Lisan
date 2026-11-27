@@ -126,7 +126,7 @@ function renderDubLines(job) {
     feedback.className = "message";
     feedback.textContent = line.issues.map((issue) => ({
       missing: "Enter the missing dialogue.",
-      overlong: "Shorten the wording to fit this cue.",
+      overlong: "This may be too long for its cue. Shorten it, or confirm to try it as written.",
       uncertain: "Check the wording and confirm it.",
     })[issue]).join(" ") || "Confirmed";
     const updateConfirm = () => {
@@ -156,21 +156,29 @@ function renderDubLines(job) {
 function updateDubGenerate(job) {
   const stage = job.result?.stage;
   const blocked = job.result?.lines?.some((line) => line.issues.length) || job.draft.size > 0;
-  dubGenerate.textContent = job.lost ? "Check progress" : stage === "review" ? "Generate dub"
+  const kept = stage === "done" && job.result?.keptOriginal?.length > 0;
+  dubGenerate.textContent = job.lost ? "Check progress" : kept ? "Retry English lines"
+    : stage === "review" ? "Generate dub"
     : stage === "failed" ? "Retry dub" : taskStages.has(stage) ? "Processing…" : "Adapt dialogue";
-  dubGenerate.disabled = !canUseDub() || Boolean(job.sending) || (!job.lost &&
+  dubGenerate.disabled = !canUseDub() || Boolean(job.sending) || (!job.lost && !kept &&
     (taskStages.has(stage) || stage === "done" || blocked));
-  dubGenerate.hidden = stage === "done";
+  dubGenerate.hidden = stage === "done" && !kept;
 }
 
 function renderDub(job) {
   const result = job.result;
   const stage = result?.stage;
   updateDubGenerate(job);
-  dubMessage(job.error || result?.error || stageMessages[stage] || "Choose a dialect to adapt the approved dialogue.",
-    Boolean(job.error || result?.error));
+  const kept = stage === "done" ? result?.keptOriginal ?? [] : [];
+  const keptNote = kept.length
+    ? ` ${kept.length === 1 ? "One line keeps" : kept.length + " lines keep"} the original English voice (at `
+      + kept.map((line) => line.start.toFixed(2) + " s").join(", ")
+      + ") because no Arabic take passed screening. Choose Retry English lines to try them again."
+    : "";
+  dubMessage((job.error || result?.error || stageMessages[stage] || "Choose a dialect to adapt the approved dialogue.")
+    + keptNote, Boolean(job.error || result?.error));
   renderDubLines(job);
-  showDubOutput(stage === "done" ? result : null);
+  showDubOutput(result?.videoUrl ? result : null);
 }
 
 function activeDub(job) {

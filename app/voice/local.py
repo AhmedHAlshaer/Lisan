@@ -37,6 +37,10 @@ class ForcedStop(logging.Handler):
                 self.guard = StopReason.TAIL_GUARD
 
 
+NATURAL_LEAD_SECONDS = 0.35
+NATURAL_CHARS_PER_SECOND = 13
+
+
 class RejectedStop(Exception):
     def __init__(self, reason):
         self.reason = reason
@@ -52,16 +56,22 @@ def chatterbox_settings(line, strategy):
     return budget, temperature, repetition_penalty
 
 
+def natural_seconds(text):
+    """Estimate unhurried spoken length; forcing a short line to fill a long cue makes it drone."""
+    return NATURAL_LEAD_SECONDS + len(text.strip()) / NATURAL_CHARS_PER_SECOND
+
+
 def omnivoice_options(line, attempt, strategy):
     """Return OmniVoice generation options for one attempt."""
     # OmniVoice adds 100 ms of padding to each edge even with postprocessing off.
-    target = max(0.0, cue_frames(line) / EXPORT_RATE - 0.2)
+    room = max(0.0, cue_frames(line) / EXPORT_RATE - 0.2)
+    target = min(room, natural_seconds(line["text"]))
     options = {"num_step": 32, "duration": target}
     if strategy is Strategy.FIT_CUE:
         options["duration"] = target * (0.95 if attempt == 2 else 0.9)
     elif strategy is Strategy.CLEAR_SPEECH:
-        # Try the model's natural pacing first; still screen the decoded cue length.
-        options.update(num_step=40, duration=None if attempt == 2 else target)
+        # Unforced pacing can loop for many seconds; keep an estimated natural length.
+        options.update(num_step=40)
     elif strategy is Strategy.STABLE_DECODE:
         options.update(num_step=40, position_temperature=2.0)
     return options

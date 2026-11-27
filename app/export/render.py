@@ -14,6 +14,7 @@ from .manifest import job_file, validate_takes
 RATE = 48_000
 PEAK_LIMIT = 0.995
 CUE_PEAK_TARGET = 0.97
+HOT_SOURCE_TARGET = 10 ** (-2 / 20)
 MIN_CUE_GAIN = 10 ** (-1.5 / 20)
 DURATION_TOLERANCE = 0.002
 AAC_TAIL_FRAMES = 4096
@@ -73,10 +74,14 @@ def mix_audio(original, background, takes):
     if background.shape != original.shape or not np.isfinite(background).all():
         raise ValueError("The separator returned an invalid soundtrack estimate.")
     mixed = original.copy()
-    for cue, dialogue in takes:
+    for index, (cue, dialogue) in enumerate(takes):
         begin, end = (round(cue[key] * RATE) for key in ("start", "end"))
-        if not 0 <= begin < end <= len(original) or len(dialogue) > end - begin:
+        following = cue.get("slotEnd", takes[index + 1][0]["start"] if index + 1 < len(takes) else cue["end"])
+        limit = round(following * RATE)
+        if not 0 <= begin < end <= len(original) or len(dialogue) > max(end, limit) - begin:
             raise ValueError(f"The accepted take for {cue['turnId']} does not fit its cue. Generate a shorter take.")
+        # A take may run on into the silence before the next line.
+        end = max(end, begin + len(dialogue))
 
         # Keep the entire interval between cues unchanged. Place the fades
         # inside the dialogue window to avoid clicks when switching beds.
@@ -107,7 +112,13 @@ def mix_audio(original, background, takes):
                 bed[-fade:] *= ramp[::-1]
             else:
                 bed *= gain
-    _check_peak(mixed, "The mixed audio exceeds the peak limit. Lower the take levels or choose a quieter source.")
+    if not np.isfinite(mixed).all():
+        raise ValueError("The mixed audio is invalid. Retry voice generation.")
+    peak = np.max(np.abs(mixed))
+    if peak >= PEAK_LIMIT:
+        # A mastered film can already be clipped. Lower the whole mix once, evenly,
+        # to leave AAC headroom instead of refusing the source.
+        mixed *= HOT_SOURCE_TARGET / peak
     return mixed
 
 
@@ -137,6 +148,10 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
     job_dir = Path(job_dir).resolve()
     source = Path(source).resolve()
     takes = validate_takes(takes_manifest, review, dialect, job_dir)
+    turns = review["turns"]
+    # A take may run into silence, never into the next reviewed line, voiced or not.
+    slot_ends = {turn["id"]: turns[i + 1]["start"] if i + 1 < len(turns) else turn["end"]
+                 for i, turn in enumerate(turns)}
     target = job_dir / OUTPUT_NAME
     output_path = target.resolve()
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
@@ -172,14 +187,15 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         original = _source_audio(decoded, info)
 
         dialogue = []
-        for cue, path in zip(takes, audio_paths):
+        for index, (cue, path) in enumerate(zip(takes, audio_paths)):
             samples, duration = _decode(path, work / "decoded.wav",
                                         f"Cannot decode audio for {cue['turnId']}. Retry voice generation.")
             if abs(duration - cue["duration"]) > 1 / RATE:
                 raise ValueError(f"Decoded audio duration changed for {cue['turnId']}. Retry voice generation.")
-            if len(samples) > round(cue["end"] * RATE) - round(cue["start"] * RATE):
+            following = slot_ends[cue["turnId"]]
+            if len(samples) > round(max(cue["end"], following) * RATE) - round(cue["start"] * RATE):
                 raise ValueError(f"The accepted take for {cue['turnId']} does not fit its cue. Generate a shorter take.")
-            dialogue.append((cue, samples))
+            dialogue.append((dict(cue, slotEnd=following), samples))
 
         try:
             bed = background(original, separator_model)

@@ -55,8 +55,9 @@ def _cues(review):
         raise ValueError("The approved transcript must list turns in source order.")
     previous_end = 0
     for cue in cues:
-        if cue["overlap"] or cue["start"] < previous_end:
-            raise ValueError(f"Dialogue overlaps at {cue['turnId']}. Review the overlapping turns before exporting.")
+        if cue["start"] < previous_end:
+            raise ValueError(f"The line at {cue['start']:.2f} s starts before the line before it ends. "
+                             "Retime it in review before exporting.")
         previous_end = cue["end"]
     return cues
 
@@ -94,7 +95,9 @@ def validate_takes(manifest, review, dialect, job_dir):
                     or any(not isinstance(check, str) or not check.strip() for check in row["checks"])):
                 raise ValueError(f"The accepted take for {turn_id} has invalid timing or screening metadata.")
 
-    missing = cues.keys() - takes.keys()
+    # A line with a recorded voice failure keeps its original audio in the mix.
+    # With no take at all there is nothing to dub, so every line counts as missing.
+    missing = cues.keys() - takes.keys() - (failures.keys() if takes else set())
     if missing:
         details = ", ".join(f"{key} ({failures[key]['reason']})" if key in failures else key
                             for key in cues if key in missing)
@@ -104,7 +107,7 @@ def validate_takes(manifest, review, dialect, job_dir):
             job_file(job_dir, row["audioPath"])
         except ValueError as error:
             raise ValueError(f"Audio for {turn_id} is unavailable in this dub job. Retry voice generation.") from error
-    return [takes[turn_id] for turn_id in cues]
+    return [takes[turn_id] for turn_id in cues if turn_id in takes]
 
 
 def validate_manifest(manifest, review, dialect, job_dir):

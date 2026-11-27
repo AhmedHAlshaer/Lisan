@@ -18,6 +18,24 @@ from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, w
 from app.review import read_json, save_review
 
 
+MIN_VOICE_SECONDS = 0.3
+
+
+def check_dub_timeline(turns):
+    """Refuse timing a dub cannot voice; the overlap flag stays a review note."""
+    previous_end = 0
+    for index, turn in enumerate(turns):
+        if turn["start"] < previous_end:
+            raise DubError(f"The line at {turn['start']:.2f} s starts before the line before it ends. "
+                           "Retime it in review, then approve again.", HTTPStatus.CONFLICT)
+        following = turns[index + 1]["start"] if index + 1 < len(turns) else turn["end"]
+        # Compare whole milliseconds so a slot of exactly the minimum passes.
+        if round((max(turn["end"], following) - turn["start"]) * 1000) < round(MIN_VOICE_SECONDS * 1000):
+            raise DubError(f"The line at {turn['start']:.2f} s is too short to voice. Join it with the "
+                           "next line or lengthen it in review, then approve again.", HTTPStatus.CONFLICT)
+        previous_end = turn["end"]
+
+
 class DubError(Exception):
     def __init__(self, message, status=HTTPStatus.BAD_REQUEST):
         super().__init__(message)
@@ -60,6 +78,7 @@ class LocalStages:
 
         fresh = {"takes": [], "failures": []}
         if confirmed.keys() - reusable.keys():
+            wav = self.dialogue_stem(wav)
             # The voice CLI renders confirmed rows only. Keep the full timeline
             # for reference selection and withhold already screened rows in this input.
             pending = {**adapted, "lines": [
@@ -86,6 +105,24 @@ class LocalStages:
         save_review(checkpoint, {"adapted": adapted, "voice": combined})
         manifest.write_manifest(job / "voice.json", combined, review, dialect, adapted, job)
         return combined
+
+    def dialogue_stem(self, wav):
+        """Clone voices from separated dialogue when the separator is installed; else the mix."""
+        stem = wav.with_name("dialogue.wav")
+        if stem.is_file():
+            return stem
+        if self.separator_model is None or not self.separator_model.is_file():
+            return wav
+        partial = wav.with_name("dialogue.partial.wav")
+        try:
+            self.run(self.export_python, "export.stem", wav, partial,
+                     "--separator-model", self.separator_model, timeout=900)
+            partial.replace(stem)
+        except (ValueError, OSError):
+            logging.warning("Dialogue separation failed; using the original mix for voice references.")
+            partial.unlink(missing_ok=True)
+            return wav
+        return stem
 
     def export(self, job, original, review, dialect, voice):
         try:
@@ -129,14 +166,20 @@ class DubJob:
     invalidated: set[str] = field(default_factory=set)
     video: Path | None = None
     error: str | None = None
+    kept: list = field(default_factory=list)
+    published: int = 0
 
     def snapshot(self):
         result = {"statusUrl": self.url, "stage": self.stage,
                   "dialect": self.dialect, "reviewRevision": self.review["revision"]}
         if self.stage in {"review", "failed"} and self.adapted is not None:
             result["lines"] = self.adapted["lines"]
-        if self.stage == "done":
-            result.update(videoUrl=self.url + "/preview", downloadUrl=self.url + "/download")
+        if self.video is not None:
+            # A published dub stays playable while kept lines are retried; the
+            # version changes only when a new MP4 replaces it.
+            version = f"?v={self.published}"
+            result.update(videoUrl=self.url + "/preview" + version,
+                          downloadUrl=self.url + "/download" + version, keptOriginal=self.kept)
         if self.error:
             result["error"] = self.error
         return result
@@ -176,12 +219,7 @@ class DubJobs:
             if key in self.by_revision:
                 return self.by_revision[key].snapshot()
             self.check_idle()
-            previous_end = 0
-            for turn in review["turns"]:
-                if turn["overlap"] or turn["start"] < previous_end:
-                    raise DubError(f"Dialogue overlaps at {turn['id']} ({turn['start']:.2f} s). "
-                                   "Choose a clip with speakers who take turns.", HTTPStatus.CONFLICT)
-                previous_end = turn["end"]
+            check_dub_timeline(review["turns"])
             job_id = uuid.uuid4().hex
             directory = upload / job_id
             directory.mkdir(mode=0o700)
@@ -208,7 +246,7 @@ class DubJobs:
         with self.lock:
             job = self.lookup(upload_id, job_id)
             if video:
-                if job.stage != "done":
+                if job.video is None:
                     raise DubError("No finished dub is available.", HTTPStatus.NOT_FOUND)
                 return job.video
             return job.snapshot()
@@ -217,6 +255,11 @@ class DubJobs:
         with self.lock:
             job = self.lookup(upload_id, job_id)
             editable = job.stage in {"review", "failed"}
+            if job.stage == "done" and job.kept and not data:
+                # Retry only the lines that kept their original audio; screened takes are reused.
+                self.check_idle()
+                self.launch(job, "voice")
+                return HTTPStatus.ACCEPTED, job.snapshot()
             if data:
                 if (set(data) != {"turnId", "text"} or not isinstance(data["turnId"], str)
                         or not isinstance(data["text"], str) or not 0 < len(data["text"].strip()) <= 1000):
@@ -249,6 +292,7 @@ class DubJobs:
 
     def run(self, job, stage):
         next_stage, error, video = "failed", None, None
+        published = job.video
         review, dialect = job.review, job.dialect
         try:
             if stage == "adapting":
@@ -268,20 +312,25 @@ class DubJobs:
             failures = {row["turnId"]: row for row in voice["failures"]}
             missing = [(turn, failures.get(turn["id"])) for turn in review["turns"]
                        if turn["id"] not in accepted or turn["id"] in failures]
-            if missing:
+            if len(missing) == len(review["turns"]) or any(failure is None for _, failure in missing):
                 details = []
                 for turn, failure in missing:
                     reason = (f"{failure['reason']} ({failure['attempts']} attempts)"
                               if failure else "No screened take was returned.")
-                    details.append(f"{turn['id']} ({turn['start']:.2f} s): {reason}")
+                    details.append(f"The line at {turn['start']:.2f} s: {reason}")
                 raise ValueError("Missing screened voices. Review the Arabic wording or retry voice generation. "
                                  + " ".join(details))
+            # A line no voice attempt could match keeps its original audio, so the dub still finishes.
+            kept = [{"turnId": turn["id"], "start": turn["start"], "reason": failure["reason"]}
+                    for turn, failure in missing]
             if not self.current(job):
                 raise ValueError("The transcript changed. Approve it again before exporting.")
             with self.lock:
                 job.stage = "exporting"
             output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
             video = self.export_path(output, job)
+            job.kept = kept
+            job.published += 1
             next_stage = "done"
         except (DubError, ValueError) as failure:
             error = str(failure)
@@ -290,6 +339,9 @@ class DubJobs:
             error = "The local dub could not finish. Check the local runtime and try again."
         finally:
             with self.lock:
+                if next_stage == "failed" and published is not None:
+                    # A failed retry of kept lines leaves the published dub and its notes in place.
+                    next_stage, video = "done", published
                 job.stage, job.error, job.video = next_stage, error, video
                 self.running = False
 

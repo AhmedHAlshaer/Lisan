@@ -186,7 +186,7 @@ class DubFlowTest(unittest.TestCase):
             stages.release_voice.set()
             failure = self.wait_state(server, url, "failed")
             self.assertIn("Ending could not be confirmed.", failure["error"])
-            self.assertIn("turn-1", failure["error"])
+            self.assertIn("The line at 2.00 s", failure["error"])
             self.assertNotIn("videoUrl", failure)
             self.assertEqual(stages.calls[-1], ("voice", "egyptian", "رايح فين"))
             saved = request(server, "POST", f"/media/{UPLOAD_ID}/analyze")[1]
@@ -259,8 +259,9 @@ class DubFlowTest(unittest.TestCase):
                              "Retry should screen only the changed and missing lines.")
             self.assertEqual([row["audioPath"] for row in second["takes"]], ["1-turn-1.wav", "2-turn-3.wav"])
             self.assertEqual([row["turnId"] for row in second["failures"]], ["turn-2"])
-            with self.assertRaisesRegex(ValueError, "Missing accepted takes"):
-                validate_takes(second, review, dialect, job)
+            # The failed line keeps its original audio; export mixes the voiced lines.
+            self.assertEqual([row["turnId"] for row in validate_takes(second, review, dialect, job)],
+                             ["turn-1", "turn-3"])
 
             complete = runtime.voice(job, job / "source.wav", review, dialect, edited)
             self.assertEqual(calls[2], ["turn-2"])
@@ -282,9 +283,8 @@ class DubFlowTest(unittest.TestCase):
             self.assertEqual(calls[4], ["turn-3"])
             self.assertEqual(validate_takes(repaired, review, dialect, job)[2]["audioPath"], "5-turn-3.wav")
 
-    def test_clearing_overlap_allows_dub_start_only_when_timings_do_not_intersect(self):
+    def test_overlap_flag_is_a_note_and_only_crossing_timings_refuse_the_dub(self):
         route = f"/media/{UPLOAD_ID}/dub"
-        review_route = f"/media/{UPLOAD_ID}/review"
         for intersecting in (False, True):
             with self.subTest(intersecting=intersecting):
                 stages = FixtureStages()
@@ -293,22 +293,25 @@ class DubFlowTest(unittest.TestCase):
                     Path(tmp), stages, ORIGINAL, review=review,
                 ) as server:
                     status, body, _ = request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": 1})
-                    self.assertEqual(status, 409)
-                    self.assertIn("Dialogue overlaps at turn-1", body["error"])
-                    self.assertEqual(stages.calls, [])
-
-                    status, cleared, _ = request(server, "POST", review_route, {"turnId": "turn-1", "overlap": False})
-                    self.assertEqual(status, 200, cleared)
-                    revision = cleared["revision"]
-                    self.assertEqual(request(server, "POST", review_route, {"approveRevision": revision})[0], 200)
-                    status, body, _ = request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": revision})
                     if intersecting:
                         self.assertEqual(status, 409)
-                        self.assertIn("Dialogue overlaps at turn-1", body["error"])
+                        self.assertIn("The line at 2.00 s starts before the line before it ends", body["error"])
                         self.assertEqual(stages.calls, [])
                     else:
                         self.assertEqual(status, 202, body)
                         self.wait_state(server, body["statusUrl"], "review")
+
+    def test_dub_refuses_a_line_too_short_to_voice(self):
+        route = f"/media/{UPLOAD_ID}/dub"
+        stages = FixtureStages()
+        review = sample_review(ORIGINAL)
+        review["turns"].append({**review["turns"][0], "id": "turn-2", "start": 4, "end": 4.05, "text": "Oh!"})
+        review["turns"].append({**review["turns"][0], "id": "turn-3", "start": 4.05, "end": 5, "text": "Go."})
+        with tempfile.TemporaryDirectory() as tmp, fixture_server(Path(tmp), stages, ORIGINAL, review=review) as server:
+            status, body, _ = request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": 1})
+            self.assertEqual(status, 409)
+            self.assertIn("The line at 4.00 s is too short to voice", body["error"])
+            self.assertEqual(stages.calls, [])
 
     def test_start_rejects_unrecognized_input_and_stale_review(self):
         route = f"/media/{UPLOAD_ID}/dub"
@@ -335,3 +338,150 @@ if __name__ == "__main__":
             Event().wait()
     else:
         unittest.main()
+
+
+class DialogueStemTest(unittest.TestCase):
+    def stages(self, model):
+        from app.dub_jobs import LocalStages
+        return LocalStages(Path("/missing/python"), "omnivoice", Path("/missing/python"), model)
+
+    def test_without_a_separator_voices_clone_from_the_original_mix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "analysis.wav"
+            wav.touch()
+            self.assertEqual(self.stages(None).dialogue_stem(wav), wav)
+
+    def test_an_existing_stem_is_reused_and_a_failed_separation_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wav, model = Path(tmp) / "analysis.wav", Path(tmp) / "model.onnx"
+            wav.touch()
+            model.touch()
+            self.assertEqual(self.stages(model).dialogue_stem(wav), wav)  # runtime missing: fall back
+            self.assertFalse((Path(tmp) / "dialogue.partial.wav").exists())
+            (Path(tmp) / "dialogue.wav").touch()
+            self.assertEqual(self.stages(model).dialogue_stem(wav), Path(tmp) / "dialogue.wav")
+
+
+class KeptOriginalStages(FixtureStages):
+    """Voices the first line; the second fails screening until the retry."""
+
+    def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
+        self.calls.append(("voice", dialect, len(adapted["lines"])))
+        first, second = adapted["lines"]
+        (job / "take.wav").write_bytes(b"synthetic audio bytes")
+        take = lambda line, name: {"turnId": line["turnId"], "speakerId": line["speakerId"],
+                                   "start": line["start"], "end": line["end"], "audioPath": name,
+                                   "duration": 1, "provider": "fixture", "checks": ["fixture"]}
+        takes, failures = [take(first, "take.wav")], []
+        if sum(call[0] == "voice" for call in self.calls) == 1:
+            failures.append({"turnId": second["turnId"], "speakerId": second["speakerId"],
+                             "attempts": 3, "reason": "Ending could not be confirmed."})
+        else:
+            (job / "take-2.wav").write_bytes(b"synthetic audio bytes")
+            takes.append(take(second, "take-2.wav"))
+        return {**source_identity(review, dialect), "takes": takes, "failures": failures}
+
+
+class KeptOriginalTest(unittest.TestCase):
+    wait_state = DubFlowTest.wait_state
+
+    def test_dub_finishes_keeping_an_unvoiced_line_and_retries_it(self):
+        stages = KeptOriginalStages()
+        review = sample_review(ORIGINAL)
+        review["turns"].append({**review["turns"][0], "id": "turn-2", "start": 5, "end": 6, "text": "Go."})
+        route = f"/media/{UPLOAD_ID}/dub"
+        with tempfile.TemporaryDirectory() as tmp, fixture_server(Path(tmp), stages, ORIGINAL, review=review) as server:
+            url = request(server, "POST", route, {"dialect": "saudi", "reviewRevision": 1})[1]["statusUrl"]
+            self.wait_state(server, url, "review")
+            for turn in ("turn-1", "turn-2"):
+                request(server, "POST", url, {"turnId": turn, "text": "يلا"})
+            self.assertEqual(request(server, "POST", url, {})[0], 202)
+            done = self.wait_state(server, url, "done")
+            self.assertEqual([(row["turnId"], row["start"]) for row in done["keptOriginal"]], [("turn-2", 5)])
+            self.assertEqual(request(server, "POST", url, {})[0], 202)
+            retried = self.wait_state(server, url, "done")
+            self.assertEqual(retried["keptOriginal"], [])
+            self.assertEqual([call[0] for call in stages.calls].count("voice"), 2)
+
+
+class TimelineCheckTest(unittest.TestCase):
+    def test_a_slot_of_exactly_the_minimum_passes(self):
+        from app.dub_jobs import check_dub_timeline
+        for start, end in ((1.10, 1.40), (2.00, 2.30)):
+            with self.subTest(start=start):
+                check_dub_timeline([{"start": start, "end": end}])
+
+
+class FailingRetryStages(KeptOriginalStages):
+    def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
+        if [call[0] for call in self.calls].count("voice") == 1:
+            self.calls.append(("voice", dialect, 0))
+            raise ValueError("Local voice failed. Runtime crashed.")
+        return super().voice(job, wav, review, dialect, adapted, invalidated=invalidated)
+
+
+class FailedRetryKeepsDubTest(unittest.TestCase):
+    wait_state = DubFlowTest.wait_state
+
+    def test_a_failed_retry_keeps_the_published_dub_and_its_notes(self):
+        stages = FailingRetryStages()
+        review = sample_review(ORIGINAL)
+        review["turns"].append({**review["turns"][0], "id": "turn-2", "start": 5, "end": 6, "text": "Go."})
+        route = f"/media/{UPLOAD_ID}/dub"
+        with tempfile.TemporaryDirectory() as tmp, fixture_server(Path(tmp), stages, ORIGINAL, review=review) as server:
+            url = request(server, "POST", route, {"dialect": "saudi", "reviewRevision": 1})[1]["statusUrl"]
+            self.wait_state(server, url, "review")
+            for turn in ("turn-1", "turn-2"):
+                request(server, "POST", url, {"turnId": turn, "text": "يلا"})
+            request(server, "POST", url, {})
+            done = self.wait_state(server, url, "done")
+            self.assertEqual(request(server, "GET", done["downloadUrl"])[0], 200)
+            self.assertEqual(request(server, "POST", url, {})[0], 202)
+            for _ in range(250):
+                after = request(server, "GET", url)[1]
+                if after.get("error"):
+                    break
+                Event().wait(.02)
+            self.assertEqual(after["stage"], "done")
+            self.assertIn("Runtime crashed", after["error"])
+            self.assertEqual([row["turnId"] for row in after["keptOriginal"]], ["turn-2"])
+            self.assertEqual(request(server, "GET", after["downloadUrl"])[0], 200)
+
+
+class HeldRetryStages(KeptOriginalStages):
+    def __init__(self):
+        super().__init__()
+        self.retrying, self.release_retry = Event(), Event()
+
+    def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
+        if [call[0] for call in self.calls].count("voice") == 1:
+            self.retrying.set()
+            self.release_retry.wait(5)
+        return super().voice(job, wav, review, dialect, adapted, invalidated=invalidated)
+
+
+class RetryKeepsPlaybackTest(unittest.TestCase):
+    wait_state = DubFlowTest.wait_state
+
+    def test_the_published_dub_stays_playable_while_kept_lines_retry(self):
+        stages = HeldRetryStages()
+        review = sample_review(ORIGINAL)
+        review["turns"].append({**review["turns"][0], "id": "turn-2", "start": 5, "end": 6, "text": "Go."})
+        route = f"/media/{UPLOAD_ID}/dub"
+        with tempfile.TemporaryDirectory() as tmp, fixture_server(Path(tmp), stages, ORIGINAL, review=review) as server:
+            url = request(server, "POST", route, {"dialect": "saudi", "reviewRevision": 1})[1]["statusUrl"]
+            self.wait_state(server, url, "review")
+            for turn in ("turn-1", "turn-2"):
+                request(server, "POST", url, {"turnId": turn, "text": "يلا"})
+            request(server, "POST", url, {})
+            first = self.wait_state(server, url, "done")
+            request(server, "POST", url, {})
+            self.assertTrue(stages.retrying.wait(5))
+            during = request(server, "GET", url)[1]
+            self.assertEqual(during["stage"], "voice")
+            self.assertEqual(during["videoUrl"], first["videoUrl"])
+            self.assertEqual(request(server, "GET", during["downloadUrl"])[0], 200)
+            stages.release_retry.set()
+            after = self.wait_state(server, url, "done")
+            self.assertNotEqual(after["videoUrl"], first["videoUrl"])
+            self.assertEqual(after["keptOriginal"], [])

@@ -309,3 +309,46 @@ class ReviewTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JoinLinesTest(unittest.TestCase):
+    def review(self):
+        from app.review import make_review
+        draft = {"version": 1, "speakers": [{"id": "speaker-1", "name": "Speaker 1"}], "turns": [
+            {"id": "turn-1", "speakerId": "speaker-1", "start": 42.50, "end": 42.86, "overlap": True,
+             "speakerSuggested": False, "text": "Oh,"},
+            {"id": "turn-2", "speakerId": None, "start": 42.86, "end": 42.91, "overlap": False,
+             "speakerSuggested": False, "text": "whatever Tom!"},
+            {"id": "turn-3", "speakerId": "speaker-1", "start": 44.0, "end": 45.0, "overlap": False,
+             "speakerSuggested": False, "text": "We're done."},
+        ]}
+        return make_review("a" * 64, draft)
+
+    def test_join_merges_text_and_timing_and_keeps_the_left_line(self):
+        from app.review import apply_edit
+        review = self.review()
+        review["approved"] = True
+        apply_edit(review, {"turnId": "turn-1", "joinNext": True})
+        first = review["turns"][0]
+        self.assertEqual([turn["id"] for turn in review["turns"]], ["turn-1", "turn-3"])
+        self.assertEqual((first["start"], first["end"], first["text"]), (42.50, 42.91, "Oh, whatever Tom!"))
+        self.assertEqual((first["speakerId"], first["overlap"]), ("speaker-1", True))
+        self.assertEqual((review["revision"], review["approved"]), (1, False))
+        self.assertEqual(len(review["originalDraft"]["turns"]), 3)
+
+    def test_join_refuses_the_last_line_or_a_non_true_value(self):
+        from app.review import ReviewError, apply_edit
+        review = self.review()
+        for edit in ({"turnId": "turn-3", "joinNext": True}, {"turnId": "turn-1", "joinNext": 1},
+                     {"turnId": "turn-1", "joinNext": True, "text": "x"}):
+            with self.subTest(edit=edit), self.assertRaises(ReviewError):
+                apply_edit(review, edit)
+        self.assertEqual((len(review["turns"]), review["revision"]), (3, 0))
+
+    def test_joining_a_nested_fragment_keeps_the_containing_lines_end(self):
+        from app.review import apply_edit
+        review = self.review()
+        review["turns"][0].update(start=1.0, end=2.0)
+        review["turns"][1].update(start=1.2, end=1.25)
+        apply_edit(review, {"turnId": "turn-1", "joinNext": True})
+        self.assertEqual((review["turns"][0]["start"], review["turns"][0]["end"]), (1.0, 2.0))

@@ -130,6 +130,7 @@ class VoiceStageTests(unittest.TestCase):
         # The rounded cue is 12001 frames. Subtracting times first would give 12000.
         window = {"start": 0.4 / 48000, "end": 12000.6 / 48000}
         review["turns"][0].update(window)
+        review["turns"][1]["start"] = adapted["lines"][1]["start"] = window["end"]  # no silence to run on into
         adapted["lines"][0].update(window)
         refs[0].update(window)
         for line in adapted["lines"][1:]:
@@ -227,6 +228,7 @@ class VoiceStageTests(unittest.TestCase):
     def run_line_attempts(self, outcomes):
         """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text)."""
         review, adapted, refs = inputs()
+        review["turns"][1]["start"] = adapted["lines"][1]["start"] = 2  # no silence to run on into
         for line in adapted["lines"][1:]:
             line["issues"] = ["uncertain"]
         calls = []
@@ -272,8 +274,25 @@ class VoiceStageTests(unittest.TestCase):
                                  ("a.wav", Strategy.STABLE_DECODE)])
         self.assertEqual([(row["turnId"], row["attempts"]) for row in manifest["failures"]], [("t1", 3)])
 
+    def test_close_take_is_kept_as_best_effort_after_every_attempt_fails(self):
+        _, manifest = self.run_line_attempts([(1.0, "بدنا نخيم هوم"), (1.0, "بدنا"), (1.0, "كلام تاني")])
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
+        self.assertIn("best_effort", manifest["takes"][0]["checks"])
+        self.assertEqual(manifest["failures"], [])
+
+    def test_a_take_missing_a_word_is_never_kept_as_best_effort(self):
+        # A dropped word can be a negation that reverses the approved meaning.
+        _, manifest = self.run_line_attempts([(1.0, "بدنا نخيم")] * 3)
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
+
+    def test_garbled_or_overlong_takes_are_never_kept(self):
+        _, manifest = self.run_line_attempts([(1.0, "اووووووو"), (3.0, "بدنا نخيم"), (1.0, "كلام تاني")])
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
+
     def test_provider_settings_follow_the_retry_strategy(self):
-        line = {"start": 0, "end": 2}
+        line = {"start": 0, "end": 2, "text": "ا" * 40}  # natural length exceeds the cue
         budgets = {strategy: chatterbox_settings(line, strategy) for strategy in Strategy}
         self.assertEqual(budgets[Strategy.DEFAULT], (175, 0.64, 2.55))
         self.assertEqual(budgets[Strategy.FIT_CUE], (58, 0.54, 2.55))
@@ -285,10 +304,18 @@ class VoiceStageTests(unittest.TestCase):
             fit = omnivoice_options(line, attempt, Strategy.FIT_CUE)
             self.assertEqual(fit["num_step"], 32)
             self.assertAlmostEqual(fit["duration"], 1.8 * scale)
-        self.assertEqual(omnivoice_options(line, 2, Strategy.CLEAR_SPEECH), {"num_step": 40, "duration": None})
-        self.assertEqual(omnivoice_options(line, 3, Strategy.CLEAR_SPEECH), {"num_step": 40, "duration": 1.8})
+        self.assertEqual(omnivoice_options(line, 2, Strategy.CLEAR_SPEECH), {"num_step": 40, "duration": 1.8})
         self.assertEqual(omnivoice_options(line, 2, Strategy.STABLE_DECODE),
                          {"num_step": 40, "duration": 1.8, "position_temperature": 2.0})
+
+    def test_a_short_line_keeps_its_natural_length_in_a_long_cue(self):
+        line = {"start": 0, "end": 3.03, "text": "عندنا"}
+        self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], 0.35 + 5 / 13)
+
+    def test_screening_reads_digits_as_number_words(self):
+        from tools.take_selection import review_take
+        result = review_take("أربعة، تلاتة، اتنين، واحد", "4 3 2 1", StopReason.COMPLETE)
+        self.assertEqual(result.issues, ())
 
     def test_reference_extraction_uses_source_samples_and_skips_overlapping_window(self):
         review, _, _ = inputs()

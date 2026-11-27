@@ -113,3 +113,10 @@ class DraftTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OverlapNoteTest(unittest.TestCase):
+    def test_overlap_flag_does_not_split_one_speakers_sentence(self):
+        words = [word("Oh,", 42.5, 42.8), word("whatever", 42.86, 43.2), word("Tom!", 43.2, 43.6)]
+        draft = make_draft(words, SPEAKERS, [(42.0, 44.0, "speaker-1")], [(42.4, 42.9)], 60)
+        self.assertEqual([(t["text"], t["overlap"]) for t in draft["turns"]], [("Oh, whatever Tom!", True)])

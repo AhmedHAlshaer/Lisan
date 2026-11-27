@@ -67,7 +67,7 @@ function updateApproval() {
   else approvalStatus.textContent = "Approve once the dialogue and speakers are correct.";
 }
 
-function timingControls(turn) {
+function timingControls(turn, hasNext) {
   const controls = document.createElement("div");
   controls.className = "turn-tools";
   const split = document.createElement("button");
@@ -87,6 +87,19 @@ function timingControls(turn) {
     }
     originalVideo.pause();
     saveReview({ turnId: turn.id, splitAt: point }, split.id, "Turn split. Correct the text and speaker for both rows.");
+  });
+  const join = document.createElement("button");
+  join.type = "button";
+  join.textContent = "Join with next line";
+  join.hidden = !hasNext;
+  join.setAttribute("aria-label", `Join with next line for dialogue at ${turn.start.toFixed(2)} seconds`);
+  join.id = turn.id + "-join";
+  join.addEventListener("click", () => {
+    if (pendingText.size || pendingTiming.size) {
+      refuseOnRow(controls, turn, "Save or undo your unsaved edits before joining lines.");
+      return;
+    }
+    saveReview({ turnId: turn.id, joinNext: true }, join.id, "Lines joined. Check the text and speaker.");
   });
   const timing = document.createElement("details");
   timing.open = pendingTiming.has(turn.id);
@@ -133,7 +146,7 @@ function timingControls(turn) {
   summary.id = turn.id + "-timing";
   form.append(save);
   timing.append(summary, form);
-  controls.append(split, timing);
+  controls.append(split, join, timing);
   turnNotice(controls, turn);
   return controls;
 }
@@ -174,7 +187,7 @@ function showDraft(draft, message, focusTarget) {
   analyzeButton.hidden = canEdit;
   const originals = new Map(draft.originalDraft?.turns.map((turn) => [turn.id, turn]));
   const originalSpeakers = new Map(draft.originalDraft?.speakers.map((speaker) => [speaker.id, speaker.name]));
-  for (const turn of draft.turns) {
+  for (const [index, turn] of draft.turns.entries()) {
     const row = document.createElement("li");
     const seek = document.createElement("button");
     const start = turn.start.toFixed(2);
@@ -268,7 +281,7 @@ function showDraft(draft, message, focusTarget) {
       dialogue.append(details);
     }
     dialogue.append(save);
-    if (canEdit) dialogue.append(timingControls(turn));
+    if (canEdit) dialogue.append(timingControls(turn, index + 1 < draft.turns.length));
     row.append(seek, dialogue);
     dialogueTurns.append(row);
   }

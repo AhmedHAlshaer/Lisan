@@ -81,11 +81,24 @@ def add_speaker(review):
     return speaker_id
 
 
+def join_next(review, index):
+    turns = review["turns"]
+    if index + 1 >= len(turns):
+        raise ReviewError("This is the last line. Choose a line that has a line after it.")
+    left, right = turns[index], turns.pop(index + 1)
+    left["text"] = " ".join(part for part in (left["text"].strip(), right["text"].strip()) if part)
+    if left["speakerId"] is None:
+        left["speakerId"], left["speakerSuggested"] = right["speakerId"], right["speakerSuggested"]
+    left["end"] = max(left["end"], right["end"])
+    left["overlap"] = left["overlap"] or right["overlap"]
+
+
 def edit_turn(review, edit, duration):
     fields = set(edit) - {"turnId"}
-    if (fields not in ({"text"}, {"speakerId"}, {"overlap"}, {"start", "end"}, {"splitAt"})
+    if (fields not in ({"text"}, {"speakerId"}, {"overlap"}, {"start", "end"}, {"splitAt"}, {"joinNext"})
             or not isinstance(edit.get("turnId"), str)):
-        raise ReviewError("Choose a line and edit its text, speaker, overlap flag or timing, or split it.")
+        raise ReviewError("Choose a line and edit its text, speaker, overlap flag or timing, split it "
+                          "or join it with the next line.")
     index = next((index for index, turn in enumerate(review["turns"])
                   if turn["id"] == edit["turnId"]), None)
     if index is None:
@@ -109,6 +122,10 @@ def edit_turn(review, edit, duration):
         if type(overlap) is not bool:
             raise ReviewError("Set the overlap flag to true or false.")
         turn["overlap"] = overlap
+    elif "joinNext" in fields:
+        if edit["joinNext"] is not True:
+            raise ReviewError("Set joinNext to true to join this line with the next one.")
+        join_next(review, index)
     else:
         timing_edit(review, index, edit, duration)
 

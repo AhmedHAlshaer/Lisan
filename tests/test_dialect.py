@@ -70,6 +70,12 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(reviewed["lines"][1], manifest["lines"][1])
         self.assertIn("overlong", manifest["lines"][0]["issues"])
 
+    def test_confirming_a_long_line_leaves_the_real_fit_to_the_voice_stage(self):
+        manifest = adapt(REVIEW, "saudi", lambda *_: {})
+        long_text = "هذي جملة طويلة جدا وما تلحق تنقال بهذا الوقت"
+        reviewed = review_line(manifest, REVIEW, "turn-1", long_text)
+        self.assertEqual(reviewed["lines"][0]["issues"], [])
+
     def test_retry_changes_only_requested_lines_and_rejects_a_changed_cue(self):
         manifest = adapt(REVIEW, "palestinian", lambda _dialect, _context, _targets: {})
         first = review_line(manifest, REVIEW, "turn-1", "وين راح؟")

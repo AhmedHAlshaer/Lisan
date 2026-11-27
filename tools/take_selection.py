@@ -35,10 +35,15 @@ def generation_stop(*, token_count: int, token_limit: int, eos: bool,
     return StopReason.UNKNOWN
 
 
+# Speech recognition often writes spoken numbers as digits; compare them as words.
+_NUMBER_WORDS = ("صفر", "واحد", "اتنين", "تلاته", "اربعه", "خمسه", "سته", "سبعه", "تمانيه", "تسعه", "عشره")
+
+
 def normalized_words(text: str) -> list[str]:
     text = unicodedata.normalize("NFKC", text).casefold().translate(_ARABIC_VARIANTS)
     letters = "".join(c for c in text if not unicodedata.combining(c) and c != "ـ")
-    return _WORDS.findall(letters)
+    return [_NUMBER_WORDS[int(word)] if word.isdigit() and int(word) <= 10 else word
+            for word in _WORDS.findall(letters)]
 
 
 def _similarity(expected: str, actual: str) -> float:

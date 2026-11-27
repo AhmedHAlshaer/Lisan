@@ -12,6 +12,11 @@ from tools.take_selection import COMPLETION_CHECKS, StopReason, normalized_words
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
 MAX_ATTEMPTS = 3
+# After every attempt fails strict screening, keep the closest take that fits and
+# is clearly the line, so one hard line does not stop the whole dub.
+BEST_EFFORT_SIMILARITY = 0.55
+# A recognized omission can drop a word such as a negation and reverse the meaning.
+BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "no_verified_speech", "missing_words"}
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -45,6 +50,13 @@ def cue_frames(line):
     return round(line["end"] * EXPORT_RATE) - round(line["start"] * EXPORT_RATE)
 
 
+def slot_ends(review):
+    """A take may run on into the silence before the next reviewed line starts."""
+    turns = review["turns"]
+    return {turn["id"]: max(turn["end"], turns[index + 1]["start"]) if index + 1 < len(turns) else turn["end"]
+            for index, turn in enumerate(turns)}
+
+
 def decoded_pcm(path):
     try:
         with wave.open(str(path), "rb") as stream:
@@ -75,6 +87,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     The transcriber receives the decoded-file path and returns Arabic text.
     """
     lines = confirmed_lines(adapted, review, dialect)
+    slots = slot_ends(review)
     root = Path(job_dir).resolve(strict=True)
     refs = {}
     owners = {}
@@ -108,7 +121,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                     choices = refs[speaker]
                     reference_index = 0
                     overran = False
-                    available_frames = cue_frames(line)
+                    best = None
+                    available_frames = cue_frames(dict(line, end=slots[line["turnId"]]))
                     for attempts in range(1, MAX_ATTEMPTS + 1):
                         path = Path(scratch) / f"{index}-{attempts}.wav"
                         # Keep fitting the cue once a take has overrun, even if the
@@ -122,7 +136,9 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             # A decoder or stop failure says nothing about the clip; use the primary.
                             reference_index = 0
                         try:
-                            args = (dict(line), choices[reference_index], dialect, attempts, path)
+                            # Providers may use the silence before the next line.
+                            args = (dict(line, end=slots[line["turnId"]]), choices[reference_index],
+                                    dialect, attempts, path)
                             stop = provider.synthesize(*args, strategy=strategy)
                             if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
                                 last_issues = [stop.value if isinstance(stop, StopReason) else "unknown"]
@@ -134,6 +150,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 export_frames = (count * EXPORT_RATE + rate - 1) // rate
                                 if export_frames > available_frames:
                                     last_issues.append("take_exceeds_cue")
+                                if (last_issues and result.similarity >= BEST_EFFORT_SIMILARITY
+                                        and not BEST_EFFORT_BLOCKERS.intersection(last_issues)
+                                        and (best is None or result.similarity > best[0])):
+                                    kept = Path(scratch) / f"{index}-best.wav"
+                                    shutil.copyfile(path, kept)
+                                    best = (result.similarity, kept, count / rate, stop)
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
@@ -148,6 +170,16 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         ))
                         break
                     else:
+                        if best is not None:
+                            _, kept, duration, stop = best
+                            target = run / f"take-{index}.wav"
+                            kept.replace(target)
+                            manifest["takes"].append(dict(
+                                info, start=line["start"], end=line["end"], duration=duration,
+                                audioPath=target.relative_to(root).as_posix(), provider=provider.name,
+                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"],
+                            ))
+                            continue
                         action = "Check the speaker reference and approved wording, then rerun voice."
                         if "take_exceeds_cue" in issues:
                             action = ("Generate a shorter take or review the adapted wording for this cue, "

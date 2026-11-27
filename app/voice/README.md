@@ -40,10 +40,18 @@ repetition and the ending using Arabic Whisper. Chatterbox also requires a
 natural EOS without a forced stop. OmniVoice checks that its fixed-length
 decoder filled the codec tokens. Its fixed-length check records decoder
 completion. The tests for spoken completeness are still based on ASR.
-The decoded take must also fit between the cue boundaries after rounding them
+The decoded take must fit between its cue start and the next line's start (the
+silence after a cue is usable; the last line keeps its own end), after rounding
 to 48 kHz frames and accounting for the export resampler's output length.
-An overlong take triggers a retry. OmniVoice budgets for its built-in padding
-when targeting a cue. Rejected attempts are discarded whole.
+An overlong take triggers a retry. OmniVoice targets the shorter of that room
+and an estimated natural length for the text (0.35 s plus 13 characters per
+second), so a one-word line is not stretched across a long cue, and budgets for
+its built-in padding. Screening reads digits 0 to 10 as Arabic number words.
+
+When all attempts fail strict screening, the stage keeps the closest attempt that
+fits, has a character similarity of at least 0.55, no recognized missing words
+and no repeat or missing speech, and records `best_effort` in its checks instead of failing the dub.
+Other rejected attempts are discarded whole.
 
 `voice.json` is the v1 result. `takes` preserve the reviewed cue windows and list
 the decoded WAV duration. A take can be shorter than its cue. `failures`

@@ -98,11 +98,13 @@ def make_draft(words, speakers, spans, overlaps, duration):
         # Two words with diarized speech are as far apart as that speech; a stretched
         # timestamp must not join lines across a music break.
         gap = cue[0] - previous_cue_end if heard and previous_heard else start - previous_end
-        if (previous and previous["speakerId"] == speaker and previous["overlap"] == overlap
+        if (previous and previous["speakerId"] == speaker
                 and gap <= 0.65 and cue[1] - previous["start"] <= 8):
             previous["text"] += " " + text
             previous["end"] = min(duration, max(previous["end"], cue[1]))
             previous["speakerSuggested"] |= suggested
+            # Overlap is a review note; it must not split one speaker's sentence.
+            previous["overlap"] |= overlap
         else:
             begin, finish = cue
             if previous and begin < previous["end"]:

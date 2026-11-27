@@ -90,9 +90,8 @@ class ExportManifestTests(unittest.TestCase):
         self.assertFalse((self.job / "dubbed.mp4").exists())
 
     def test_refuses_overlap_duplicate_results_and_ambiguous_json(self):
-        overlapping = {**self.review, "turns": [{**self.turn, "overlap": True}]}
-        with self.assertRaisesRegex(ValueError, "overlap"):
-            manifest.validate_takes(self.takes, overlapping, "palestinian", self.job)
+        flagged = {**self.review, "turns": [{**self.turn, "overlap": True}]}
+        self.assertEqual(len(manifest.validate_takes(self.takes, flagged, "palestinian", self.job)), 1)
         duplicate = {**self.takes, "takes": [self.take, self.take]}
         with self.assertRaisesRegex(ValueError, r"multiple results for turn-1"):
             manifest.validate_takes(duplicate, self.review, "palestinian", self.job)
@@ -136,12 +135,13 @@ class MixTests(unittest.TestCase):
         np.testing.assert_array_equal(mixed[42_000:], original[42_000:])
         np.testing.assert_allclose(mixed[32_000], [0.65, 0.65], atol=1e-7)
 
-    def test_loud_gap_still_fails_peak_check(self):
+    def test_clipped_gap_is_lowered_evenly_instead_of_refused(self):
         original = np.zeros((48_000, 2), dtype="float32")
         original[36_000, 0] = 1.01
         cue = {"turnId": "turn-1", "start": 0.25, "end": 0.50}
-        with self.assertRaisesRegex(ValueError, "mixed audio exceeds the peak limit"):
-            render.mix_audio(original, np.zeros_like(original), [(cue, original[:4_800])])
+        mixed = render.mix_audio(original, np.zeros_like(original), [(cue, original[:4_800])])
+        # A clipped source is lowered evenly to leave encoder headroom, not refused.
+        self.assertAlmostEqual(float(np.max(np.abs(mixed))), render.HOT_SOURCE_TARGET, places=5)
 
     def test_cue_soundtrack_and_peak(self):
         rate = 48_000
@@ -159,10 +159,23 @@ class MixTests(unittest.TestCase):
         np.testing.assert_allclose(mixed[13_000:23_000], bed[13_000:23_000] + 0.30, atol=1e-7)
         np.testing.assert_array_equal(mixed[25_000:35_000], bed[25_000:35_000])
         np.testing.assert_allclose(mixed[61_000:71_000], bed[61_000:71_000] - 0.30, atol=1e-7)
-        with self.assertRaisesRegex(ValueError, "peak"):
-            render.mix_audio(original, bed, [(cue, voice * 4)])
+        hot = render.mix_audio(original, bed, [(cue, voice * 4)])
+        self.assertAlmostEqual(float(np.max(np.abs(hot))), render.HOT_SOURCE_TARGET, places=5)
         with self.assertRaisesRegex(ValueError, r"turn-1.*fit"):
             render.mix_audio(original, bed, [(cue, np.tile(voice, (3, 1)))])
+
+    def test_take_runs_on_into_silence_but_not_into_the_next_line(self):
+        rate = 48_000
+        original = np.full((2 * rate, 2), 0.05, dtype="float32")
+        bed = np.zeros_like(original)
+        cue = {"turnId": "turn-1", "start": 0.25, "end": 0.50}
+        second_cue = {"turnId": "turn-2", "start": 1.25, "end": 1.75}
+        voice = np.full((30_000, 2), 0.30, dtype="float32")  # 0.625 s, longer than its 0.25 s cue
+        mixed = render.mix_audio(original, bed, [(cue, voice), (second_cue, voice[:12_000])])
+        np.testing.assert_allclose(mixed[13_000:40_000], 0.30, atol=1e-7)
+        np.testing.assert_array_equal(mixed[42_000:60_000], original[42_000:60_000])
+        with self.assertRaisesRegex(ValueError, r"turn-1.*fit"):
+            render.mix_audio(original, bed, [(cue, np.tile(voice, (2, 1))), (second_cue, voice[:12_000])])
 
 
 if __name__ == "__main__":

@@ -64,7 +64,11 @@ def adapt(review, dialect, translator, *, previous=None, retry=None):
 
 
 def review_line(manifest, review, turn_id, text):
-    """Record a human wording correction and keep any length or script warning."""
+    """Record a human wording correction and keep any script warning.
+
+    The length warning is only an estimate; confirming the line lets the voice stage
+    measure the real take against the cue and retry shorter.
+    """
     validate_manifest(manifest, review, manifest["dialect"])
     updated = deepcopy(manifest)
     for turn, line in zip(review["turns"], updated["lines"]):
@@ -72,6 +76,6 @@ def review_line(manifest, review, turn_id, text):
             corrected, issues = adapted_text({"text": text, "uncertain": False}, turn)
             if corrected is None:
                 raise ValueError("Enter dialogue before confirming the line.")
-            line.update(text=corrected, issues=issues)
+            line.update(text=corrected, issues=[issue for issue in issues if issue != "overlong"])
             return updated
     raise ValueError("That turn ID does not exist.")

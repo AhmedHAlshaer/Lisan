@@ -31,7 +31,9 @@ returned by the current successful job when choosing which file to serve.
 The mix uses the estimated stereo background inside the approved dialogue
 cues. It keeps the source PCM between cues before AAC encoding. Loud cues
 can receive up to 1.5 dB of gain reduction, tapered inside their edges, to
-leave room for AAC overshoot. The mix and decoded export must still pass
-the peak limit. Separation can leave some speech or remove sounds that
-resemble speech. Overlapping turns and takes that overrun their cues
-require review or a fresh take.
+leave room for AAC overshoot. When the mix still reaches the peak limit,
+as with an already clipped film soundtrack, the whole mix is lowered evenly
+to -2 dBFS. The decoded export must still pass the peak limit. A take may run
+on into the silence after its cue, never into the next reviewed line. A line
+without an accepted take keeps its source audio. Separation can leave some
+speech or remove sounds that resemble speech.
