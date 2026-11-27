@@ -81,6 +81,7 @@ video { display: block; width: 100%; height: 100%; background: #0b0910; }
 .dialogue-turns details { margin-top: 7px; font-size: 13px; color: var(--muted); }
 .dialogue-turns summary { width: fit-content; cursor: pointer; }
 .dialogue-turns details p { margin: 5px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+.dialogue-turns .overlap-toggle { width: auto; min-height: 36px; margin-bottom: 7px; padding-inline: 12px; }
 .dialogue-turns .save-line { width: auto; margin-top: 8px; padding-inline: 12px; }
 .turn-tools { margin-top: 10px; }
 .turn-tools button { width: auto; min-height: 36px; padding-inline: 12px; }

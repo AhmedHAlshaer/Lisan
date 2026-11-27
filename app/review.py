@@ -68,9 +68,9 @@ def apply_edit(review, edit, *, duration=None):
         return
 
     fields = set(edit) - {"turnId"}
-    if (fields not in ({"text"}, {"speakerId"}, {"start", "end"}, {"splitAt"})
+    if (fields not in ({"text"}, {"speakerId"}, {"overlap"}, {"start", "end"}, {"splitAt"})
             or not isinstance(edit.get("turnId"), str)):
-        raise ReviewError("Choose a line and edit its text, speaker or timing, or split it.")
+        raise ReviewError("Choose a line and edit its text, speaker, overlap flag or timing, or split it.")
     index = next((index for index, turn in enumerate(review["turns"])
                   if turn["id"] == edit["turnId"]), None)
     if index is None:
@@ -91,6 +91,11 @@ def apply_edit(review, edit, *, duration=None):
             raise ReviewError("Choose a speaker from the list.")
         turn["speakerId"] = speaker_id
         turn["speakerSuggested"] = False
+    elif "overlap" in fields:
+        overlap = edit["overlap"]
+        if type(overlap) is not bool:
+            raise ReviewError("Set the overlap flag to true or false.")
+        turn["overlap"] = overlap
     else:
         timing_edit(review, index, edit, duration)
     review["approved"] = False

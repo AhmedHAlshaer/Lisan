@@ -90,12 +90,17 @@ class FixtureStages:
         return {**source_identity(review, dialect), "videoPath": path.name, "duration": 35}
 
 
-def sample_review(original):
+def sample_review(original, *, overlap=False, intersecting=False):
     source = hashlib.sha256(original).hexdigest()
     draft = {"version": 1, "speakers": [{"id": "speaker-1", "name": "Speaker 1"}], "turns": [
-        {"id": "turn-1", "speakerId": "speaker-1", "start": 2, "end": 4, "overlap": False,
+        {"id": "turn-1", "speakerId": "speaker-1", "start": 2, "end": 4, "overlap": overlap,
          "speakerSuggested": True, "text": "Where are you?"}
     ]}
+    if intersecting:
+        draft["turns"].insert(0, {
+            "id": "turn-0", "speakerId": "speaker-1", "start": 1, "end": 3, "overlap": False,
+            "speakerSuggested": False, "text": "Wait!",
+        })
     review = make_review(source, draft)
     apply_edit(review, {"turnId": "turn-1", "text": "Where are you going?"})
     apply_edit(review, {"approveRevision": 1})
@@ -103,13 +108,14 @@ def sample_review(original):
 
 
 @contextmanager
-def fixture_server(directory, stages, original, probe=None):
+def fixture_server(directory, stages, original, probe=None, *, review=None):
     work = directory / "uploads"
     upload = work / UPLOAD_ID
     upload.mkdir(parents=True)
     (upload / "original.mp4").write_bytes(original)
     (upload / "analysis.wav").touch()
-    review = sample_review(original)
+    if review is None:
+        review = sample_review(original)
     (upload / "sha256").write_text(review["sourceId"])
     reviews = directory / "reviews"
     save_review(reviews / (review["sourceId"] + ".json"), review)
@@ -275,6 +281,34 @@ class DubFlowTest(unittest.TestCase):
             repaired = runtime.voice(job, job / "source.wav", review, dialect, edited)
             self.assertEqual(calls[4], ["turn-3"])
             self.assertEqual(validate_takes(repaired, review, dialect, job)[2]["audioPath"], "5-turn-3.wav")
+
+    def test_clearing_overlap_allows_dub_start_only_when_timings_do_not_intersect(self):
+        route = f"/media/{UPLOAD_ID}/dub"
+        review_route = f"/media/{UPLOAD_ID}/review"
+        for intersecting in (False, True):
+            with self.subTest(intersecting=intersecting):
+                stages = FixtureStages()
+                review = sample_review(ORIGINAL, overlap=True, intersecting=intersecting)
+                with tempfile.TemporaryDirectory() as tmp, fixture_server(
+                    Path(tmp), stages, ORIGINAL, review=review,
+                ) as server:
+                    status, body, _ = request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": 1})
+                    self.assertEqual(status, 409)
+                    self.assertIn("Dialogue overlaps at turn-1", body["error"])
+                    self.assertEqual(stages.calls, [])
+
+                    status, cleared, _ = request(server, "POST", review_route, {"turnId": "turn-1", "overlap": False})
+                    self.assertEqual(status, 200, cleared)
+                    revision = cleared["revision"]
+                    self.assertEqual(request(server, "POST", review_route, {"approveRevision": revision})[0], 200)
+                    status, body, _ = request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": revision})
+                    if intersecting:
+                        self.assertEqual(status, 409)
+                        self.assertIn("Dialogue overlaps at turn-1", body["error"])
+                        self.assertEqual(stages.calls, [])
+                    else:
+                        self.assertEqual(status, 202, body)
+                        self.wait_state(server, body["statusUrl"], "review")
 
     def test_start_rejects_unrecognized_input_and_stale_review(self):
         route = f"/media/{UPLOAD_ID}/dub"

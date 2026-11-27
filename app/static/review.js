@@ -208,8 +208,22 @@ function showDraft(draft, message, focusTarget) {
       }
       saveReview({ turnId: turn.id, text: text.value }, text.id, "Dialogue edit saved on this Mac.");
     });
-    dialogue.append(speaker, caption, text);
+    dialogue.append(speaker, caption);
     const original = originals.get(turn.originalTurnId ?? turn.id);
+    if (turn.overlap || original?.overlap) {
+      const overlap = document.createElement("button");
+      overlap.type = "button";
+      overlap.className = "overlap-toggle";
+      overlap.id = turn.id + "-overlap";
+      overlap.disabled = !canEdit || saving;
+      overlap.textContent = turn.overlap ? "Speakers take turns here" : "Mark as overlapping";
+      overlap.setAttribute("aria-label", `${overlap.textContent}, dialogue at ${start} seconds`);
+      overlap.addEventListener("click", () => saveReview(
+        { turnId: turn.id, overlap: !turn.overlap }, overlap.id, "Overlap edit saved on this Mac.",
+      ));
+      dialogue.append(overlap);
+    }
+    dialogue.append(text);
     if (original) {
       const details = document.createElement("details");
       const summary = document.createElement("summary");

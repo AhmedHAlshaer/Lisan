@@ -70,6 +70,38 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(edited["originalDraft"], DRAFT)
         self.assertEqual(self.post(new_upload, "analyze"), edited)
 
+    def test_overlap_edits_preserve_the_turn_and_original_and_clear_approval(self):
+        upload = "1" * 32
+        approved = self.post(upload, "review", {"approveRevision": 0})
+        self.assertTrue(approved["approved"])
+
+        for revision, overlap in enumerate((False, True), start=1):
+            with self.subTest(overlap=overlap):
+                try:
+                    edited = self.post(upload, "review", {"turnId": "turn-2", "overlap": overlap})
+                except HTTPError as error:
+                    self.fail(f"Setting overlap to {overlap} should succeed, got HTTP {error.code}.")
+                self.assertEqual(edited["revision"], revision)
+                self.assertIs(edited["approved"], False)
+                self.assertIs(edited["turns"][1]["overlap"], overlap)
+                self.assertEqual(edited["turns"], [DRAFT["turns"][0], {**DRAFT["turns"][1], "overlap": overlap}])
+                self.assertEqual(edited["originalDraft"], DRAFT)
+                self.assertEqual(self.post(upload, "analyze"), edited)
+                approved = self.post(upload, "review", {"approveRevision": revision})
+                self.assertTrue(approved["approved"])
+
+    def test_rejects_non_boolean_overlap_without_saving(self):
+        upload = "1" * 32
+        self.post(upload, "review", {"approveRevision": 0})
+        saved = self.saved / (SOURCE + ".json")
+        original_bytes = saved.read_bytes()
+        for overlap in ("false", 0, 1, None):
+            with self.subTest(overlap=overlap):
+                with self.assertRaises(HTTPError) as error:
+                    self.post(upload, "review", {"turnId": "turn-2", "overlap": overlap})
+                self.assertEqual(error.exception.code, 400)
+                self.assertEqual(saved.read_bytes(), original_bytes)
+
     def test_reject_invalid_text_and_stale_or_unassigned_approval(self):
         upload = "1" * 32
         for edit in [
