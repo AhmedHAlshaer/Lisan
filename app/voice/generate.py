@@ -71,7 +71,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
-    Providers with synthesize_retry also receive the strategy on retries.
+    Every attempt passes the retry strategy as the strategy keyword.
     The transcriber receives the decoded-file path and returns Arabic text.
     """
     lines = confirmed_lines(adapted, review, dialect)
@@ -92,7 +92,6 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                 choices.append(path)
 
     manifest = dict(source_identity(review, dialect), takes=[], failures=[])
-    synthesize_retry = getattr(provider, "synthesize_retry", None)
     run = Path(mkdtemp(prefix="voice-", dir=root))
     try:
         with TemporaryDirectory(dir=run) as scratch:
@@ -108,18 +107,23 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                     last_issues = []
                     choices = refs[speaker]
                     reference_index = 0
+                    overran = False
                     available_frames = cue_frames(line)
                     for attempts in range(1, MAX_ATTEMPTS + 1):
                         path = Path(scratch) / f"{index}-{attempts}.wav"
-                        strategy = retry_strategy(last_issues) if last_issues else Strategy.DEFAULT
+                        # Keep fitting the cue once a take has overrun, even if the
+                        # shorter budget then stops on a token limit instead.
+                        overran = overran or "take_exceeds_cue" in last_issues
+                        strategy = (Strategy.FIT_CUE if overran else
+                                    retry_strategy(last_issues) if last_issues else Strategy.DEFAULT)
                         if SPEECH_ISSUES.intersection(last_issues):
                             reference_index = min(reference_index + 1, len(choices) - 1)
+                        elif last_issues:
+                            # A decoder or stop failure says nothing about the clip; use the primary.
+                            reference_index = 0
                         try:
                             args = (dict(line), choices[reference_index], dialect, attempts, path)
-                            if last_issues and synthesize_retry is not None:
-                                stop = synthesize_retry(*args, strategy=strategy)
-                            else:
-                                stop = provider.synthesize(*args)
+                            stop = provider.synthesize(*args, strategy=strategy)
                             if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
                                 last_issues = [stop.value if isinstance(stop, StopReason) else "unknown"]
                             else:

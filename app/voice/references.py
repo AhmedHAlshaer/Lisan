@@ -1,4 +1,9 @@
-"""Extract one reusable reference per reviewed speaker from local source PCM."""
+"""Extract up to `count` reusable references per reviewed speaker from local source PCM.
+
+The source is the mono PCM16 analysis copy, or a dialogue stem on that same timeline.
+Speakers without a usable clean turn are omitted, so generation reports their missing
+references.
+"""
 
 import wave
 from pathlib import Path
@@ -9,6 +14,9 @@ from app.dialect.manifest import line_identity
 from .generate import TakeError, decoded_duration
 from .manifest import overlaps_other_speech
 
+# A retry clip shorter than this gives the voice models too little of the speaker to clone.
+MIN_ALTERNATE_SECONDS = 1.0
+
 
 def extract_references(job_dir, source_wav, review):
     """Pick the longest usable clean source turn per speaker."""
@@ -16,7 +24,11 @@ def extract_references(job_dir, source_wav, review):
 
 
 def extract_reference_sets(job_dir, source_wav, review, *, count):
-    """Return ranked sets of clean source turns, at most one per speaker in each set."""
+    """Return `count` ranked sets of clean source turns, at most one per speaker in each set.
+
+    The first set holds each speaker's longest usable turn. Later sets hold retry
+    alternates of at least MIN_ALTERNATE_SECONDS.
+    """
     turns = [line_identity(turn) for turn in review["turns"]]
     candidates = [
         turn for turn in turns
@@ -35,6 +47,8 @@ def extract_reference_sets(job_dir, source_wav, review, *, count):
                 speaker, start, end = turn["speakerId"], turn["start"], turn["end"]
                 choices = found.setdefault(speaker, [])
                 if len(choices) == count or round(end * rate) > source.getnframes():
+                    continue
+                if choices and end - start < MIN_ALTERNATE_SECONDS:
                     continue
                 source.setpos(round(start * rate))
                 sample_count = round(end * rate) - source.tell()

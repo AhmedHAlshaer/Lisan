@@ -42,6 +42,31 @@ class RejectedStop(Exception):
         self.reason = reason
 
 
+def chatterbox_settings(line, strategy):
+    """Return the token budget, temperature and repetition penalty for one attempt."""
+    budget = round(25 * max(7, (line["end"] - line["start"]) * 2 + 0.75))
+    if strategy is Strategy.FIT_CUE:
+        budget = min(budget, max(12, round(25 * cue_frames(line) / EXPORT_RATE) + 8))
+    temperature = 0.64 if strategy is Strategy.DEFAULT else 0.54
+    repetition_penalty = 2.8 if strategy is Strategy.STABLE_DECODE else 2.55
+    return budget, temperature, repetition_penalty
+
+
+def omnivoice_options(line, attempt, strategy):
+    """Return OmniVoice generation options for one attempt."""
+    # OmniVoice adds 100 ms of padding to each edge even with postprocessing off.
+    target = max(0.0, cue_frames(line) / EXPORT_RATE - 0.2)
+    options = {"num_step": 32, "duration": target}
+    if strategy is Strategy.FIT_CUE:
+        options["duration"] = target * (0.95 if attempt == 2 else 0.9)
+    elif strategy is Strategy.CLEAR_SPEECH:
+        # Try the model's natural pacing first; still screen the decoded cue length.
+        options.update(num_step=40, duration=None if attempt == 2 else target)
+    elif strategy is Strategy.STABLE_DECODE:
+        options.update(num_step=40, position_temperature=2.0)
+    return options
+
+
 class Chatterbox:
     name = "lahgtna-chatterbox-v1"
 
@@ -60,12 +85,8 @@ class Chatterbox:
         # This hook sees raw sampling output before Chatterbox filters special tokens.
         handler = ForcedStop()
         logger = logging.getLogger(ALIGNMENT_LOG)
-        budget = round(25 * max(7, (line["end"] - line["start"]) * 2 + 0.75))
-        if strategy is Strategy.FIT_CUE:
-            budget = min(budget, max(12, round(25 * cue_frames(line) / EXPORT_RATE) + 8))
+        budget, temperature, repetition_penalty = chatterbox_settings(line, strategy)
         speech_limit = model.s3gen.flow.input_embedding.num_embeddings
-        temperature = 0.64 if strategy is Strategy.DEFAULT else 0.54
-        repetition_penalty = 2.8 if strategy is Strategy.STABLE_DECODE else 2.55
 
         with _INFERENCE_LOCK:
             if not model.t3.hp.is_multilingual or logger.disabled or logger.manager.disable >= logging.WARNING:
@@ -115,8 +136,6 @@ class Chatterbox:
             raise TakeError("invalid_generated_audio")
         self.soundfile.write(path, signal, model.sr, subtype="PCM_16")
         return StopReason.COMPLETE
-
-    synthesize_retry = synthesize
 
 
 class Whisper:
@@ -212,17 +231,7 @@ class OmniVoice:
                     self.prompts[reference] = model.create_voice_clone_prompt(
                         (signal, rate), ref_text=prompt_text,
                     )
-                # OmniVoice adds 100 ms of padding to each edge even with postprocessing off.
-                spoken_seconds = cue_frames(line) / EXPORT_RATE - 0.2
-                target = max(0.0, spoken_seconds)
-                options = {"num_step": 32, "duration": target}
-                if strategy is Strategy.FIT_CUE:
-                    options["duration"] = target * (0.95 if attempt == 2 else 0.9)
-                elif strategy is Strategy.CLEAR_SPEECH:
-                    # Try the model's natural pacing first; still screen the decoded cue length.
-                    options.update(num_step=40, duration=None if attempt == 2 else target)
-                elif strategy is Strategy.STABLE_DECODE:
-                    options.update(num_step=40, position_temperature=2.0)
+                options = omnivoice_options(line, attempt, strategy)
                 signal, = model.generate(
                     text=line["text"], language=self.languages[dialect],
                     voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
@@ -240,8 +249,6 @@ class OmniVoice:
             raise TakeError("invalid_generated_audio")
         self.soundfile.write(path, signal, model.sampling_rate, subtype="PCM_16")
         return StopReason.FIXED_LENGTH_COMPLETE
-
-    synthesize_retry = synthesize
 
 
 def local_models(cache, checkpoint=None, provider="chatterbox"):

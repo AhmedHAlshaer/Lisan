@@ -6,6 +6,7 @@ import wave
 from pathlib import Path
 
 from app.voice.generate import Strategy, generate_takes
+from app.voice.local import chatterbox_settings, omnivoice_options
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
 from tools.take_selection import StopReason
@@ -56,7 +57,6 @@ class VoiceStageTests(unittest.TestCase):
                     return StopReason.TOKEN_LIMIT
                 return StopReason.COMPLETE
 
-            synthesize_retry = synthesize
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -101,7 +101,6 @@ class VoiceStageTests(unittest.TestCase):
                 audio(path)
                 return StopReason.FIXED_LENGTH_COMPLETE
 
-            synthesize_retry = synthesize
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -153,7 +152,6 @@ class VoiceStageTests(unittest.TestCase):
                     stream.writeframes(struct.pack("<h", attempt) * frames)
                 return StopReason.COMPLETE
 
-            synthesize_retry = synthesize
 
         for fits in (True, False):
             with self.subTest(fits=fits), tempfile.TemporaryDirectory() as temporary:
@@ -213,7 +211,7 @@ class VoiceStageTests(unittest.TestCase):
             class Provider:
                 name = "test"
 
-                def synthesize(self, line, reference, dialect, attempt, path):
+                def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
                     used.append((line["speakerId"], reference.name))
                     audio(path)
                     return StopReason.COMPLETE
@@ -225,6 +223,72 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual(used, [("b", "b-alt.wav")])
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t2"])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
+
+    def run_line_attempts(self, outcomes):
+        """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text)."""
+        review, adapted, refs = inputs()
+        for line in adapted["lines"][1:]:
+            line["issues"] = ["uncertain"]
+        calls = []
+
+        class Provider:
+            name = "test"
+
+            def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+                calls.append((reference.name, strategy))
+                result, _ = outcomes[attempt - 1]
+                if isinstance(result, StopReason):
+                    return result
+                with wave.open(str(path), "wb") as stream:
+                    stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    stream.writeframes(struct.pack("<hh", -100, 100) * int(4000 * result))
+                return StopReason.COMPLETE
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio(root / "a.wav")
+            audio(root / "a-alt.wav")
+            alternate = [{"speakerId": "a", "start": 5, "end": 6, "audioPath": "a-alt.wav"}]
+            # Screening hears the text of the attempt that wrote this file.
+            manifest = generate_takes(root, review, "palestinian", adapted, refs, Provider(),
+                                      lambda path: outcomes[len(calls) - 1][1], alternate_references=alternate)
+        return calls, manifest
+
+    def test_overrun_keeps_fitting_the_cue_after_a_token_limit(self):
+        right = "بدنا نخيم هون"
+        calls, manifest = self.run_line_attempts([(3.0, right), (StopReason.TOKEN_LIMIT, None), (1.0, right)])
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a.wav", Strategy.FIT_CUE),
+                                 ("a.wav", Strategy.FIT_CUE)])
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
+
+    def test_overrun_with_wrong_words_fits_the_cue_on_the_alternate(self):
+        calls, _ = self.run_line_attempts([(3.0, "كلام تاني خالص"), (1.0, "بدنا نخيم هون")])
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.FIT_CUE)])
+
+    def test_decoder_failure_on_the_alternate_returns_to_the_primary(self):
+        calls, manifest = self.run_line_attempts([
+            (1.0, "كلام تاني خالص"), (StopReason.REPETITION_GUARD, None), (1.0, "كلام تاني خالص")])
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.CLEAR_SPEECH),
+                                 ("a.wav", Strategy.STABLE_DECODE)])
+        self.assertEqual([(row["turnId"], row["attempts"]) for row in manifest["failures"]], [("t1", 3)])
+
+    def test_provider_settings_follow_the_retry_strategy(self):
+        line = {"start": 0, "end": 2}
+        budgets = {strategy: chatterbox_settings(line, strategy) for strategy in Strategy}
+        self.assertEqual(budgets[Strategy.DEFAULT], (175, 0.64, 2.55))
+        self.assertEqual(budgets[Strategy.FIT_CUE], (58, 0.54, 2.55))
+        self.assertEqual(budgets[Strategy.CLEAR_SPEECH], (175, 0.54, 2.55))
+        self.assertEqual(budgets[Strategy.STABLE_DECODE], (175, 0.54, 2.8))
+
+        self.assertEqual(omnivoice_options(line, 1, Strategy.DEFAULT), {"num_step": 32, "duration": 1.8})
+        for attempt, scale in ((2, 0.95), (3, 0.9)):
+            fit = omnivoice_options(line, attempt, Strategy.FIT_CUE)
+            self.assertEqual(fit["num_step"], 32)
+            self.assertAlmostEqual(fit["duration"], 1.8 * scale)
+        self.assertEqual(omnivoice_options(line, 2, Strategy.CLEAR_SPEECH), {"num_step": 40, "duration": None})
+        self.assertEqual(omnivoice_options(line, 3, Strategy.CLEAR_SPEECH), {"num_step": 40, "duration": 1.8})
+        self.assertEqual(omnivoice_options(line, 2, Strategy.STABLE_DECODE),
+                         {"num_step": 40, "duration": 1.8, "position_temperature": 2.0})
 
     def test_reference_extraction_uses_source_samples_and_skips_overlapping_window(self):
         review, _, _ = inputs()
@@ -253,6 +317,9 @@ class VoiceStageTests(unittest.TestCase):
                              [("a", 0, 2), ("b", 6, 7)])
             self.assertEqual([(r["speakerId"], r["start"], r["end"]) for r in alternate], [("a", 5, 6)])
             self.assertNotEqual(primary[0]["audioPath"], alternate[0]["audioPath"])
+            review["turns"][2]["end"] = 5.5  # too short to clone a voice from
+            _, alternate = extract_reference_sets(root, source, review, count=2)
+            self.assertEqual(alternate, [])
 
     def test_manifest_checks_cue_identity_completeness_and_path_containment(self):
         review, adapted, _ = inputs()

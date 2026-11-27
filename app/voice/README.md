@@ -11,8 +11,8 @@ voice_home="$HOME/Library/Application Support/Language Converter/Voice Test"
 ```
 
 `--source-wav` uses mono PCM16 audio on the source timeline. It chooses the
-longest usable turn without overlap and extracts a second clean turn for retry
-when available. A dialogue
+longest usable turn without overlap and extracts a second clean turn of at
+least 1 s for retry when available. A dialogue
 stem on the same timeline can improve the reference. Use
 `--references "$job_dir/references.json"` with already extracted clean WAVs.
 The JSON is the v1 array of rows with `speakerId`, `start`, `end`, and
@@ -31,7 +31,8 @@ The stage tries each confirmed line up to three times with the same approved
 words and speaker. On a cue overrun, OmniVoice targets a shorter duration and
 Chatterbox uses a smaller token budget. A transcript or ending failure can
 switch to the alternate clip of the same speaker. Decoder and stop failures
-retry with more conservative sampling. With explicit `--references`, a retry
+retry with more conservative sampling on the primary clip. Once a line has
+overrun, later attempts keep the shorter cue target. With explicit `--references`, a retry
 uses the supplied reference.
 
 Each attempt screens decoded mono PCM, word coverage, unexpected
