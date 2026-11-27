@@ -31,6 +31,10 @@ def timing_edit(review, index, edit, duration):
         point = edit["splitAt"]
         if type(point) not in (int, float) or not turn["start"] < point < turn["end"]:
             raise ReviewError("Move the playhead inside this dialogue turn before splitting.")
+        if index + 1 < len(turns) and point > turns[index + 1]["start"]:
+            # The new row would start after its successor and break source order.
+            raise ReviewError("This turn overlaps the next turn. Retime the two turns so they "
+                              "no longer overlap, then split.")
         right = {
             **turn, "id": f"turn-{uuid4().hex}", "start": point, "text": "",
             "speakerId": None, "speakerSuggested": False,

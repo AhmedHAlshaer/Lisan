@@ -23,6 +23,27 @@ originalVideo.addEventListener("timeupdate", () => {
 });
 originalVideo.addEventListener("pause", () => { playbackEnd = null; });
 
+let rowNotice = null;
+
+function turnNotice(controls, turn) {
+  // Show a refusal beside the pressed row, where it can't be scrolled out of view.
+  controls.querySelector(".turn-notice")?.remove();
+  if (rowNotice?.turnId !== turn.id) return;
+  const notice = document.createElement("p");
+  notice.className = "message error turn-notice";
+  notice.setAttribute("role", "alert");
+  notice.textContent = rowNotice.message;
+  controls.append(notice);
+}
+
+function refuseOnRow(controls, turn, message) {
+  rowNotice = { turnId: turn.id, message };
+  analysisMessage(message, true);
+  // Only the latest refusal stays on screen.
+  for (const notice of dialogueTurns.querySelectorAll(".turn-notice")) notice.remove();
+  turnNotice(controls, turn);
+}
+
 function analysisMessage(message, error = false) {
   analysisStatus.textContent = message;
   analysisStatus.classList.toggle("error", error);
@@ -53,12 +74,12 @@ function timingControls(turn) {
   split.id = turn.id + "-split";
   split.addEventListener("click", () => {
     if (pendingText.has(turn.id) || pendingTiming.has(turn.id)) {
-      analysisMessage("Save this line’s edits before splitting it.", true);
+      refuseOnRow(controls, turn, "Save this line’s edits before splitting it.");
       return;
     }
     const point = Math.round(originalVideo.currentTime * 1000) / 1000;
     if (!(turn.start < point && point < turn.end)) {
-      analysisMessage("Move the playhead inside this dialogue turn before splitting.", true);
+      refuseOnRow(controls, turn, "Move the playhead inside this dialogue turn before splitting.");
       return;
     }
     originalVideo.pause();
@@ -67,7 +88,9 @@ function timingControls(turn) {
   const timing = document.createElement("details");
   timing.open = pendingTiming.has(turn.id);
   const summary = document.createElement("summary");
+  const at = `for dialogue at ${turn.start.toFixed(2)} seconds`;
   summary.textContent = "Edit timing";
+  summary.setAttribute("aria-label", `Edit timing ${at}`);
   const form = document.createElement("form");
   form.className = "turn-timing";
   const fields = ["start", "end"].map((key) => {
@@ -75,6 +98,7 @@ function timingControls(turn) {
     label.textContent = key === "start" ? "Start (s)" : "End (s)";
     const field = document.createElement("input");
     field.id = turn.id + "-" + key;
+    field.setAttribute("aria-label", `${key === "start" ? "Start" : "End"} in seconds ${at}`);
     field.type = "number";
     field.required = true;
     field.min = 0;
@@ -88,6 +112,7 @@ function timingControls(turn) {
   const save = document.createElement("button");
   save.type = "submit";
   save.textContent = "Save timing";
+  save.setAttribute("aria-label", `Save timing ${at}`);
   save.disabled = !pendingTiming.has(turn.id);
   form.addEventListener("input", () => {
     const changed = start.valueAsNumber !== turn.start || end.valueAsNumber !== turn.end;
@@ -106,6 +131,7 @@ function timingControls(turn) {
   form.append(save);
   timing.append(summary, form);
   controls.append(split, timing);
+  turnNotice(controls, turn);
   return controls;
 }
 
@@ -214,6 +240,7 @@ async function saveReview(edit, focusTarget, successMessage) {
   analyzeButton.disabled = true;
   for (const control of dialogueTurns.querySelectorAll("select, textarea, input, button")) control.disabled = true;
   updateApproval();
+  rowNotice = null;
   analysisMessage("Saving review…");
   let message = successMessage;
   let failed = false;
@@ -243,6 +270,7 @@ async function saveReview(edit, focusTarget, successMessage) {
     if (requested === reviewUrl) {
       saving = false;
       analyzeButton.disabled = false;
+      if (failed && typeof edit.turnId === "string") rowNotice = { turnId: edit.turnId, message };
       showDraft(currentDraft, message, focusTarget);
       if (failed) analysisMessage(message, true);
     }
@@ -262,6 +290,7 @@ document.addEventListener("video-prepared", (event) => {
   saving = false;
   pendingText.clear();
   pendingTiming.clear();
+  rowNotice = null;
   playbackEnd = null;
   dialogueTurns.replaceChildren();
   draftSection.hidden = false;

@@ -50,7 +50,7 @@ reviews. `POST` to `reviewUrl` accepts one JSON action and returns the updated r
 
 - `{"turnId":"turn-1","text":"See the bear."}` saves the English dialogue.
 - `{"turnId":"turn-1","speakerId":"speaker-2"}` assigns a speaker. Use `null` to clear it or `"new"` to create and assign a speaker.
-- `{"turnId":"turn-1","splitAt":1.2}` splits strictly inside the turn at the specified time in seconds. The left row keeps its text and speaker. Fill in the new row's text and speaker before reapproval.
+- `{"turnId":"turn-1","splitAt":1.2}` splits strictly inside the turn at the specified time in seconds. The left row keeps its text and speaker. Fill in the new row's text and speaker before reapproval. A split later than the next row's start is refused with HTTP 400 and saves nothing, because the new row would break source order; retime the overlapping rows first.
 - `{"turnId":"turn-1","start":0.75,"end":1.2}` saves new bounds in seconds on the uploaded analysis timeline.
 - `{"approveRevision":2}` approves exactly that revision, provided the transcript has at least one turn and every turn has dialogue and a speaker.
 

@@ -146,7 +146,29 @@ class ReviewTest(unittest.TestCase):
             with self.subTest(edit=edit), self.assertRaises(HTTPError) as error:
                 self.post(upload, "review", {"turnId": "turn-1", **edit})
             self.assertEqual(error.exception.code, 400)
+        for edit in [
+            {"start": 1.4, "end": 3.01},  # past the clip end, with no later row to cross
+            {"start": 1.0, "end": 2.1},  # starts before the previous row ends
+        ]:
+            with self.subTest(edit=edit), self.assertRaises(HTTPError) as error:
+                self.post(upload, "review", {"turnId": "turn-2", **edit})
+            self.assertEqual(error.exception.code, 400)
         self.assertEqual(self.post(upload, "analyze"), initial)
+
+    def test_split_past_the_next_row_start_is_refused_unchanged(self):
+        upload = "2" * 32
+        self.prepare(upload, initial=False)
+        overlapping = json.loads(json.dumps(DRAFT))
+        overlapping["turns"][0]["end"] = 1.6  # analysis already overlaps turn-2 at 1.4
+        (self.work / upload / "draft.json").write_text(json.dumps(overlapping))
+        initial = self.post(upload, "analyze")
+        with self.assertRaises(HTTPError) as error:
+            self.post(upload, "review", {"turnId": "turn-1", "splitAt": 1.5})
+        self.assertEqual(error.exception.code, 400)
+        self.assertIn("next turn", json.load(error.exception)["error"])
+        self.assertEqual(self.post(upload, "analyze"), initial)
+        split = self.post(upload, "review", {"turnId": "turn-1", "splitAt": 1.4})
+        self.assertEqual([turn["start"] for turn in split["turns"]], [0.75, 1.4, 1.4])
 
     def test_recovers_original_for_an_earlier_saved_speaker_edit(self):
         upload = "1" * 32
