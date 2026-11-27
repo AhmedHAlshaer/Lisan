@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import re
 import wave
 from pathlib import Path
 
@@ -16,9 +17,9 @@ NEMOTRON = "nvidia/Nemotron-3-Diarization"
 NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
 
 
-def make_draft(words, speakers, spans, overlaps, duration):
-    """Align word times to speakers, then reconcile short boundary fragments."""
-    timed_words = []
+def reconcile_words(words, duration):
+    """Collapse overlapping copies in Whisper's time-ordered word estimates."""
+    reconciled = []
     for word in words:
         text = word["text"].strip()
         start, end = word["timestamp"]
@@ -28,6 +29,21 @@ def make_draft(words, speakers, spans, overlaps, duration):
         end = max(start, min(duration, end))
         if not text:
             continue
+        # Ignore surrounding punctuation while keeping apostrophes inside words.
+        key = re.sub(r"^[\W_]+|[\W_]+$", "", text).casefold()
+        if key and reconciled:
+            previous_start, previous_end, _, previous_key = reconciled[-1]
+            if key == previous_key and min(end, previous_end) > max(start, previous_start):
+                reconciled[-1] = (min(start, previous_start), end, text, key)
+                continue
+        reconciled.append((start, end, text, key))
+    return reconciled
+
+
+def make_draft(words, speakers, spans, overlaps, duration):
+    """Align word times to speakers, then reconcile short boundary fragments."""
+    timed_words = []
+    for start, end, text, _ in reconcile_words(words, duration):
         if start == end:
             # Whisper can give a short word no duration; keep it as a brief word at that time.
             start, end = max(0, end - ZERO_WORD), min(duration, start + ZERO_WORD)

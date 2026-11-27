@@ -15,6 +15,28 @@ def turns(words, spans, overlaps=()):
 
 
 class DraftTests(unittest.TestCase):
+    def test_overlapping_duplicate_keeps_earlier_start_and_later_punctuation(self):
+        words = [word("FOUR", 23.10, 23.38), word("four,", 23.30, 23.50)]
+        result = turns(words, [(23.0, 24.0, "speaker-1")])
+        self.assertEqual(result, [(23.10, 23.50, "speaker-1", "four,")])
+
+    def test_deliberate_repeats_with_touching_or_separate_times_are_kept(self):
+        words = [word("no,", 23.0, 23.20), word("no,", 23.20, 23.40),
+                 word("no.", 23.41, 23.60)]
+        result = turns(words, [(23.0, 24.0, "speaker-1")])
+        self.assertEqual(result, [(23.0, 23.60, "speaker-1", "no, no, no.")])
+
+    def test_countdown_with_overlapping_window_estimates_keeps_each_word_once(self):
+        words = [
+            word("five,", 22.90, 23.12),
+            word("four", 23.12, 23.40), word("four,", 23.32, 23.46),
+            word("three", 23.46, 23.78), word("three,", 23.72, 23.86),
+            word("two,", 23.86, 24.02), word("one,", 24.02, 24.22),
+            word("go", 24.22, 24.50),
+        ]
+        result = turns(words, [(22.85, 24.55, "speaker-1")])
+        self.assertEqual(result, [(22.90, 24.50, "speaker-1", "five, four, three, two, one, go")])
+
     def test_word_stretched_across_music_keeps_its_speaker_and_real_start(self):
         # Whisper can time the first word of a line from the end of the previous speech.
         words = [word("You're", 12.96, 23.40), word("a", 23.40, 23.60), word("jerk.", 23.60, 24.30)]
