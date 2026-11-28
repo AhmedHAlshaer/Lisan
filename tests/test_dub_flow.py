@@ -14,6 +14,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -26,7 +27,7 @@ from app.dialect.manifest import line_identity, source_identity
 from app.dub_jobs import LocalStages
 from app.export.manifest import validate_takes
 from app.voice.manifest import confirmed_lines, write_manifest
-from app.review import apply_edit, make_review, save_review
+from app.review import apply_edit, make_review, read_json, save_review
 from app.server import IntakeServer
 
 
@@ -557,3 +558,41 @@ class VoiceFallbackTest(unittest.TestCase):
                                             {"omnivoice": {"turn-2", "turn-3"}}, before=broken)
         self.assertEqual([t["turnId"] for t in result["takes"]], ["turn-1"])
         self.assertEqual([row["turnId"] for row in result["failures"]], ["turn-2", "turn-3"])
+
+
+class DubItTest(unittest.TestCase):
+    """Dub it runs from an unapproved draft to finished dubs with no manual step."""
+
+    def test_dub_it_cleans_approves_confirms_and_retries_through_the_server(self):
+        stages = KeptOriginalStages()
+        source = hashlib.sha256(ORIGINAL).hexdigest()
+        draft = {"version": 1, "speakers": [{"id": "speaker-1", "name": "Speaker 1"}], "turns": [
+            {"id": "turn-1", "speakerId": "speaker-1", "start": 2, "end": 4, "overlap": False,
+             "speakerSuggested": True, "text": "Where are you?"},
+            {"id": "turn-2", "speakerId": "speaker-1", "start": 4, "end": 4.1, "overlap": False,
+             "speakerSuggested": True, "text": "Now"},
+            {"id": "turn-3", "speakerId": None, "start": 4.1, "end": 6, "overlap": True,
+             "speakerSuggested": False, "text": "Go."},
+        ]}
+        review = make_review(source, draft)
+        route = f"/media/{UPLOAD_ID}/quick"
+        with tempfile.TemporaryDirectory() as tmp, fixture_server(Path(tmp), stages, ORIGINAL, review=review) as server:
+            self.assertEqual(request(server, "GET", route)[0], 404)
+            self.assertEqual(request(server, "POST", route, {"dialects": ["klingon"]})[0], 400)
+            status, started, _ = request(server, "POST", route, {"dialects": ["saudi", "egyptian"]})
+            self.assertEqual(status, 202)
+            self.assertEqual([run["dialect"] for run in started["dialects"]], ["saudi", "egyptian"])
+            deadline = time.monotonic() + 10
+            while (snapshot := request(server, "GET", route)[1])["running"]:
+                self.assertLess(time.monotonic(), deadline, snapshot)
+                time.sleep(0.05)
+            self.assertEqual(snapshot["step"], "done", snapshot)
+            for run in snapshot["dialects"]:
+                self.assertEqual((run["step"], run["keptOriginal"]), ("done", []), run)
+                self.assertEqual(request(server, "GET", run["videoUrl"])[0], 200)
+            saved = read_json(Path(tmp) / "reviews" / (source + ".json"))
+            self.assertTrue(saved["approved"])
+            self.assertEqual([(t["start"], t["end"], t["speakerId"]) for t in saved["turns"]],
+                             [(2, 4, "speaker-1"), (4, 6, "speaker-1")])
+            # Saudi kept one line, then its single automatic retry voiced it.
+            self.assertEqual([call[0] for call in stages.calls].count("voice"), 3)

@@ -326,6 +326,7 @@ async function saveReview(edit, focusTarget, successMessage) {
         focusTarget = saved.speakers.length > 1 ? edit.into + "-merge" : speakersTitle.id;
       }
       currentDraft = saved;
+      document.dispatchEvent(new CustomEvent("review-changed"));
     }
   } catch {
     message = "Could not confirm the review was saved. Check that the app is running and try again.";

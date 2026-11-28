@@ -9,6 +9,7 @@
   <script src="/upload.js" defer></script>
   <script src="/review.js" defer></script>
   <script src="/dub.js" defer></script>
+  <script src="/quick.js" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -19,7 +20,7 @@
   </header>
   <main>
     <h1>Upload an <em>English video</em></h1>
-    <p class="intro">Choose a clip to prepare its audio and preview the original.</p>
+    <p class="intro">Choose a clip, pick a dialect and press Dub it.</p>
     <div class="workspace">
       <section class="card upload" aria-labelledby="source-title">
         <h2 id="source-title">Source video</h2>
@@ -39,6 +40,7 @@
           <h2 id="preview-title">Original preview</h2>
           <span id="duration" class="duration" hidden></span>
         </div>
+        <div id="quick-player" class="quick-player" role="group" aria-label="Audio language" hidden></div>
         <div id="dub-preview-controls" class="dub-preview-controls" role="group" aria-label="Preview audio" hidden>
           <button id="dub-english" type="button" aria-pressed="true">English</button>
           <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
@@ -51,12 +53,30 @@
           </div>
           <video id="preview-video" controls playsinline preload="metadata" aria-label="Original video" hidden></video>
           <video id="dub-video" controls playsinline preload="metadata" aria-label="Arabic dub" hidden></video>
+          <video id="quick-video" controls playsinline preload="metadata" aria-label="Arabic dub from Dub it" hidden></video>
         </div>
         <p id="dub-playback-error" class="message error" role="status" hidden></p>
         <p id="preview-name" class="preview-name" hidden></p>
         <p id="playback-error" class="message error" role="status" hidden></p>
       </section>
     </div>
+    <section class="card quick" id="quick" aria-labelledby="quick-title" hidden>
+      <h2 id="quick-title">Dub it</h2>
+      <div class="quick-actions">
+        <label for="quick-dialect">Arabic dialect</label>
+        <select id="quick-dialect">
+          <option value="all">All three</option>
+          <option value="saudi">Saudi</option>
+          <option value="palestinian">Palestinian</option>
+          <option value="egyptian">Egyptian</option>
+        </select>
+        <button id="quick-start" type="button">Dub it</button>
+      </div>
+      <p class="message" id="quick-status" role="status"></p>
+      <ol class="quick-progress" id="quick-progress"></ol>
+    </section>
+    <details class="edit-tools" id="edit-tools">
+      <summary>Edit transcript and Arabic lines</summary>
     <section class="card transcript" id="transcript" aria-labelledby="transcript-title" hidden>
       <div class="transcript-heading">
         <h2 id="transcript-title">Review transcript</h2>
@@ -87,6 +107,7 @@
       <p class="message" id="dub-status" role="status" tabindex="-1"></p>
       <ol class="dub-lines" id="dub-lines"></ol>
     </section>
+    </details>
   </main>
 </body>
 </html>

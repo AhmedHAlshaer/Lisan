@@ -23,6 +23,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
+from app.one_click import QuickDubs, clean_and_approve
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
@@ -30,6 +31,7 @@ BLOCK_BYTES = 64 * 1024
 MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
 ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
 REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
+QUICK_ROUTE = re.compile(r"/media/([0-9a-f]{32})/quick")
 DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview|download))?)?")
 DATA_DIR = Path.home() / "Library/Application Support/Language Converter"
 VOICE_TEST_DIR = DATA_DIR / "Voice Test"
@@ -41,6 +43,7 @@ STATIC_FILES = {
     "/review.js": ("review.js", "text/javascript; charset=utf-8"),
     "/dub.js": ("dub.js", "text/javascript; charset=utf-8"),
     "/dub.css": ("dub.css", "text/css; charset=utf-8"),
+    "/quick.js": ("quick.js", "text/javascript; charset=utf-8"),
 }
 
 
@@ -111,7 +114,87 @@ class IntakeServer(ThreadingHTTPServer):
         self.review_lock = Lock()
         self.analysis_lock = Lock()
         self.dub_jobs = DubJobs(work_dir, review_dir, dub_stages)
+        self.quick_dubs = QuickDubs(self.dub_jobs, self.prepare_quick_dub, self.approved_revision)
         super().__init__(("127.0.0.1", port), IntakeHandler)
+
+    def analyze_upload(self, upload_id):
+        working = self.work_dir / upload_id
+        audio = working / "analysis.wav"
+        cached = working / "draft.json"
+        if not audio.is_file():
+            raise UploadError("Prepare the video again before analyzing it.", HTTPStatus.NOT_FOUND)
+        saved = self.review_path(working)
+        if saved.is_file():
+            review = read_json(saved)
+            if "originalDraft" in review:
+                return review
+        if cached.is_file():
+            return self.review_from_draft(saved, read_json(cached))
+        if not self.analysis_lock.acquire(blocking=False):
+            raise UploadError("Another clip is being analyzed. Try again when it finishes.", HTTPStatus.CONFLICT)
+        try:
+            if cached.is_file():
+                return self.review_from_draft(saved, read_json(cached))
+            if not self.analysis_python.is_file() or not self.model_cache.is_dir():
+                raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
+                                  HTTPStatus.SERVICE_UNAVAILABLE)
+            env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
+            process = subprocess.run(
+                [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
+                 "--cache", self.model_cache],
+                capture_output=True, check=True, timeout=180, env=env,
+            )
+            result = json.loads(process.stdout)
+            temporary = working / "draft.json.tmp"
+            temporary.write_bytes(process.stdout)
+            temporary.replace(cached)
+            return self.review_from_draft(saved, result)
+        except subprocess.TimeoutExpired as error:
+            raise UploadError("Dialogue analysis timed out. Try analyzing again.",
+                              HTTPStatus.GATEWAY_TIMEOUT) from error
+        except (subprocess.CalledProcessError, ValueError) as error:
+            raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
+                              HTTPStatus.SERVICE_UNAVAILABLE) from error
+        finally:
+            self.analysis_lock.release()
+
+    def review_from_draft(self, saved, draft):
+        with self.review_lock:
+            if not saved.is_file():
+                return make_review(saved.stem, draft)
+            prior = read_json(saved)
+            if "originalDraft" in prior:
+                return prior
+            review = make_review(saved.stem, draft, edited=prior)
+            save_review(saved, review)
+            return review
+
+    def review_path(self, working):
+        if not (working / "sha256").is_file():
+            raise UploadError("Prepare the video again before reviewing it.", HTTPStatus.NOT_FOUND)
+        return self.review_dir / ((working / "sha256").read_text() + ".json")
+
+    def approved_revision(self, upload_id):
+        try:
+            return self.dub_jobs.approved_review(self.work_dir / upload_id)["revision"]
+        except (DubError, OSError, ValueError):
+            return None
+
+    def prepare_quick_dub(self, upload_id):
+        """Analyze when needed, then clean and approve the saved review for Dub it."""
+        working = self.work_dir / upload_id
+        try:
+            draft = self.analyze_upload(upload_id)
+        except UploadError as error:
+            raise DubError(str(error), error.status) from error
+        saved = self.review_path(working)
+        with self.review_lock:
+            review = read_json(saved) if saved.is_file() else draft
+            if "originalDraft" not in review:
+                raise DubError("Restore the original draft in Edit before using Dub it.", HTTPStatus.CONFLICT)
+            if clean_and_approve(review):
+                save_review(saved, review)
+        return review
 
 
 class IntakeHandler(BaseHTTPRequestHandler):
@@ -141,6 +224,13 @@ class IntakeHandler(BaseHTTPRequestHandler):
             name, content_type = STATIC_FILES[route]
             data = (APP_DIR / "static" / name).read_bytes()
             self.send_content(HTTPStatus.OK, content_type, data)
+            return
+        quick = QUICK_ROUTE.fullmatch(route)
+        if quick:
+            try:
+                self.send_json(HTTPStatus.OK, self.server.quick_dubs.get(quick[1]))
+            except DubError as error:
+                self.send_json(error.status, {"error": str(error)})
             return
         dub = DUB_ROUTE.fullmatch(route)
         if dub and dub[2]:
@@ -215,7 +305,13 @@ class IntakeHandler(BaseHTTPRequestHandler):
             match = ANALYSIS_ROUTE.fullmatch(route.path)
             review = REVIEW_ROUTE.fullmatch(route.path)
             dub = DUB_ROUTE.fullmatch(route.path)
-            if dub and not dub[3]:
+            quick = QUICK_ROUTE.fullmatch(route.path)
+            if quick:
+                if not (self.server.work_dir / quick[1] / "analysis.wav").is_file():
+                    raise DubError("Prepare the video again before dubbing it.", HTTPStatus.NOT_FOUND)
+                result = self.server.quick_dubs.start(quick[1], self.read_dub_request())
+                status = HTTPStatus.ACCEPTED
+            elif dub and not dub[3]:
                 data = self.read_dub_request()
                 if dub[2]:
                     status, result = self.server.dub_jobs.update(dub[1], dub[2], data)
@@ -256,61 +352,10 @@ class IntakeHandler(BaseHTTPRequestHandler):
             raise DubError("The dub request could not be read.") from error
 
     def analyze_upload(self, upload_id):
-        working = self.server.work_dir / upload_id
-        audio = working / "analysis.wav"
-        cached = working / "draft.json"
-        if not audio.is_file():
-            raise UploadError("Prepare the video again before analyzing it.", HTTPStatus.NOT_FOUND)
-        saved = self.review_path(working)
-        if saved.is_file():
-            review = read_json(saved)
-            if "originalDraft" in review:
-                return review
-        if cached.is_file():
-            return self.review_from_draft(saved, read_json(cached))
-        if not self.server.analysis_lock.acquire(blocking=False):
-            raise UploadError("Another clip is being analyzed. Try again when it finishes.", HTTPStatus.CONFLICT)
-        try:
-            if cached.is_file():
-                return self.review_from_draft(saved, read_json(cached))
-            if not self.server.analysis_python.is_file() or not self.server.model_cache.is_dir():
-                raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
-                                  HTTPStatus.SERVICE_UNAVAILABLE)
-            env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
-            process = subprocess.run(
-                [self.server.analysis_python, "-B", APP_DIR / "analyze.py", audio,
-                 "--cache", self.server.model_cache],
-                capture_output=True, check=True, timeout=180, env=env,
-            )
-            result = json.loads(process.stdout)
-            temporary = working / "draft.json.tmp"
-            temporary.write_bytes(process.stdout)
-            temporary.replace(cached)
-            return self.review_from_draft(saved, result)
-        except subprocess.TimeoutExpired as error:
-            raise UploadError("Dialogue analysis timed out. Try analyzing again.",
-                              HTTPStatus.GATEWAY_TIMEOUT) from error
-        except (subprocess.CalledProcessError, ValueError) as error:
-            raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
-                              HTTPStatus.SERVICE_UNAVAILABLE) from error
-        finally:
-            self.server.analysis_lock.release()
-
-    def review_from_draft(self, saved, draft):
-        with self.server.review_lock:
-            if not saved.is_file():
-                return make_review(saved.stem, draft)
-            prior = read_json(saved)
-            if "originalDraft" in prior:
-                return prior
-            review = make_review(saved.stem, draft, edited=prior)
-            save_review(saved, review)
-            return review
+        return self.server.analyze_upload(upload_id)
 
     def review_path(self, working):
-        if not (working / "sha256").is_file():
-            raise UploadError("Prepare the video again before reviewing it.", HTTPStatus.NOT_FOUND)
-        return self.server.review_dir / ((working / "sha256").read_text() + ".json")
+        return self.server.review_path(working)
 
     def edit_review(self, upload_id):
         try:
@@ -383,7 +428,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
-            "dubUrl": f"/media/{upload_id}/dub",
+            "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",
         }
 
     def send_json(self, status, contents):

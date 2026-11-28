@@ -46,6 +46,13 @@ class DubError(Exception):
         self.status = status
 
 
+class DubBusy(DubError):
+    """The single local voice slot is taken by another dub."""
+
+    def __init__(self):
+        super().__init__("Another dub is processing. Try again when it finishes.", HTTPStatus.CONFLICT)
+
+
 @dataclass(frozen=True)
 class LocalStages:
     voice_python: Path
@@ -332,7 +339,7 @@ class DubJobs:
 
     def check_idle(self):
         if self.running:
-            raise DubError("Another dub is processing. Try again when it finishes.", HTTPStatus.CONFLICT)
+            raise DubBusy()
 
     def launch(self, job, stage):
         job.stage, job.error = stage, None
