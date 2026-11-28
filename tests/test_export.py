@@ -115,9 +115,8 @@ class ExportManifestTests(unittest.TestCase):
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
 class MixTests(unittest.TestCase):
-    def test_loud_cue_gets_headroom_without_changing_gaps_or_quiet_cues(self):
+    def test_loud_cue_gets_headroom_easing_over_the_soundtrack_and_quiet_cues_stay(self):
         original = np.full((48_000, 2), 0.30, dtype="float32")
-        original[9_000, 1] = 0.90
         bed = np.full_like(original, 0.52)
         loud_voice = np.full((12_000, 2), 0.58, dtype="float32")
         loud_voice[:, 1] *= -1
@@ -128,40 +127,40 @@ class MixTests(unittest.TestCase):
         mixed = render.mix_audio(original, bed, [(loud, loud_voice), (quiet, quiet_voice)])
 
         # Allow room for codec overshoot while retaining most of the cue's gain.
-        self.assertLess(float(np.max(np.abs(mixed[12_000:24_000]))), 0.985)
+        self.assertLess(float(np.max(np.abs(mixed))), 0.985)
         self.assertGreater(float(mixed[18_000, 0]), 0.94)
         self.assertAlmostEqual(float(mixed[18_000, 1] / mixed[18_000, 0]), -0.06 / 1.10, places=6)
-        np.testing.assert_array_equal(mixed[12_000], original[12_000])
-        np.testing.assert_array_equal(mixed[23_999], original[23_999])
-        np.testing.assert_array_equal(mixed[:12_000], original[:12_000])
-        np.testing.assert_array_equal(mixed[24_000:30_000], original[24_000:30_000])
-        np.testing.assert_array_equal(mixed[42_000:], original[42_000:])
+        fade = round(render.BED_FADE_SECONDS * render.RATE)
+        np.testing.assert_array_equal(mixed[:12_000 - fade], bed[:12_000 - fade])
+        self.assertLess(float(mixed[11_999, 0]), 0.52, "the dip starts before the cue, over the soundtrack")
+        np.testing.assert_array_equal(mixed[24_000 + fade:30_000], bed[24_000 + fade:30_000])
+        np.testing.assert_array_equal(mixed[42_000:], bed[42_000:])
         np.testing.assert_allclose(mixed[32_000], [0.65, 0.65], atol=1e-7)
 
-    def test_clipped_gap_is_lowered_evenly_instead_of_refused(self):
-        original = np.zeros((48_000, 2), dtype="float32")
-        original[36_000, 0] = 1.01
+    def test_a_clipped_soundtrack_is_lowered_evenly_instead_of_refused(self):
+        bed = np.zeros((48_000, 2), dtype="float32")
+        bed[36_000, 0] = 1.01
         cue = {"turnId": "turn-1", "start": 0.25, "end": 0.50}
-        mixed = render.mix_audio(original, np.zeros_like(original), [(cue, original[:4_800])])
-        # A clipped source is lowered evenly to leave encoder headroom, not refused.
+        mixed = render.mix_audio(np.zeros_like(bed), bed, [(cue, np.zeros((4_800, 2), dtype="float32"))])
         self.assertAlmostEqual(float(np.max(np.abs(mixed))), render.HOT_SOURCE_TARGET, places=5)
 
-    def test_cue_soundtrack_and_peak(self):
+    def test_original_speech_is_replaced_everywhere_except_lines_that_keep_it(self):
         rate = 48_000
         t = np.arange(2 * rate) / rate
         bed = (0.08 * np.cos(2 * np.pi * 120 * t)[:, None] * np.array([1, -1])).astype("float32")
         original = bed + (0.25 * np.cos(2 * np.pi * 220 * t)[:, None]).astype("float32")
         cue = {"turnId": "turn-1", "start": 0.25, "end": 0.75}
-        second_cue = {"turnId": "turn-2", "start": 1.25, "end": 1.75}
         voice = np.full((12_000, 2), 0.30, dtype="float32")
-        mixed = render.mix_audio(original, bed, [(cue, voice), (second_cue, -voice)])
+        # English the transcript missed (before, between and after lines) never plays.
+        mixed = render.mix_audio(original, bed, [(cue, voice)], kept=[(1.25, 1.75)])
         self.assertEqual(mixed.shape, (96_000, 2))
-        np.testing.assert_array_equal(mixed[:12_000], original[:12_000])
-        np.testing.assert_array_equal(mixed[36_000:60_000], original[36_000:60_000])
-        np.testing.assert_array_equal(mixed[84_000:], original[84_000:])
-        np.testing.assert_allclose(mixed[13_000:23_000], bed[13_000:23_000] + 0.30, atol=1e-7)
-        np.testing.assert_array_equal(mixed[25_000:35_000], bed[25_000:35_000])
-        np.testing.assert_allclose(mixed[61_000:71_000], bed[61_000:71_000] - 0.30, atol=1e-7)
+        np.testing.assert_array_equal(mixed[:12_000], bed[:12_000])
+        np.testing.assert_allclose(mixed[12_240:23_760], bed[12_240:23_760] + 0.30, atol=1e-7)
+        np.testing.assert_array_equal(mixed[25_000:59_000], bed[25_000:59_000])
+        # A line that keeps its original audio keeps it, faded in and out.
+        fade = round(render.BED_FADE_SECONDS * rate)
+        np.testing.assert_array_equal(mixed[60_000 + fade:84_000 - fade], original[60_000 + fade:84_000 - fade])
+        np.testing.assert_array_equal(mixed[85_000:], bed[85_000:])
         hot = render.mix_audio(original, bed, [(cue, voice * 4)])
         self.assertAlmostEqual(float(np.max(np.abs(hot))), render.HOT_SOURCE_TARGET, places=5)
         with self.assertRaisesRegex(ValueError, r"turn-1.*fit"):
@@ -176,9 +175,41 @@ class MixTests(unittest.TestCase):
         voice = np.full((30_000, 2), 0.30, dtype="float32")  # 0.625 s, longer than its 0.25 s cue
         mixed = render.mix_audio(original, bed, [(cue, voice), (second_cue, voice[:12_000])])
         np.testing.assert_allclose(mixed[13_000:40_000], 0.30, atol=1e-7)
-        np.testing.assert_array_equal(mixed[42_000:60_000], original[42_000:60_000])
+        np.testing.assert_array_equal(mixed[42_000:60_000], bed[42_000:60_000])
         with self.assertRaisesRegex(ValueError, r"turn-1.*fit"):
             render.mix_audio(original, bed, [(cue, np.tile(voice, (2, 1))), (second_cue, voice[:12_000])])
+
+
+class LevelTests(unittest.TestCase):
+    def tone(self, amplitude, seconds=0.5):
+        t = np.arange(round(seconds * render.RATE)) / render.RATE
+        return np.repeat((amplitude * np.sin(2 * np.pi * 200 * t)).astype("float32")[:, None], 2, axis=1)
+
+    def test_every_take_is_brought_to_the_original_speaking_level(self):
+        target = render.speech_level(self.tone(0.1))
+        hot, quiet = self.tone(0.8), self.tone(0.05)
+        leveled = render.level_takes([({"turnId": "a"}, hot), ({"turnId": "b"}, quiet)], target)
+        for _, samples in leveled:
+            self.assertAlmostEqual(render.speech_level(samples), target, places=4)
+
+    def test_pauses_do_not_count_and_boosts_are_limited_more_than_cuts(self):
+        speech = np.concatenate([self.tone(0.2), np.zeros((24_000, 2), dtype="float32")])
+        self.assertAlmostEqual(render.speech_level(speech), render.speech_level(self.tone(0.2)), places=6)
+        whisper = self.tone(0.001)
+        (_, boosted), = render.level_takes([({"turnId": "a"}, whisper)], render.speech_level(self.tone(1.0)))
+        self.assertAlmostEqual(float(np.max(np.abs(boosted))), 0.001 * render.MAX_LEVEL_BOOST, places=5)
+        shout = self.tone(0.9)
+        (_, cut), = render.level_takes([({"turnId": "a"}, shout)], render.speech_level(self.tone(0.03)))
+        self.assertAlmostEqual(render.speech_level(cut), render.speech_level(self.tone(0.03)), places=5)
+        silent = np.zeros((4_800, 2), dtype="float32")
+        self.assertIs(render.level_takes([({"turnId": "a"}, silent)], 0.0)[0][1], silent)
+
+    def test_the_target_is_the_original_speech_inside_reviewed_lines(self):
+        bed = self.tone(0.3, 2.0)
+        original = bed.copy()
+        original[24_000:48_000] += self.tone(0.1)
+        level = render.dialogue_level(original, bed, [(0.5, 1.0)])
+        self.assertAlmostEqual(level, render.speech_level(self.tone(0.1)), places=5)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,14 @@ CUE_PEAK_TARGET = 0.97
 HOT_SOURCE_TARGET = 10 ** (-2 / 20)
 MIN_CUE_GAIN = 10 ** (-1.5 / 20)
 AAC_TAIL_FRAMES = 4096
+# Each take is brought to the original dialogue's speaking level. Turning a hot take down is
+# safe; turning a quiet one up also raises its noise, so boosts are limited more tightly.
+MAX_LEVEL_BOOST = 10 ** (12 / 20)
+MAX_LEVEL_CUT = 10 ** (30 / 20)
+LEVEL_FRAME_SECONDS = 0.02
+# Frames this far below a signal's loudest frame are pauses, not speech, when measuring level.
+ACTIVE_RANGE_DB = 30
+BED_FADE_SECONDS = 0.015
 OUTPUT_NAME = "dubbed.mp4"
 
 
@@ -93,13 +101,73 @@ def _check_peak(samples, message):
         raise ValueError(message)
 
 
-def mix_audio(original, background, takes):
-    """Blend the estimate inside each cue and place the take at its start."""
+def speech_level(samples):
+    """RMS over the frames that carry speech (within ACTIVE_RANGE_DB of the loudest), or 0."""
+    import numpy as np
+
+    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+    hop = max(1, round(LEVEL_FRAME_SECONDS * RATE))
+    frames = len(mono) // hop
+    if frames == 0:
+        return 0.0
+    power = np.mean(mono[:frames * hop].reshape(frames, hop).astype(np.float64) ** 2, axis=1)
+    if power.max() <= 0:
+        return 0.0
+    active = power >= power.max() * 10 ** (-ACTIVE_RANGE_DB / 10)
+    return float(np.sqrt(power[active].mean()))
+
+
+def dialogue_level(original, background, windows):
+    """The original speech's level inside the reviewed line windows (original minus soundtrack)."""
+    import numpy as np
+
+    parts = [original[round(start * RATE):round(end * RATE)] - background[round(start * RATE):round(end * RATE)]
+             for start, end in windows]
+    parts = [part for part in parts if len(part)]
+    return speech_level(np.concatenate(parts)) if parts else 0.0
+
+
+def level_takes(takes, target):
+    """Scale each take to `target` speech level, so no line jumps out or drops away."""
+    if target <= 0:
+        return takes
+    leveled = []
+    for cue, samples in takes:
+        level = speech_level(samples)
+        gain = 1.0 if level <= 0 else min(MAX_LEVEL_BOOST, max(1 / MAX_LEVEL_CUT, target / level))
+        leveled.append((cue, samples * gain))
+    return leveled
+
+
+def _crossfade(mixed, source, begin, end, fade):
+    """Put `source[begin:end]` into `mixed`, fading in and out over `fade` frames."""
+    import numpy as np
+
+    if fade:
+        up = np.linspace(0, 1, fade, endpoint=False, dtype=mixed.dtype)[:, None]
+        mixed[begin:begin + fade] = mixed[begin:begin + fade] * (1 - up) + source[begin:begin + fade] * up
+        mixed[end - fade:end] = (mixed[end - fade:end] * up[::-1] + source[end - fade:end] * (1 - up[::-1]))
+        mixed[begin + fade:end - fade] = source[begin + fade:end - fade]
+    else:
+        mixed[begin:end] = source[begin:end]
+
+
+def mix_audio(original, background, takes, kept=()):
+    """Lay each take over the soundtrack estimate, which replaces the original speech everywhere.
+
+    The estimate covers the whole clip, so English the transcript missed (a line cut
+    short, an unlisted word) never plays under the Arabic. `kept` lists (start, end)
+    windows of reviewed lines that keep their original audio; those keep the original.
+    """
     import numpy as np
 
     if background.shape != original.shape or not np.isfinite(background).all():
         raise ValueError("The separator returned an invalid soundtrack estimate.")
-    mixed = original.copy()
+    mixed = background.copy()
+    for start, end in kept:
+        begin, finish = max(0, round(start * RATE)), min(len(original), round(end * RATE))
+        if finish > begin:
+            _crossfade(mixed, original, begin, finish, min(round(BED_FADE_SECONDS * RATE), (finish - begin) // 2))
     for index, (cue, dialogue) in enumerate(takes):
         begin, end = (round(cue[key] * RATE) for key in ("start", "end"))
         following = cue.get("slotEnd", takes[index + 1][0]["start"] if index + 1 < len(takes) else cue["end"])
@@ -109,16 +177,7 @@ def mix_audio(original, background, takes):
         # A take may run on into the silence before the next line.
         end = max(end, begin + len(dialogue))
 
-        # Keep the entire interval between cues unchanged. Place the fades
-        # inside the dialogue window to avoid clicks when switching beds.
-        fade = min(round(0.015 * RATE), (end - begin) // 2)
         bed = mixed[begin:end]
-        bed[:] = background[begin:end]
-        if fade:
-            up = np.linspace(0, 1, fade, endpoint=False, dtype=original.dtype)[:, None]
-            bed[:fade] = original[begin:begin + fade] * (1 - up) + bed[:fade] * up
-            bed[-fade:] = original[end - fade:end] * (1 - up[::-1]) + bed[-fade:] * up[::-1]
-
         edge = min(round(0.005 * RATE), len(dialogue) // 2)
         if edge > 1:
             dialogue = dialogue.copy()
@@ -128,16 +187,14 @@ def mix_audio(original, background, takes):
         bed[:len(dialogue)] += dialogue
         peak = np.max(np.abs(bed))
         if peak > CUE_PEAK_TARGET:
-            # Leave AAC headroom with a small stereo-linked change inside
-            # this cue. Return to unity at the original soundtrack edges.
+            # Leave AAC headroom with a small stereo-linked change over this cue,
+            # easing in and out over the soundtrack just outside it.
             gain = max(MIN_CUE_GAIN, CUE_PEAK_TARGET / peak)
-            if fade:
-                ramp = 1 - (1 - gain) * up
-                bed[:fade] *= ramp
-                bed[fade:-fade] *= gain
-                bed[-fade:] *= ramp[::-1]
-            else:
-                bed *= gain
+            bed *= gain
+            fade = round(BED_FADE_SECONDS * RATE)
+            before, after = max(0, begin - fade), min(len(mixed), end + fade)
+            mixed[before:begin] *= np.linspace(1, gain, begin - before, dtype=mixed.dtype)[:, None]
+            mixed[end:after] *= np.linspace(gain, 1, after - end, dtype=mixed.dtype)[:, None]
     if not np.isfinite(mixed).all():
         raise ValueError("The mixed audio is invalid. Retry voice generation.")
     peak = np.max(np.abs(mixed))
@@ -226,7 +283,10 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
             bed = background(original, separator_model)
         except Exception as error:
             raise ValueError("Local voice separation failed. Check the ONNX model and installed export runtime.") from error
-        mixed = mix_audio(original, bed, dialogue)
+        voiced = {cue["turnId"] for cue, _ in dialogue}
+        kept = [(turn["start"], turn["end"]) for turn in turns if turn["id"] not in voiced]
+        speaking = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
+        mixed = mix_audio(original, bed, level_takes(dialogue, speaking), kept)
 
         wav, aac, candidate = (work / name for name in ("mix.wav", "mix.m4a", OUTPUT_NAME))
         import numpy as np

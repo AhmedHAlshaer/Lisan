@@ -28,12 +28,19 @@ writes `dubbed.mp4` only after checking playback timing and decoded audio.
 A failed retry leaves a previous successful file intact. Use the manifest
 returned by the current successful job when choosing which file to serve.
 
-The mix uses the estimated stereo background inside the approved dialogue
-cues. It keeps the source PCM between cues before AAC encoding. Loud cues
-can receive up to 1.5 dB of gain reduction, tapered inside their edges, to
-leave room for AAC overshoot. When the mix still reaches the peak limit,
+The mix uses the estimated stereo background for the whole clip, so English
+the transcript missed (a line that starts late, an unlisted word, a trailing
+"thank you") never plays under the Arabic. A reviewed line without an accepted
+take keeps its source audio, crossfaded in and out. Non-speech vocal sounds such
+as grunts are part of the speech estimate and are removed with it.
+
+Each take is set to the original dialogue's speaking level: the RMS of the
+frames within 30 dB of the loudest, measured on the source minus the background
+inside the reviewed lines. Takes may be turned down by up to 30 dB but up by
+at most 12 dB, since a boost also raises noise. Loud cues can receive up to
+1.5 dB of gain reduction, eased in and out over the soundtrack just outside the
+cue, to leave room for AAC overshoot. When the mix still reaches the peak limit,
 as with an already clipped film soundtrack, the whole mix is lowered evenly
 to -2 dBFS. The decoded export must still pass the peak limit. A take may run
-on into the silence after its cue, never into the next reviewed line. A line
-without an accepted take keeps its source audio. Separation can leave some
-speech or remove sounds that resemble speech.
+on into the silence after its cue, never into the next reviewed line.
+Separation can leave some speech or remove sounds that resemble speech.
