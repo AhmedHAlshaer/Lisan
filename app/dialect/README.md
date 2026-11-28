@@ -86,3 +86,13 @@ rendering of a brief interruption. In the full-clip test it returned eight
 Palestinian lines and the Egyptian request returned HTTP 500. The Saudi batch
 was skipped after that error. The newer model remains an experimental option
 via `--model qwen3.5:4b-q4_K_M`. A fluent review is pending.
+
+## Model fallback
+
+The dub runs a translation chain: Jais 3 7B first, then Qwen 3.5 4B, then AraT5 v2.
+Each later model retranslates only the lines that are unusable on their face:
+missing, not Arabic, or looping. A later line replaces one only when it is usable,
+or when the earlier line had no text. A model's own `uncertain` flag asks for a
+human look, not another model, and stays on the line for confirmation. A model that
+cannot run or crashes is skipped. Translation provenance per line is not recorded
+yet; the server log names each model that retried lines.

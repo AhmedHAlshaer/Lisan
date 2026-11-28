@@ -7,18 +7,22 @@ import os
 import subprocess
 import uuid
 from dataclasses import dataclass, field
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 
-from app.dialect.adapt import adapt, review_line
-from app.dialect.local import translate
+from app.dialect.adapt import adapt_with_fallback, review_line
+from app.dialect.arat5 import MODEL_ID as ARAT5_MODEL
+from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.review import read_json, save_review
 
 
 MIN_VOICE_SECONDS = 0.3
+# Each later model retries only the lines the earlier ones flagged.
+TRANSLATION_CHAIN = (DEFAULT_MODEL, QWEN35_MODEL, ARAT5_MODEL)
 
 
 def check_dub_timeline(turns):
@@ -48,9 +52,13 @@ class LocalStages:
     voice_provider: str
     export_python: Path
     separator_model: Path | None
+    # A second voice model for the lines the first one could not voice.
+    fallback_python: Path | None = None
+    fallback_provider: str | None = None
 
     def adapt(self, review, dialect):
-        return adapt(review, dialect, translate)
+        translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
+        return adapt_with_fallback(review, dialect, translators, log=logging.info)
 
     def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
         try:
@@ -81,18 +89,8 @@ class LocalStages:
             wav = self.dialogue_stem(wav)
             # The voice CLI renders confirmed rows only. Keep the full timeline
             # for reference selection and withhold already screened rows in this input.
-            pending = {**adapted, "lines": [
-                {**line, "issues": ["uncertain"]} if line["turnId"] in reusable else line
-                for line in adapted["lines"]
-            ]}
-            with TemporaryDirectory(prefix="screening-", dir=job) as work:
-                adaptation = Path(work) / "adapted.json"
-                output = Path(work) / "voice.json"
-                write_manifest(adaptation, pending, review, dialect)
-                self.run(self.voice_python, "voice", job, job / "review.json", dialect, adaptation,
-                         "--source-wav", wav, "--provider", self.voice_provider,
-                         "--output", str(output.relative_to(job)), timeout=3600)
-                fresh = manifest.read_manifest(output, review, dialect, pending, job)
+            fresh = self.screen_with_fallback(job, wav, review, dialect, adapted,
+                                              set(confirmed) - set(reusable))
 
         takes = {**reusable, **{take["turnId"]: take for take in fresh["takes"]}}
         combined = {**source_identity(review, dialect),
@@ -105,6 +103,57 @@ class LocalStages:
         save_review(checkpoint, {"adapted": adapted, "voice": combined})
         manifest.write_manifest(job / "voice.json", combined, review, dialect, adapted, job)
         return combined
+
+    def voice_chain(self):
+        chain = [(self.voice_python, self.voice_provider)]
+        if self.fallback_python and self.fallback_provider:
+            chain.append((self.fallback_python, self.fallback_provider))
+        return chain
+
+    def screen_with_fallback(self, job, wav, review, dialect, adapted, turn_ids):
+        """Voice `turn_ids` with each installed provider in turn, passing on only failed lines."""
+        available = [(python, provider) for python, provider in self.voice_chain() if python.is_file()]
+        if not available:
+            # Report the configured runtime as before.
+            return self.screen(job, wav, review, dialect, adapted, turn_ids, *self.voice_chain()[0])
+        result, pending, error = None, set(turn_ids), None
+        for python, provider in available:
+            try:
+                attempt = self.screen(job, wav, review, dialect, adapted, pending, python, provider)
+            except (ValueError, OSError) as failure:
+                logging.warning("Voice model %s could not run: %s", provider, failure)
+                error = failure
+                continue
+            if result is None:
+                result = attempt
+            else:
+                voiced = {take["turnId"] for take in attempt["takes"]}
+                result = {"takes": result["takes"] + attempt["takes"],
+                          "failures": [row for row in result["failures"] if row["turnId"] not in voiced]}
+            pending = {row["turnId"] for row in result["failures"]}
+            if not pending:
+                break
+        if result is None:
+            raise error if isinstance(error, ValueError) else ValueError(f"Local voice could not run. {error}")
+        return result
+
+    def screen(self, job, wav, review, dialect, adapted, turn_ids, python, provider):
+        """Voice only `turn_ids` with one provider; other rows stay for reference selection."""
+        from app.voice import manifest
+
+        # Withhold the other confirmed rows; rows still flagged keep their own issues.
+        pending = {**adapted, "lines": [
+            line if line["turnId"] in turn_ids or line["issues"] else {**line, "issues": ["uncertain"]}
+            for line in adapted["lines"]
+        ]}
+        with TemporaryDirectory(prefix="screening-", dir=job) as work:
+            adaptation = Path(work) / "adapted.json"
+            output = Path(work) / "voice.json"
+            write_manifest(adaptation, pending, review, dialect)
+            self.run(python, "voice", job, job / "review.json", dialect, adaptation,
+                     "--source-wav", wav, "--provider", provider,
+                     "--output", str(output.relative_to(job)), timeout=3600)
+            return manifest.read_manifest(output, review, dialect, pending, job)
 
     def dialogue_stem(self, wav):
         """Clone voices from separated dialogue when the separator is installed; else the mix."""

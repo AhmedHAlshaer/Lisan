@@ -142,3 +142,88 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(retried["lines"][0], first["lines"][0])
         self.assertEqual(retried["lines"][1]["text"], "تحت الدكة.")
         self.assertEqual(retried["lines"][1]["issues"], ["uncertain"])
+
+
+class TranslationFallbackTest(unittest.TestCase):
+    def test_only_flagged_lines_go_to_the_next_model_until_clean(self):
+        from app.dialect.adapt import adapt_with_fallback
+        seen = []
+
+        def model(lines):
+            def translate(dialect, context, targets):
+                seen.append(list(targets))
+                return {turn_id: lines[turn_id] for turn_id in targets if turn_id in lines}
+            return translate
+
+        first = model({"turn-1": {"text": "وين راح؟", "uncertain": False}, "turn-2": {"text": "under", "uncertain": False}})
+        second = model({"turn-2": {"text": "تحت الدكة.", "uncertain": False}})
+        third = model({})
+        result = adapt_with_fallback(REVIEW, "saudi", [("a", first), ("b", second), ("c", third)])
+        self.assertEqual(seen, [["turn-1", "turn-2"], ["turn-2"]])
+        self.assertEqual([line["text"] for line in result["lines"]], ["وين راح؟", "تحت الدكة."])
+        self.assertEqual([line["issues"] for line in result["lines"]], [[], []])
+
+    def test_a_flagged_result_keeps_the_earlier_line_and_a_broken_model_is_skipped(self):
+        from app.dialect.adapt import adapt_with_fallback
+
+        def broken(*_):
+            raise ValueError("Local Ollama could not answer.")
+
+        first = lambda d, c, targets: {"turn-1": {"text": "وين راح؟", "uncertain": True}}
+        later = lambda d, c, targets: {"turn-1": {"text": "wrong", "uncertain": False},
+                                       "turn-2": {"text": "تحت الدكة.", "uncertain": True}}
+        result = adapt_with_fallback(REVIEW, "saudi", [("x", broken), ("a", first), ("b", later)])
+        self.assertEqual(result["lines"][0]["text"], "وين راح؟")
+        self.assertEqual(result["lines"][0]["issues"], ["uncertain"])
+        # Text beats a missing line even when it is still flagged.
+        self.assertEqual((result["lines"][1]["text"], result["lines"][1]["issues"]), ("تحت الدكة.", ["uncertain"]))
+
+    def test_every_model_failing_raises(self):
+        from app.dialect.adapt import adapt_with_fallback
+
+        def broken(*_):
+            raise ValueError("Local Ollama could not answer.")
+
+        with self.assertRaisesRegex(ValueError, "Ollama"):
+            adapt_with_fallback(REVIEW, "saudi", [("a", broken), ("b", broken)])
+
+
+class TranslationChainThroughStagesTest(unittest.TestCase):
+    def ollama(self, replies):
+        def request(endpoint, payload):
+            text = replies[payload["model"]]
+            body = json.dumps({"lines": [{"id": "turn-1", "text": text[0]}, {"id": "turn-2", "text": text[1]}]})
+            key = "response" if endpoint == "generate" else "message"
+            return {"done_reason": "stop", key: body if key == "response" else {"content": body}}
+        return request
+
+    def test_qwen_repairs_an_english_jais_line_and_review_flags_stay(self):
+        from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL
+        from app.dub_jobs import LocalStages
+        replies = {DEFAULT_MODEL: ("وين راح؟", "under"), QWEN35_MODEL: ("x", "تحت الدكة.")}
+        with patch("app.dialect.local.request_ollama", side_effect=self.ollama(replies)), \
+                patch("app.dialect.local.translate_arat5", side_effect=AssertionError("not needed")):
+            result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
+        self.assertEqual([line["text"] for line in result["lines"]], ["وين راح؟", "تحت الدكة."])
+        self.assertTrue(all("uncertain" in line["issues"] for line in result["lines"]))
+
+    def test_an_arat5_runtime_error_keeps_the_earlier_draft(self):
+        from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL
+        from app.dub_jobs import LocalStages
+        replies = {DEFAULT_MODEL: ("وين راح؟", "under"), QWEN35_MODEL: ("x", "under")}
+        with patch("app.dialect.local.request_ollama", side_effect=self.ollama(replies)), \
+                patch("app.dialect.local.translate_arat5", side_effect=RuntimeError("weights")):
+            result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
+        self.assertEqual([line["text"] for line in result["lines"]], ["وين راح؟", "under"])
+
+
+class RepeatedDialogueTest(unittest.TestCase):
+    def test_go_go_go_is_dialogue_and_a_long_loop_is_a_failure(self):
+        from app.dialect.adapt import mechanical_failure
+        self.assertFalse(mechanical_failure("يلا، يلا، يلا!"))
+        self.assertTrue(mechanical_failure("يلا يلا يلا يلا يلا"))
+
+    def test_confirming_a_deliberate_repeat_clears_its_flag(self):
+        manifest = adapt(REVIEW, "egyptian", lambda *_: {"turn-1": {"text": "يلا، يلا، يلا!", "uncertain": False}})
+        self.assertIn("uncertain", manifest["lines"][0]["issues"])
+        self.assertEqual(review_line(manifest, REVIEW, "turn-1", "يلا، يلا، يلا!")["lines"][0]["issues"], [])

@@ -65,3 +65,12 @@ For callers, `extract_references`, `generate_takes`, and the manifest reader
 and writer can also be imported directly. The result describes automated
 screening. Listen to the source and each accepted take to check speaker
 resemblance, emotion, continuity, dialect pronunciation and any ASR errors.
+
+## Voice model fallback
+
+The dub server runs the provider chosen with `--voice-provider` first. Lines that
+provider could not voice after its retries are sent to the other installed provider
+(OmniVoice and Chatterbox back each other up). A line that both providers fail keeps
+its original audio in the export and is listed as kept English, as long as at
+least one line was voiced; with no voiced line at all the dub fails. A provider whose runtime is
+missing or cannot start is skipped, so a machine with only one runtime still dubs.

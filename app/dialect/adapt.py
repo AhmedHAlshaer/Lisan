@@ -22,14 +22,26 @@ def adapted_text(candidate, turn):
     issues = []
     if sum(char.isalnum() for char in text) > character_budget(turn):
         issues.append("overlong")
-    unmarked = "".join(char for char in text if not category(char).startswith("M"))
-    words = re.findall(r"[^\W_]+", unmarked)
-    repeated_word = any(first == second == third for first, second, third in zip(words, words[1:], words[2:]))
-    if repeated_word or candidate.get("uncertain") is not False or not any(
-        char.isalpha() and name(char, "").startswith("ARABIC ") for char in text
-    ):
+    if candidate.get("uncertain") is not False or repeated_run(text, 3) or mechanical_failure(text):
         issues.append("uncertain")
     return text, issues
+
+
+def repeated_run(text, length):
+    unmarked = "".join(char for char in text if not category(char).startswith("M"))
+    words = re.findall(r"[^\W_]+", unmarked)
+    return any(len(set(words[i:i + length])) == 1 for i in range(len(words) - length + 1))
+
+
+def mechanical_failure(text):
+    """True when a model's output is unusable on its face: empty, not Arabic, or looping.
+
+    Three repeats ("Go, go, go!") can be real dialogue and only ask for review; four or
+    more is treated as a model stuck in a loop.
+    """
+    if text is None or not text.strip():
+        return True
+    return repeated_run(text, 4) or not any(char.isalpha() and name(char, "").startswith("ARABIC ") for char in text)
 
 
 def adapt(review, dialect, translator, *, previous=None, retry=None):
@@ -76,6 +88,49 @@ def review_line(manifest, review, turn_id, text):
             corrected, issues = adapted_text({"text": text, "uncertain": False}, turn)
             if corrected is None:
                 raise ValueError("Enter dialogue before confirming the line.")
-            line.update(text=corrected, issues=[issue for issue in issues if issue != "overlong"])
+            # Confirming accepts a deliberate repeat; only text that is not Arabic stays flagged.
+            line.update(text=corrected, issues=["uncertain"] if mechanical_failure(corrected) else [])
             return updated
     raise ValueError("That turn ID does not exist.")
+
+
+def needs_fallback(line):
+    # A model's own "uncertain" asks for a human look, not another model; only output
+    # that is unusable on its face moves down the chain.
+    return mechanical_failure(line["text"])
+
+
+def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None):
+    """Adapt with the first model, then retry only unusable lines with each next model.
+
+    `translators` is an ordered list of (name, translator). A model that cannot run is
+    skipped. A line is unusable when it is missing, not Arabic or looping. A later model's
+    line replaces it only when usable (or when the earlier line had no text at all). Review
+    flags such as `uncertain` and `overlong` stay on every line for confirmation.
+    """
+    manifest, failure = None, None
+    for name, translator in translators:
+        flagged = [] if manifest is None else [line["turnId"] for line in manifest["lines"] if needs_fallback(line)]
+        if manifest is not None and not flagged:
+            break
+        try:
+            candidate = (adapt(review, dialect, translator) if manifest is None
+                         else adapt(review, dialect, translator, previous=manifest, retry=flagged))
+        except Exception as error:  # noqa: BLE001 - a model runtime may fail in many ways; try the next
+            log(f"Translation model {name} was skipped: {error}")
+            failure = error
+            continue
+        if manifest is None:
+            manifest = candidate
+            continue
+        lines = []
+        for current, proposed in zip(manifest["lines"], candidate["lines"]):
+            # Usable output replaces unusable output; text replaces a missing line.
+            better = needs_fallback(current) and proposed["text"] is not None and (
+                not needs_fallback(proposed) or current["text"] is None)
+            lines.append(proposed if better else current)
+        manifest = {**manifest, "lines": lines}
+        log(f"Translation model {name} retried {len(flagged)} flagged line(s).")
+    if manifest is None:
+        raise failure or ValueError("No translation model is available.")
+    return manifest

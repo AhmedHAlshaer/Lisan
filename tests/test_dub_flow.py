@@ -485,3 +485,75 @@ class RetryKeepsPlaybackTest(unittest.TestCase):
             after = self.wait_state(server, url, "done")
             self.assertNotEqual(after["videoUrl"], first["videoUrl"])
             self.assertEqual(after["keptOriginal"], [])
+
+
+class VoiceFallbackTest(unittest.TestCase):
+    def run_voice(self, fallback_python, fail_on):
+        return self.run_voice_with(Path(sys.executable), fallback_python, fail_on)
+
+    def run_voice_with(self, primary_python, fallback_python, fail_on, before=None):
+        review = sample_review(ORIGINAL)
+        turns = review["turns"]
+        turns.extend({**turns[0], "id": f"turn-{i}", "start": i * 3, "end": i * 3 + 2} for i in (2, 3))
+        dialect = "saudi"
+        identity = source_identity(review, dialect)
+        adapted = {**identity, "lines": [{**line_identity(turn), "text": "يلا", "issues": []} for turn in turns]}
+        runtime = LocalStages(primary_python, "omnivoice", Path(sys.executable), None,
+                              fallback_python, "chatterbox")
+        calls = []
+
+        def screen(python, stage, job, review_path, requested_dialect, adaptation, *options, timeout):
+            provider = options[options.index("--provider") + 1]
+            if before:
+                before(provider)
+            pending = json.loads(adaptation.read_text())
+            lines = confirmed_lines(pending, review, requested_dialect)
+            calls.append((provider, list(lines)))
+            takes, failures = [], []
+            for turn_id, line in lines.items():
+                who = {"turnId": turn_id, "speakerId": line["speakerId"]}
+                if turn_id in fail_on.get(provider, ()):
+                    failures.append({**who, "attempts": 3, "reason": "Ending unconfirmed."})
+                else:
+                    path = f"{provider}-{turn_id}.wav"
+                    (job / path).write_bytes(b"x")
+                    takes.append({**who, "start": line["start"], "end": line["end"], "audioPath": path,
+                                  "duration": 1, "provider": provider, "checks": ["fits_cue"]})
+            output = options[options.index("--output") + 1]
+            write_manifest(job / output, {**identity, "takes": takes, "failures": failures},
+                           review, dialect, pending, job)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(LocalStages, "run", side_effect=screen):
+            result = runtime.voice(Path(tmp), Path(tmp) / "source.wav", review, dialect, adapted)
+        return calls, result
+
+    def test_lines_the_first_model_fails_go_to_the_second_model_only(self):
+        calls, result = self.run_voice(Path(sys.executable), {"omnivoice": {"turn-3"}})
+        self.assertEqual(calls, [("omnivoice", ["turn-1", "turn-2", "turn-3"]), ("chatterbox", ["turn-3"])])
+        self.assertEqual([(t["turnId"], t["provider"]) for t in result["takes"]],
+                         [("turn-1", "omnivoice"), ("turn-2", "omnivoice"), ("turn-3", "chatterbox")])
+        self.assertEqual(result["failures"], [])
+
+    def test_a_line_both_models_fail_stays_a_failure(self):
+        calls, result = self.run_voice(Path(sys.executable), {"omnivoice": {"turn-3"}, "chatterbox": {"turn-3"}})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([row["turnId"] for row in result["failures"]], ["turn-3"])
+
+    def test_a_missing_second_model_is_skipped(self):
+        calls, result = self.run_voice(Path("/missing/python"), {"omnivoice": {"turn-3"}})
+        self.assertEqual([provider for provider, _ in calls], ["omnivoice"])
+        self.assertEqual([row["turnId"] for row in result["failures"]], ["turn-3"])
+
+    def test_a_missing_first_model_sends_every_line_to_the_installed_one(self):
+        runtime_calls, result = self.run_voice_with(Path("/missing/python"), Path(sys.executable), {})
+        self.assertEqual([provider for provider, _ in runtime_calls], ["chatterbox"])
+        self.assertEqual([t["provider"] for t in result["takes"]], ["chatterbox"] * 3)
+
+    def test_a_fallback_launch_error_keeps_the_first_models_takes(self):
+        def broken(provider):
+            if provider == "chatterbox":
+                raise PermissionError("not executable")
+        calls, result = self.run_voice_with(Path(sys.executable), Path(sys.executable),
+                                            {"omnivoice": {"turn-2", "turn-3"}}, before=broken)
+        self.assertEqual([t["turnId"] for t in result["takes"]], ["turn-1"])
+        self.assertEqual([row["turnId"] for row in result["failures"]], ["turn-2", "turn-3"])

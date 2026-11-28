@@ -412,8 +412,11 @@ def main():
     parser.add_argument("--separator-model", type=Path)
     args = parser.parse_args()
     voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
+    fallback = "chatterbox" if args.voice_provider == "omnivoice" else "omnivoice"
+    fallback_python = VOICE_TEST_DIR / f"{fallback}-venv/bin/python"
     dub_stages = LocalStages(voice_python.absolute(), args.voice_provider, args.export_python.absolute(),
-                             args.separator_model.absolute() if args.separator_model else None)
+                             args.separator_model.absolute() if args.separator_model else None,
+                             fallback_python.absolute() if fallback_python.is_file() else None, fallback)
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)
