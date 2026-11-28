@@ -463,7 +463,8 @@ def main():
     parser.add_argument("--model-cache", type=Path, default=VOICE_TEST_DIR / "hf-cache/hub")
     parser.add_argument("--review-dir", type=Path, default=DATA_DIR / "Reviews")
     parser.add_argument("--voice-python", type=Path, help="Python in the installed local voice runtime")
-    parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
+    # OmniVoice first: it designs each speaker's voice, which the Chatterbox fallback reuses.
+    parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
     parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--separator-model", type=Path)
     args = parser.parse_args()

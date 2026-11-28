@@ -80,9 +80,28 @@ resemblance, emotion, continuity, dialect pronunciation and any ASR errors.
 
 ## Voice model fallback
 
-The dub server runs the provider chosen with `--voice-provider` first. Lines that
+The dub server runs the provider chosen with `--voice-provider` (default `omnivoice`) first. Lines that
 provider could not voice after its retries are sent to the other installed provider
 (OmniVoice and Chatterbox back each other up). A line that both providers fail keeps
 its original audio in the export and is listed as kept English, as long as at
 least one line was voiced; with no voiced line at all the dub fails. A provider whose runtime is
 missing or cannot start is skipped, so a machine with only one runtime still dubs.
+
+## Designed voices
+
+By default (`--voices designed`) each speaker is voiced from a clean designed
+voice instead of a copy of the actor. A gender classifier
+(`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
+speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
+chosen only when at least 65% of the vote agrees. OmniVoice then designs one sample
+per speaker from a distinct description of that gender ("male, middle-aged, low
+pitch"; the speaker who talks most gets the first) and every line is spoken from it.
+
+The first voice pass of a job settles its voices once in `designed-voices.json`
+(created only if absent, never replaced; a pass that loses a race uses the winner's voices) with each pass's samples in a fresh folder under `designed-voices/`; those
+two paths are reserved. Every later pass and the fallback provider reuse that decision,
+so a speaker never changes voice mid-dub. That is why the dub server now runs
+OmniVoice first: a first pass by Chatterbox, which cannot design, settles the job on
+copied actors. A speaker whose gender is unclear, a speaker beyond the nine
+descriptions per gender, a missing classifier, or a failed design keeps the copied
+actor voice. Use `--voices actors` to copy the source voices as before.

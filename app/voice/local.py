@@ -93,9 +93,17 @@ class Chatterbox:
         self.numpy, self.soundfile, self.torch = numpy, soundfile, torch
         self.model = ChatterboxMultilingualTTS.from_local(Path(checkpoint), "cpu")
         self.conditions = {}
+        self.voices = {}
+
+    def use_voices(self, voices):
+        """Speak each listed speaker from their designed sample instead of the actor clip."""
+        self.voices = dict(voices)
 
     def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
         model = self.model
+        voice = self.voices.get(line.get("speakerId"))
+        if voice is not None:
+            reference = voice["path"]
         # This hook sees raw sampling output before Chatterbox filters special tokens.
         handler = ForcedStop()
         logger = logging.getLogger(ALIGNMENT_LOG)
@@ -265,6 +273,7 @@ class OmniVoice:
         self.numpy, self.soundfile, self.torch = numpy, soundfile, torch
         self.transcribe = transcribe
         self.prompts = {}
+        self.voices = {}
         device = "mps" if torch.backends.mps.is_available() else "cpu"
         dtype = torch.float16 if device == "mps" else torch.float32
         checkpoint = Path(checkpoint).resolve(strict=True)
@@ -277,8 +286,25 @@ class OmniVoice:
                                                         target_is_directory=True)
             self.model = Model.from_pretrained(str(folder), device_map=device, dtype=dtype, local_files_only=True)
 
+    def use_voices(self, voices):
+        """Speak each listed speaker from their designed sample instead of the actor clip."""
+        self.voices = dict(voices)
+
+    def design(self, description, text, dialect, path, *, seed):
+        """Write one designed voice sample (e.g. "female, young adult, moderate pitch")."""
+        with _INFERENCE_LOCK, self.torch.inference_mode():
+            self.torch.manual_seed(seed)
+            try:
+                signal, = self.model.generate(text=text, language=self.languages[dialect], instruct=description)
+            except (ValueError, IndexError, RuntimeError, TypeError, OSError):
+                raise TakeError("local_synthesis_error") from None
+        if not self.numpy.isfinite(signal).all() or signal.size == 0:
+            raise TakeError("invalid_generated_audio")
+        self.soundfile.write(path, signal, self.model.sampling_rate, subtype="PCM_16")
+
     def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
         model = self.model
+        voice = self.voices.get(line.get("speakerId"))
         with _INFERENCE_LOCK, self.torch.inference_mode():
             observed = []
             decode = model._decode_and_post_process
@@ -297,6 +323,14 @@ class OmniVoice:
 
             model._decode_and_post_process = checked_decode
             try:
+                if voice is not None:
+                    # A designed sample comes with its own Arabic script; no transcription needed.
+                    reference = voice["path"]
+                    if reference not in self.prompts:
+                        signal, rate = self.soundfile.read(reference, dtype="float32")
+                        self.prompts[reference] = model.create_voice_clone_prompt(
+                            (signal, rate), ref_text=voice["text"],
+                        )
                 if reference not in self.prompts:
                     signal, rate = self.soundfile.read(reference, dtype="float32")
                     prompt_text = self.transcribe(reference, "english").strip()
@@ -323,6 +357,35 @@ class OmniVoice:
             raise TakeError("invalid_generated_audio")
         self.soundfile.write(path, signal, model.sampling_rate, subtype="PCM_16")
         return StopReason.FIXED_LENGTH_COMPLETE
+
+
+GENDER_MODEL = "prithivMLmods/Common-Voice-Gender-Detection"
+
+
+def load_gender_classifier(cache):
+    """Return classify(samples, rate) -> {"male": p, "female": p}, or None when unavailable."""
+    try:
+        from scipy.signal import resample_poly
+        import numpy
+        from transformers import AutoFeatureExtractor, AutoModelForAudioClassification, pipeline
+
+        options = {"cache_dir": str(Path(cache) / "hub"), "local_files_only": True}
+        recognize = pipeline("audio-classification", device="cpu",
+                             model=AutoModelForAudioClassification.from_pretrained(GENDER_MODEL, **options),
+                             feature_extractor=AutoFeatureExtractor.from_pretrained(GENDER_MODEL, **options))
+    except (ImportError, OSError, ValueError) as error:
+        logging.getLogger(__name__).warning("Gender classifier unavailable (%s); copying actors instead.", error)
+        return None
+
+    def classify(samples, rate):
+        samples = numpy.asarray(samples, dtype="float32")
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        divisor = numpy.gcd(rate, 16000)
+        samples = resample_poly(samples, 16000 // divisor, rate // divisor).astype("float32")
+        return {row["label"]: row["score"] for row in recognize({"raw": samples, "sampling_rate": 16000})}
+
+    return classify
 
 
 def local_models(cache, checkpoint=None, provider="chatterbox"):
