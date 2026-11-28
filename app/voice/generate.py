@@ -1,5 +1,6 @@
 """Screen local generation attempts before publishing any accepted audio."""
 
+import re
 import shutil
 import wave
 from enum import Enum
@@ -45,6 +46,15 @@ def retry_strategy(issues):
     return Strategy.STABLE_DECODE
 
 
+# Decoded audio shorter than this is not a usable take or reference.
+MIN_DECODED_SECONDS = 0.12
+
+
+def spoken_script(text):
+    """Drop bracketed reviewer notes such as [غير واضح] so the voice never reads them aloud."""
+    return " ".join(re.sub(r"\[[^\]]*\]", " ", text).split())
+
+
 def cue_frames(line):
     # Export rounds absolute cue boundaries independently on its 48 kHz timeline.
     return round(line["end"] * EXPORT_RATE) - round(line["start"] * EXPORT_RATE)
@@ -61,7 +71,7 @@ def decoded_pcm(path):
     try:
         with wave.open(str(path), "rb") as stream:
             count, rate = stream.getnframes(), stream.getframerate()
-            if (rate <= 0 or count < rate * 0.12 or stream.getsampwidth() != 2
+            if (rate <= 0 or count < rate * MIN_DECODED_SECONDS or stream.getsampwidth() != 2
                     or stream.getnchannels() != 1):
                 raise TakeError("invalid_pcm")
             raw = stream.readframes(count)
@@ -86,7 +96,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     Every attempt passes the retry strategy as the strategy keyword.
     The transcriber receives the decoded-file path and returns Arabic text.
     """
-    lines = confirmed_lines(adapted, review, dialect)
+    lines = {turn: dict(line, text=spoken_script(line["text"]))
+             for turn, line in confirmed_lines(adapted, review, dialect).items()}
     slots = slot_ends(review)
     root = Path(job_dir).resolve(strict=True)
     refs = {}

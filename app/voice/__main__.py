@@ -44,7 +44,7 @@ def main():
         try:
             provider, transcribe = local_models(args.cache, args.checkpoint, args.provider)
         except (ImportError, OSError, RuntimeError, ValueError):
-            parser.exit(1, "Could not load local Lahgtna and Whisper. Check the voice runtime and model cache.\n")
+            parser.exit(1, "Could not load local Lahgtna and the speech recognizer (Cohere Transcribe Arabic or Whisper). Check the voice runtime and model cache.\n")
         manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                   transcribe, alternate_references=alternates)
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)

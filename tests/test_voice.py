@@ -6,7 +6,10 @@ import wave
 from pathlib import Path
 
 from app.voice.generate import Strategy, generate_takes
-from app.voice.local import chatterbox_settings, omnivoice_options
+from unittest import mock
+
+from app.voice import local
+from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
 from tools.take_selection import StopReason
@@ -347,6 +350,97 @@ class VoiceStageTests(unittest.TestCase):
             review["turns"][2]["end"] = 5.5  # too short to clone a voice from
             _, alternate = extract_reference_sets(root, source, review, count=2)
             self.assertEqual(alternate, [])
+
+    def test_reference_prefers_a_calm_turn_and_never_a_silent_one(self):
+        turns = [
+            {"id": "t1", "speakerId": "a", "start": 0, "end": 6, "overlap": False, "text": "Are"},
+            {"id": "t2", "speakerId": "a", "start": 6, "end": 9, "overlap": False, "text": "You're ready."},
+            {"id": "t3", "speakerId": "a", "start": 9, "end": 14, "overlap": False, "text": "Go, go, go!"},
+            {"id": "t4", "speakerId": "a", "start": 14, "end": 18, "overlap": False, "text": "Well, perfect."},
+            {"id": "t5", "speakerId": "a", "start": 18, "end": 20, "overlap": False, "text": "Nothing to worry about."},
+        ]
+        review = {"version": 1, "sourceId": "a" * 64, "revision": 2, "approved": True, "turns": turns}
+        # t1 near silence, t3 shouted, t4 clipped; t2 and t5 calm.
+        levels = [(2, 2), (3000, 6000), (9000, 20000), (4000, 32767), (3000, 6000)]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as track:
+                track.setparams((1, 2, 100, 0, "NONE", "not compressed"))
+                for turn, (level, peak) in zip(turns, levels):
+                    count = round((turn["end"] - turn["start"]) * 100)
+                    track.writeframes(struct.pack("<h", peak) + struct.pack("<h", level) * (count - 1))
+            sets = extract_reference_sets(root, source, review, count=3)
+            picked = [[(r["start"], r["end"]) for r in group] for group in sets]
+            self.assertEqual(picked, [[(6, 9)], [(18, 20)], [(9, 14)]])
+
+    def test_a_loud_blip_too_short_to_use_does_not_silence_the_real_sample(self):
+        turns = [
+            {"id": "t1", "speakerId": "a", "start": 0, "end": 2, "overlap": False, "text": "Okay."},
+            {"id": "t2", "speakerId": "a", "start": 2, "end": 2.1, "overlap": False, "text": "Hm."},
+        ]
+        review = {"version": 1, "sourceId": "a" * 64, "revision": 2, "approved": True, "turns": turns}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as track:
+                track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                track.writeframes(struct.pack("<h", 500) * 16000 + struct.pack("<h", 12000) * 800)
+            refs = extract_references(root, source, review)
+            self.assertEqual([(r["start"], r["end"]) for r in refs], [(0, 2)])
+
+    def test_unexpected_cohere_errors_are_not_hidden_by_the_fallback(self):
+        with mock.patch.object(local, "CohereArabic", side_effect=TypeError("bug")), \
+                mock.patch.object(local, "Whisper") as whisper:
+            with self.assertRaises(TypeError):
+                local.load_transcriber("/cache")
+        whisper.assert_not_called()
+
+    def test_shouted_turns_still_serve_a_speaker_with_nothing_calmer(self):
+        review, _, _ = inputs()
+        for turn in review["turns"]:
+            turn["text"] = "Go!"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.wav"
+            with wave.open(str(source), "wb") as track:
+                track.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                track.writeframes(struct.pack("<h", 500) * 8000 * 7)
+            refs = extract_references(root, source, review)
+            self.assertEqual([(r["speakerId"], r["start"], r["end"]) for r in refs],
+                             [("a", 0, 2), ("b", 3, 4)])
+
+    def test_bracketed_reviewer_notes_are_not_voiced(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "بدنا نخيّم هون. [غير واضح]"
+        spoken = []
+
+        class Provider:
+            name = "test"
+
+            def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+                spoken.append(line["text"])
+                audio(path)
+                return StopReason.COMPLETE
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            audio(root / "a.wav")
+            audio(root / "b.wav")
+            manifest = generate_takes(root, review, "palestinian", adapted, refs, Provider(),
+                                      lambda _: "بدنا نخيم هون")
+        self.assertEqual(spoken[0], "بدنا نخيّم هون.")
+        self.assertIn("t1", [take["turnId"] for take in manifest["takes"]])
+
+    def test_cohere_tags_for_silence_noise_and_music_are_not_words(self):
+        self.assertEqual(spoken_text(" @@@فراغ "), "")
+        self.assertEqual(spoken_text("♫ يلا @@@ضوضاء يلا"), "يلا يلا")
+
+    def test_screening_falls_back_to_whisper_without_cohere(self):
+        with mock.patch.object(local, "CohereArabic", side_effect=ImportError("old transformers")), \
+                mock.patch.object(local, "Whisper", return_value="whisper") as whisper:
+            self.assertEqual(local.load_transcriber("/cache"), "whisper")
+        whisper.assert_called_once_with("/cache")
 
     def test_manifest_checks_cue_identity_completeness_and_path_containment(self):
         review, adapted, _ = inputs()

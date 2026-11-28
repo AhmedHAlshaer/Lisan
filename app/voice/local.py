@@ -1,7 +1,8 @@
-"""Local Lahgtna voice providers and Whisper screening."""
+"""Local Lahgtna voice providers and take screening (Cohere Transcribe Arabic, else Whisper)."""
 
 import logging
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -18,6 +19,9 @@ OMNIVOICE = ("hub/models--oddadmix--lahgtna-omnivoice-v2/snapshots/"
              "55c38a613e316499829eef60b006edc6da9499e2")
 AUDIO_TOKENIZER = ("hub/models--eustlb--higgs-audio-v2-tokenizer/snapshots/"
                    "0e3a9177c2991016b8e5e17d23aa474ee665bef2")
+COHERE = "CohereLabs/cohere-transcribe-arabic-07-2026"
+# Cohere marks silence and noise with tags such as @@@فراغ; music comes back as a note sign.
+_NON_SPEECH = re.compile(r"@@@\S*|[♪♫]")
 LANGUAGES = {"palestinian": "he", "egyptian": "ms", "saudi": "sv"}
 ALIGNMENT_LOG = "chatterbox.models.t3.inference.alignment_stream_analyzer"
 _INFERENCE_LOCK = Lock()
@@ -184,6 +188,66 @@ class Whisper:
             raise TakeError("local_transcription_error") from None
 
 
+def spoken_text(text):
+    """Drop Cohere's silence, noise and music tags so they never count as words."""
+    return " ".join(_NON_SPEECH.sub(" ", text).split())
+
+
+class CohereArabic:
+    """Cohere Transcribe Arabic: reads dialect speech well and is fast on the Mac GPU."""
+
+    languages = {"arabic": "ar", "english": "en"}
+
+    def __init__(self, cache):
+        import numpy
+        import soundfile
+        import torch
+        import transformers
+        from scipy.signal import resample_poly
+
+        if not hasattr(transformers, "CohereAsrForConditionalGeneration"):
+            raise ImportError(f"transformers {transformers.__version__} lacks Cohere ASR")
+        self.numpy, self.soundfile, self.resample, self.torch = numpy, soundfile, resample_poly, torch
+        options = {"cache_dir": str(Path(cache) / "hub"), "local_files_only": True}
+        device = "mps" if torch.backends.mps.is_available() else "cpu"
+        self.processor = transformers.AutoProcessor.from_pretrained(COHERE, **options)
+        self.model = transformers.CohereAsrForConditionalGeneration.from_pretrained(
+            COHERE, dtype=torch.float16 if device == "mps" else torch.float32, **options,
+        ).to(device).eval()
+
+    def __call__(self, path):
+        return self.transcribe(path, "arabic")
+
+    def transcribe(self, path, language):
+        try:
+            signal, rate = self.soundfile.read(path, dtype="float32")
+            if signal.ndim > 1:
+                signal = signal.mean(axis=1)
+            divisor = self.numpy.gcd(rate, 16000)
+            signal = self.resample(signal, 16000 // divisor, rate // divisor).astype("float32")
+            inputs = self.processor(signal, sampling_rate=16000, return_tensors="pt",
+                                    language=self.languages[language])
+            chunks = inputs.get("audio_chunk_index")
+            inputs.to(self.model.device, dtype=self.model.dtype)
+            with self.torch.no_grad():
+                output = self.model.generate(**inputs, max_new_tokens=256)
+            options = {"audio_chunk_index": chunks, "language": self.languages[language]} if chunks is not None else {}
+            text = self.processor.decode(output, skip_special_tokens=True, **options)
+            text = text[0] if isinstance(text, list) else text
+            return spoken_text(text)
+        except (ValueError, RuntimeError, OSError):
+            raise TakeError("local_transcription_error") from None
+
+
+def load_transcriber(cache):
+    """Prefer Cohere; fall back to Whisper when its runtime or download is missing."""
+    try:
+        return CohereArabic(cache)
+    except (ImportError, OSError) as error:  # old runtime, or model not downloaded
+        logging.getLogger(__name__).warning("Cohere Transcribe Arabic unavailable (%s); using Whisper.", error)
+        return Whisper(cache)
+
+
 class OmniVoice:
     name = "lahgtna-omnivoice-v2"
     languages = {"palestinian": "Palestinian Lahgtna", "egyptian": "Egyptian Lahgtna",
@@ -269,7 +333,7 @@ def local_models(cache, checkpoint=None, provider="chatterbox"):
 
     torch.set_num_threads(5)
     cache = Path(cache)
-    transcribe = Whisper(cache)
+    transcribe = load_transcriber(cache)
     if provider == "omnivoice":
         return OmniVoice(checkpoint or cache / OMNIVOICE, cache / AUDIO_TOKENIZER,
                          transcribe.transcribe), transcribe

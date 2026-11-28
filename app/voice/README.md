@@ -10,9 +10,13 @@ voice_home="$HOME/Library/Application Support/Language Converter/Voice Test"
   --source-wav "$job_dir/analysis.wav"
 ```
 
-`--source-wav` uses mono PCM16 audio on the source timeline. It chooses the
-longest usable turn without overlap and extracts a second clean turn of at
-least 1 s for retry when available. A dialogue
+`--source-wav` uses mono PCM16 audio on the source timeline. For each speaker it
+chooses the longest calm turn without overlap: no "!" in the reviewed English and
+no clipped samples, because the voice model copies a shouted sample into every
+line. It falls back to a shouted turn only when the speaker has nothing calmer,
+and never uses a turn more than 25 dB below the speaker's loudest one (near
+silence). It also extracts a second clean turn of at least 1 s for retry when
+available. A dialogue
 stem on the same timeline can improve the reference. Use
 `--references "$job_dir/references.json"` with already extracted clean WAVs.
 The JSON is the v1 array of rows with `speakerId`, `start`, `end`, and
@@ -22,10 +26,18 @@ speaker may have bled into its audio.
 
 For the faster candidate, use `"$voice_home/omnivoice-venv/bin/python"` and add
 `--provider omnivoice`. Chatterbox samples on CPU. OmniVoice uses MPS when
-available and otherwise CPU. Both use the installed Lahgtna checkpoints and
-local Whisper Base. The cache defaults to `$voice_home/hf-cache` and can be
+available and otherwise CPU. Both use the installed Lahgtna checkpoints. Screening, and the English transcript of the reference that OmniVoice
+conditions on, use Cohere Transcribe Arabic
+(`CohereLabs/cohere-transcribe-arabic-07-2026`, gated: accept its terms on
+Hugging Face, then download it into the cache) on MPS when available. Without
+it, or in a runtime whose transformers lacks it (today the Chatterbox venv),
+screening falls back to local Whisper Base. Cohere's silence, noise and music
+tags never count as words. The cache defaults to `$voice_home/hf-cache` and can be
 set with `--cache`. `--checkpoint` selects a compatible local checkpoint
 directory. Keep the dialect choice consistent with the adapted manifest.
+
+Bracketed reviewer notes such as `[غير واضح]` stay in the review text but are
+dropped from what is voiced and screened.
 
 The stage tries each confirmed line up to three times with the same approved
 words and speaker. On a cue overrun, OmniVoice targets a shorter duration and
@@ -36,7 +48,7 @@ overrun, later attempts keep the shorter cue target. With explicit `--references
 uses the supplied reference.
 
 Each attempt screens decoded mono PCM, word coverage, unexpected
-repetition and the ending using Arabic Whisper. Chatterbox also requires a
+repetition and the ending from the Arabic transcript. Chatterbox also requires a
 natural EOS without a forced stop. OmniVoice checks that its fixed-length
 decoder filled the codec tokens. Its fixed-length check records decoder
 completion. The tests for spoken completeness are still based on ASR.
