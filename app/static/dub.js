@@ -128,6 +128,7 @@ function renderDubLines(job) {
       missing: "Enter the missing dialogue.",
       overlong: "This may be too long for its cue. Shorten it, or confirm to try it as written.",
       uncertain: "Check the wording and confirm it.",
+      missing_name: "The Arabic character name was lost. Add it back, then confirm.",
     })[issue]).join(" ") || "Confirmed";
     const updateConfirm = () => {
       confirm.textContent = line.issues.length || job.draft.has(line.turnId) ? "Confirm line" : "Confirmed";

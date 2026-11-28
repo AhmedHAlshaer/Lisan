@@ -15,7 +15,10 @@ from threading import Lock, Thread
 
 from app.dialect.adapt import adapt_with_fallback, review_line
 from app.dialect.arat5 import MODEL_ID as ARAT5_MODEL
+from app.dialect import local as dialect_local
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
+from app.dialect.names import (ask_model_for_names, choose_names, english_text_hash, required_names,
+                               valid_names, with_arabic_names, with_overrides)
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
@@ -23,6 +26,8 @@ from app.review import read_json, save_review
 
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.
+# Transcripts whose name lookup failed this session; every dialect then translates without names.
+_NAMES_UNAVAILABLE = set()
 TRANSLATION_CHAIN = (DEFAULT_MODEL, QWEN35_MODEL, ARAT5_MODEL)
 
 
@@ -63,10 +68,60 @@ class LocalStages:
     # A second voice model for the lines the first one could not voice.
     fallback_python: Path | None = None
     fallback_provider: str | None = None
+    # Where the names found in each transcript are kept, so every dialect uses the same ones.
+    names_dir: Path | None = None
 
     def adapt(self, review, dialect):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
-        return adapt_with_fallback(review, dialect, translators, log=logging.info)
+        names = self.names(review)
+        if not names:
+            return adapt_with_fallback(review, dialect, translators, log=logging.info)
+        # Translate from English that already carries the Arabic names; identity is unchanged.
+        return adapt_with_fallback(with_arabic_names(review, names), dialect, translators,
+                                   log=logging.info, required=required_names(review, names))
+
+    def names(self, review):
+        """Return {English name: Arabic name}, finding names once per transcript text."""
+        overrides = review.get("names")
+        return choose_names(with_overrides(self.found_names(review), overrides, review), overrides)
+
+    def known_names(self, review):
+        """The names already found for this transcript, without asking a model."""
+        overrides = review.get("names")
+        found = []
+        if self.names_dir is not None:
+            try:
+                cache = self.names_dir / f"{review['sourceId']}-{english_text_hash(review)}.json"
+                found = valid_names(json.loads(cache.read_text()), review)
+            except (OSError, ValueError, KeyError):
+                found = []
+        return choose_names(with_overrides(found, overrides, review), overrides)
+
+    def found_names(self, review):
+        cache = None
+        key = (review["sourceId"], english_text_hash(review))
+        if key in _NAMES_UNAVAILABLE:
+            return []
+        if self.names_dir is not None:
+            cache = self.names_dir / f"{review['sourceId']}-{english_text_hash(review)}.json"
+            try:
+                return valid_names(json.loads(cache.read_text()), review)
+            except (OSError, ValueError):
+                pass
+        try:
+            found = valid_names(ask_model_for_names(review, dialect_local.request_ollama, QWEN35_MODEL), review)
+        except ValueError as error:
+            logging.warning("Character names could not be found: %s", error)
+            # Remember the failure so later dialects match this one; a restart tries again.
+            _NAMES_UNAVAILABLE.add(key)
+            return []  # translate without name substitution rather than fail the dub
+        if cache is not None:
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(found, ensure_ascii=False))
+            except OSError:
+                logging.warning("Could not save the names found for this transcript.")
+        return found
 
     def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
         try:
@@ -225,6 +280,8 @@ class DubJob:
     error: str | None = None
     kept: list = field(default_factory=list)
     published: int = 0
+    # Start times of lines every model translated without their character name.
+    lost_names: list = field(default_factory=list)
 
     def snapshot(self):
         result = {"statusUrl": self.url, "stage": self.stage,
@@ -237,6 +294,8 @@ class DubJob:
             version = f"?v={self.published}"
             result.update(videoUrl=self.url + "/preview" + version,
                           downloadUrl=self.url + "/download" + version, keptOriginal=self.kept)
+        if self.lost_names:
+            result["lostNames"] = self.lost_names
         if self.error:
             result["error"] = self.error
         return result
@@ -327,6 +386,10 @@ class DubJobs:
                     updated = review_line(job.adapted, job.review, data["turnId"], data["text"])
                     if updated != job.adapted:
                         job.invalidated.add(data["turnId"])
+                    before = {line["turnId"]: line for line in job.adapted["lines"]}.get(data["turnId"])
+                    if before is not None and before["text"] != data["text"].strip():
+                        # Rewritten by hand: the reviewer has dealt with the name.
+                        job.lost_names = [start for start in job.lost_names if start != before["start"]]
                     job.adapted = updated
                 except ValueError as error:
                     raise DubError(str(error)) from error
@@ -356,6 +419,7 @@ class DubJobs:
                 adapted = validate_manifest(self.stages.adapt(review, dialect), review, dialect)
                 with self.lock:
                     job.adapted = adapted
+                    job.lost_names = [line["start"] for line in adapted["lines"] if "missing_name" in line["issues"]]
                     if any(line["issues"] for line in adapted["lines"]):
                         next_stage = "review"
                         return

@@ -96,3 +96,15 @@ or when the earlier line had no text. A model's own `uncertain` flag asks for a
 human look, not another model, and stays on the line for confirmation. A model that
 cannot run or crashes is skipped. Translation provenance per line is not recorded
 yet; the server log names each model that retried lines.
+
+## Character names
+
+Before translating, a local model (Qwen 3.5 4B) lists the people named in the English
+transcript. `app/dialect/names.py` keeps only capitalized names that really appear,
+and gives each one a real Arabic name of the same gender starting with the same sound
+(Frank → فارس, Barley → بلال). The choice is deterministic and cached per transcript
+text under `<review dir>/names/`, so every dialect and rerun uses the same names. The
+Arabic name is written into the English source before translation, and a line whose
+Arabic drops the name goes to the next model in the chain. Reviewers can override a
+name from the Dub it card; that saves `names` on the review as an ordinary edit. If the
+model cannot run, the dub continues without name substitution.

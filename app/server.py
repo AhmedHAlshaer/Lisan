@@ -114,7 +114,8 @@ class IntakeServer(ThreadingHTTPServer):
         self.review_lock = Lock()
         self.analysis_lock = Lock()
         self.dub_jobs = DubJobs(work_dir, review_dir, dub_stages)
-        self.quick_dubs = QuickDubs(self.dub_jobs, self.prepare_quick_dub, self.approved_revision)
+        self.quick_dubs = QuickDubs(self.dub_jobs, self.prepare_quick_dub, self.approved_revision,
+                                    names_of=self.known_names)
         super().__init__(("127.0.0.1", port), IntakeHandler)
 
     def analyze_upload(self, upload_id):
@@ -173,6 +174,16 @@ class IntakeServer(ThreadingHTTPServer):
         if not (working / "sha256").is_file():
             raise UploadError("Prepare the video again before reviewing it.", HTTPStatus.NOT_FOUND)
         return self.review_dir / ((working / "sha256").read_text() + ".json")
+
+    def known_names(self, upload_id):
+        stages = self.dub_jobs.stages
+        if not hasattr(stages, "known_names"):
+            return {}
+        try:
+            saved = self.review_path(self.work_dir / upload_id)
+            return stages.known_names(read_json(saved)) if saved.is_file() else {}
+        except (UploadError, OSError, ValueError):
+            return {}
 
     def approved_revision(self, upload_id):
         try:
@@ -461,7 +472,8 @@ def main():
     fallback_python = VOICE_TEST_DIR / f"{fallback}-venv/bin/python"
     dub_stages = LocalStages(voice_python.absolute(), args.voice_provider, args.export_python.absolute(),
                              args.separator_model.absolute() if args.separator_model else None,
-                             fallback_python.absolute() if fallback_python.is_file() else None, fallback)
+                             fallback_python.absolute() if fallback_python.is_file() else None, fallback,
+                             args.review_dir.absolute() / "names")
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

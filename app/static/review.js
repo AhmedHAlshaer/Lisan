@@ -342,6 +342,13 @@ async function saveReview(edit, focusTarget, successMessage) {
   }
 }
 
+document.addEventListener("review-replaced", (event) => {
+  // Another panel (Dub it's names editor) saved this review; show the new revision.
+  if (!currentDraft || !event.detail || event.detail.sourceId !== currentDraft.sourceId) return;
+  currentDraft = event.detail;
+  showDraft(currentDraft, "Names saved. The transcript needs approval again before a manual dub.");
+});
+
 approveButton.addEventListener("click", () => {
   if (!approveButton.disabled) {
     saveReview({ approveRevision: currentDraft.revision }, approvalStatus.id, "Transcript approved and saved on this Mac.");

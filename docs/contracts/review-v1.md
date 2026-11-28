@@ -13,6 +13,7 @@ analysis WAV live in the server's temporary upload directory.
 | `sourceId` | 64-character lowercase SHA-256 hex string |
 | `revision` | Nonnegative integer, incremented once per saved dialogue, speaker (assignment or merge), overlap, split, join or timing edit |
 | `approved` | Boolean, initially false and cleared by each edit |
+| `names` | Optional object mapping an English character name (capitalized word) to the reviewer's Arabic name; dubs use it instead of the chosen name |
 | `speakers` | Array of `{id, name}` with unique string IDs scoped to this source |
 | `retiredSpeakerIds` | Optional array of speaker IDs removed by merges and reserved against reuse |
 | `turns` | Array of reviewed turns in source order |
@@ -59,6 +60,7 @@ reviews. `POST` to `reviewUrl` accepts one JSON action and returns the updated r
 - `{"turnId":"turn-1","joinNext":true}` joins the turn with the next one: the texts are joined with a space, the turn ends at the later of the two ends, keeps its ID and speaker (taking the next turn's speaker when it has none), and is flagged as overlapping if either was. The next turn is removed. Joining the last turn, or any value other than `true`, returns HTTP 400 and saves nothing.
 - `{"turnId":"turn-1","splitAt":1.2}` splits strictly inside the turn at the specified time in seconds. The left row keeps its text and speaker. Fill in the new row's text and speaker before reapproval. A split later than the next row's start is refused with HTTP 400 and saves nothing, because the new row would break source order; retime the overlapping rows first.
 - `{"turnId":"turn-1","start":0.75,"end":1.2}` saves new bounds in seconds on the uploaded analysis timeline.
+- `{"names":{"Frank":"فهد"}}` saves the reviewer's Arabic name for each English character name. Keys are capitalized names and values are 1 to 30 Arabic letters and spaces, or the action returns HTTP 400 and saves nothing. It replaces any earlier `names`, clears approval and increments the revision once.
 - `{"approveRevision":2}` approves exactly that revision, provided the transcript has at least one turn and every turn has dialogue and a speaker.
 
 Invalid actions return HTTP 400 and a JSON `error`. Conflicts such as stale

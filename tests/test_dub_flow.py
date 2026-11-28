@@ -405,6 +405,35 @@ class KeptOriginalTest(unittest.TestCase):
             self.assertEqual([call[0] for call in stages.calls].count("voice"), 2)
 
 
+class LostNameStages(KeptOriginalStages):
+    def adapt(self, review, dialect):
+        return {**source_identity(review, dialect), "lines": [
+            {**line_identity(turn), "text": "يلا", "issues": ["missing_name"]} for turn in review["turns"]]}
+
+    def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
+        self.calls.append(("voice", dialect, 0))  # later calls voice every line
+        return super().voice(job, wav, review, dialect, adapted, invalidated=invalidated)
+
+
+class LostNameTest(unittest.TestCase):
+    wait_state = DubFlowTest.wait_state
+
+    def test_a_lost_name_stays_on_the_job_until_the_line_is_rewritten(self):
+        review = sample_review(ORIGINAL)
+        review["turns"].append({**review["turns"][0], "id": "turn-2", "start": 5, "end": 6, "text": "Go."})
+        route = f"/media/{UPLOAD_ID}/dub"
+        with tempfile.TemporaryDirectory() as tmp, \
+                fixture_server(Path(tmp), LostNameStages(), ORIGINAL, review=review) as server:
+            url = request(server, "POST", route, {"dialect": "saudi", "reviewRevision": 1})[1]["statusUrl"]
+            self.assertEqual(self.wait_state(server, url, "review")["lostNames"], [2, 5])
+            request(server, "POST", url, {"turnId": "turn-1", "text": "يلا"})  # accepted as written
+            request(server, "POST", url, {"turnId": "turn-2", "text": "يلا يا فارس"})  # fixed by hand
+            self.assertEqual(request(server, "POST", url, {})[0], 202)
+            self.assertEqual(self.wait_state(server, url, "done")["lostNames"], [2])
+            again = request(server, "POST", route, {"dialect": "saudi", "reviewRevision": 1})[1]
+            self.assertEqual((again["statusUrl"], again["lostNames"]), (url, [2]), "a repeat run still warns")
+
+
 class TimelineCheckTest(unittest.TestCase):
     def test_a_slot_of_exactly_the_minimum_passes(self):
         from app.dub_jobs import check_dub_timeline

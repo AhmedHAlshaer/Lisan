@@ -1,6 +1,7 @@
 """Versioned transcript reviews with an immutable original draft."""
 
 import copy
+import re
 import json
 import tempfile
 from pathlib import Path
@@ -52,6 +53,17 @@ def timing_edit(review, index, edit, duration):
             or index + 1 < len(turns) and end > turns[index + 1]["start"]):
         raise ReviewError("Adjust the timing so it does not overlap a neighboring turn.")
     turn.update(start=start, end=end)
+
+
+def set_names(review, names):
+    """Save the reviewer's Arabic name for each English character name; dubs use them."""
+    if (not isinstance(names, dict) or len(names) > 50
+            or any(not isinstance(k, str) or not re.fullmatch(r"[A-Z][a-z]+(?:-[A-Z][a-z]+)?", k)
+                   or not isinstance(v, str) or not 0 < len(v.strip()) <= 30
+                   or not re.fullmatch(r"[\u0621-\u064a\u064b-\u0652\u0670 ]+", v.strip())
+                   for k, v in names.items())):
+        raise ReviewError("Give each English name an Arabic name of up to 30 Arabic letters.")
+    review["names"] = {key: value.strip() for key, value in names.items()}
 
 
 def merge_speakers(review, source, target):
@@ -143,7 +155,9 @@ def apply_edit(review, edit, *, duration=None):
         review["approved"] = True
         return
 
-    if set(edit) == {"mergeSpeaker", "into"}:
+    if set(edit) == {"names"}:
+        set_names(review, edit["names"])
+    elif set(edit) == {"mergeSpeaker", "into"}:
         merge_speakers(review, edit["mergeSpeaker"], edit["into"])
     else:
         edit_turn(review, edit, duration)

@@ -49,3 +49,13 @@
 #quick-status { overflow-wrap: anywhere; }
 .edit-tools { margin-top: 20px; }
 .edit-tools > summary { cursor: pointer; color: var(--muted); font-size: 14px; padding: 8px 0; }
+.quick-names { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+.quick-names h3 { margin: 0 0 4px; font-size: 15px; }
+.quick-names ul { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 8px; }
+.quick-names li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.quick-names label { min-width: 7rem; }
+.quick-names input {
+  min-width: 0; width: 12rem; padding: 8px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel); color: inherit; font: inherit;
+}
+.quick-names button { width: auto; }

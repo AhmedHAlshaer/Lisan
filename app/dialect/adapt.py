@@ -5,6 +5,7 @@ from copy import deepcopy
 from math import ceil
 from unicodedata import category, name
 
+from .names import says_name
 from .manifest import line_identity, source_identity, validate_manifest
 
 
@@ -100,17 +101,29 @@ def needs_fallback(line):
     return mechanical_failure(line["text"])
 
 
-def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None):
+def missing_names(line, required):
+    """True when a line drops an Arabic character name its English source carried."""
+    wanted = required.get(line["turnId"], ())
+    return bool(wanted) and isinstance(line["text"], str) and not all(says_name(line["text"], name) for name in wanted)
+
+
+def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None, required=None):
     """Adapt with the first model, then retry only unusable lines with each next model.
 
     `translators` is an ordered list of (name, translator). A model that cannot run is
-    skipped. A line is unusable when it is missing, not Arabic or looping. A later model's
+    skipped. A line is unusable when it is missing, not Arabic or looping, or when it drops
+    an Arabic character name listed for it in `required` (turn ID -> names). A later model's
     line replaces it only when usable (or when the earlier line had no text at all). Review
     flags such as `uncertain` and `overlong` stay on every line for confirmation.
     """
+    required = required or {}
+
+    def unusable(line):
+        return needs_fallback(line) or missing_names(line, required)
+
     manifest, failure = None, None
     for name, translator in translators:
-        flagged = [] if manifest is None else [line["turnId"] for line in manifest["lines"] if needs_fallback(line)]
+        flagged = [] if manifest is None else [line["turnId"] for line in manifest["lines"] if unusable(line)]
         if manifest is not None and not flagged:
             break
         try:
@@ -126,11 +139,18 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
         lines = []
         for current, proposed in zip(manifest["lines"], candidate["lines"]):
             # Usable output replaces unusable output; text replaces a missing line.
-            better = needs_fallback(current) and proposed["text"] is not None and (
-                not needs_fallback(proposed) or current["text"] is None)
+            better = unusable(current) and proposed["text"] is not None and (
+                not unusable(proposed) or current["text"] is None)
             lines.append(proposed if better else current)
         manifest = {**manifest, "lines": lines}
         log(f"Translation model {name} retried {len(flagged)} flagged line(s).")
     if manifest is None:
         raise failure or ValueError("No translation model is available.")
-    return manifest
+    # Every model dropped a character name: keep the line but send it for review, naming the gap.
+    lines = []
+    for line in manifest["lines"]:
+        if missing_names(line, required):
+            log(f"Line {line['turnId']} lost the name {', '.join(required[line['turnId']])} in every model.")
+            line = {**line, "issues": sorted({*line["issues"], "missing_name"})}
+        lines.append(line)
+    return {**manifest, "lines": lines}

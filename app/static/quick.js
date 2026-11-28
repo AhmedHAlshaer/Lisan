@@ -13,7 +13,13 @@ const DIALECT_NAMES = { saudi: "Saudi", palestinian: "Palestinian", egyptian: "E
 const STEPS = ["listening", "translating", "voicing", "mixing", "done"];
 const STEP_NAMES = { listening: "Listening", translating: "Translating", voicing: "Voicing", mixing: "Mixing", done: "Done" };
 
+const quickNames = document.querySelector("#quick-names");
+const quickNameList = document.querySelector("#quick-name-list");
+const quickNamesStatus = document.querySelector("#quick-names-status");
+
 let quickUrl = null;
+let quickReviewUrl = null;
+let shownNames = "";
 let englishUrl = null;
 let pollTimer = null;
 let playing = "english";
@@ -57,6 +63,13 @@ function renderProgress(snapshot) {
       const note = document.createElement("p");
       note.className = "message";
       note.textContent = `${run.keptOriginal.length} line(s) kept the original English.`;
+      item.append(note);
+    }
+    if (!run.error && run.lostNames && run.lostNames.length) {
+      const note = document.createElement("p");
+      note.className = "message";
+      const times = run.lostNames.map((start) => `${start.toFixed(1)} s`).join(", ");
+      note.textContent = `A character name was left out at ${times}. Fix it in Edit details if it matters.`;
       item.append(note);
     }
     return item;
@@ -152,6 +165,55 @@ function renderPlayer(snapshot) {
   markPressed();
 }
 
+function renderNames(snapshot) {
+  const names = snapshot.names || {};
+  const key = JSON.stringify(names);
+  quickNames.hidden = snapshot.running || Object.keys(names).length === 0;
+  if (key === shownNames) return; // keep what the user is typing
+  shownNames = key;
+  quickNameList.replaceChildren(...Object.entries(names).map(([english, arabic], index) => {
+    const item = document.createElement("li");
+    const label = document.createElement("label");
+    label.htmlFor = `quick-name-${index}`;
+    label.textContent = english;
+    const input = document.createElement("input");
+    input.id = `quick-name-${index}`;
+    input.dir = "rtl";
+    input.lang = "ar";
+    input.maxLength = 30;
+    input.value = arabic;
+    input.dataset.english = english;
+    item.append(label, input);
+    return item;
+  }));
+}
+
+quickNames.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!quickReviewUrl) return;
+  const names = {};
+  for (const input of quickNameList.querySelectorAll("input")) names[input.dataset.english] = input.value.trim();
+  const asked = generation;
+  quickNamesStatus.textContent = "Saving…";
+  quickNamesStatus.classList.remove("error");
+  try {
+    const response = await fetch(quickReviewUrl, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ names }),
+    });
+    const saved = await response.json();
+    if (asked !== generation) return;
+    if (!response.ok) throw new Error(saved.error || "The names could not be saved.");
+    shownNames = JSON.stringify(saved.names || names);
+    quickNamesStatus.textContent = "Saved. Press Dub it to use these names.";
+    document.dispatchEvent(new CustomEvent("review-replaced", { detail: saved }));
+    document.dispatchEvent(new CustomEvent("review-changed"));
+  } catch (error) {
+    if (asked !== generation) return;
+    quickNamesStatus.textContent = error instanceof TypeError ? "The local server could not save the names." : error.message;
+    quickNamesStatus.classList.add("error");
+  }
+});
+
 function summary(snapshot) {
   if (snapshot.running) {
     const active = snapshot.dialects.find((run) => !["waiting", "done", "failed"].includes(run.step));
@@ -173,6 +235,7 @@ async function poll() {
     if (!response.ok) throw new Error(snapshot.error || "The dub status could not be read.");
     renderProgress(snapshot);
     renderPlayer(snapshot);
+    renderNames(snapshot);
     const failed = !snapshot.running && snapshot.step !== "done";
     quickMessage(summary(snapshot), failed || Boolean(snapshot.error));
     if (snapshot.running) {
@@ -224,6 +287,10 @@ document.addEventListener("video-prepared", (event) => {
   leaveQuickPlayer();
   quickVideo.removeAttribute("src");
   quickUrl = event.detail.quickUrl;
+  quickReviewUrl = event.detail.reviewUrl;
+  shownNames = "";
+  quickNames.hidden = true;
+  quickNamesStatus.textContent = "";
   englishUrl = event.detail.videoUrl;
   playing = "english";
   quickCard.hidden = false;

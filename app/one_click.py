@@ -111,10 +111,14 @@ class DialectRun:
     video_url: str | None = None
     download_url: str | None = None
     kept: list = field(default_factory=list)
+    # Start times of lines finished although every model dropped a character name.
+    lost_names: list = field(default_factory=list)
     error: str | None = None
 
     def snapshot(self):
         result = {"dialect": self.dialect, "step": self.step, "keptOriginal": self.kept}
+        if self.lost_names:
+            result["lostNames"] = self.lost_names
         if self.video_url:
             result.update(videoUrl=self.video_url, downloadUrl=self.download_url)
         if self.error:
@@ -141,12 +145,14 @@ class QuickRun:
 class QuickDubs:
     """Run Dub it for one upload at a time per upload; dialects run one after another."""
 
-    def __init__(self, dub_jobs, prepare, revision_of=None, *, poll_seconds=1.0):
+    def __init__(self, dub_jobs, prepare, revision_of=None, *, poll_seconds=1.0, names_of=None):
         # prepare(upload_id) analyzes if needed, cleans and approves, and returns the review.
         # revision_of(upload_id) returns the current approved revision, or None.
         self.dub_jobs = dub_jobs
         self.prepare = prepare
         self.revision_of = revision_of
+        # names_of(upload_id) returns {English name: Arabic name} already chosen, or {}.
+        self.names_of = names_of
         self.poll_seconds = poll_seconds
         self.lock = Lock()
         self.runs = {}
@@ -181,6 +187,8 @@ class QuickDubs:
             for dialect_run in snapshot["dialects"]:
                 dialect_run.pop("videoUrl", None)
                 dialect_run.pop("downloadUrl", None)
+        if self.names_of is not None:
+            snapshot["names"] = self.names_of(upload_id)
         return snapshot
 
     def run(self, upload_id, run):
@@ -240,6 +248,7 @@ class QuickDubs:
             dialect_run.video_url = snapshot.get("videoUrl")
             dialect_run.download_url = snapshot.get("downloadUrl")
             dialect_run.kept = snapshot.get("keptOriginal", [])
+            dialect_run.lost_names = snapshot.get("lostNames", [])
             if snapshot["stage"] != "done":
                 dialect_run.step = "failed"
                 dialect_run.error = snapshot.get("error") or "This dialect could not finish."
@@ -248,7 +257,8 @@ class QuickDubs:
         """Accept usable flagged wording; name a line that has none so it can be fixed in Edit.
 
         The fallback chain already retranslated lines that failed mechanically; a line a
-        model only marked uncertain is accepted as written.
+        model only marked uncertain is accepted as written. A line that lost a character
+        name is accepted too; the job keeps its time (lostNames) so the result points to it.
         """
         for line in snapshot.get("lines", []):
             if not line["issues"]:

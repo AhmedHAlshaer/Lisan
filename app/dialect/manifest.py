@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 
 DIALECTS = ("palestinian", "egyptian", "saudi")
-ISSUES = {"missing", "overlong", "uncertain"}
+ISSUES = {"missing", "missing_name", "overlong", "uncertain"}
 
 
 def source_identity(review, dialect):

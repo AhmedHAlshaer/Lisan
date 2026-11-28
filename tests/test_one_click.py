@@ -180,6 +180,15 @@ class QuickDubTests(unittest.TestCase):
         snapshot = self.run_quick(FakeJobs({"saudi": [{"stage": "adapting"}, flagged]}), ["saudi"])
         self.assertIn("3.50 s", snapshot["dialects"][0]["error"])
 
+    def test_a_line_that_lost_a_name_is_accepted_but_reported(self):
+        flagged = {"stage": "review", "lines": [{"turnId": "t1", "start": 4.25, "text": "يلا",
+                                                 "issues": ["missing_name"]}]}
+        finished = dict(done("saudi"), lostNames=[4.25])  # the job keeps the warning
+        snapshot = self.run_quick(FakeJobs({"saudi": [{"stage": "adapting"}, flagged, {"stage": "voice"},
+                                                      finished]}), ["saudi"])
+        self.assertEqual(snapshot["dialects"][0]["step"], "done", snapshot)
+        self.assertEqual(snapshot["dialects"][0]["lostNames"], [4.25])
+
     def test_an_edited_transcript_retires_finished_links(self):
         revision = {"value": 3}
         quick = QuickDubs(FakeJobs({"saudi": [{"stage": "adapting"}, done("saudi")]}),
