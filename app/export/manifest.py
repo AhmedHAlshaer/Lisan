@@ -4,6 +4,13 @@ import json
 import math
 from pathlib import Path
 
+# Largest overrun of the clip's end that is trimmed instead of refused (AAC decode slack).
+CUE_END_TOLERANCE = 0.1
+# Timing drift a native mux may add to the finished MP4.
+DURATION_TOLERANCE = 0.002
+# A finished MP4 may end this much before the last reviewed cue.
+FINISHED_END_TOLERANCE = CUE_END_TOLERANCE + DURATION_TOLERANCE
+
 from ..dialect.manifest import line_identity, source_identity
 
 
@@ -114,7 +121,7 @@ def validate_manifest(manifest, review, dialect, job_dir):
     identity = source_identity(review, dialect)
     if (not _matches(manifest, identity) or set(manifest) != {*identity, "videoPath", "duration"}
             or not _positive_seconds(manifest["duration"])
-            or manifest["duration"] < _cues(review)[-1]["end"]):
+            or manifest["duration"] + FINISHED_END_TOLERANCE < _cues(review)[-1]["end"]):
         raise ValueError("The export manifest must match the approved timeline, revision, and dialect.")
     if job_file(job_dir, manifest["videoPath"]).suffix.lower() != ".mp4":
         raise ValueError("The finished dub must be an MP4.")

@@ -17,6 +17,7 @@ from app.dialect.adapt import adapt_with_fallback, review_line
 from app.dialect.arat5 import MODEL_ID as ARAT5_MODEL
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
+from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
 
 
@@ -407,7 +408,7 @@ class DubJobs:
         if (not isinstance(output, dict) or set(output) != {*identity, "videoPath", "duration"}
                 or any(type(output[k]) is not type(v) or output[k] != v for k, v in identity.items())
                 or type(output["duration"]) not in (int, float)
-                or not math.isfinite(output["duration"]) or output["duration"] < job.review["turns"][-1]["end"]):
+                or not math.isfinite(output["duration"]) or output["duration"] + FINISHED_END_TOLERANCE < job.review["turns"][-1]["end"]):
             raise ValueError("The export does not match the approved source, revision and dialect.")
         relative = output["videoPath"]
         if not isinstance(relative, str) or not relative or "\x00" in relative:

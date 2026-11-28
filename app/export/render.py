@@ -9,14 +9,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..dialect.manifest import source_identity
-from .manifest import job_file, validate_takes
+from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
 
 RATE = 48_000
 PEAK_LIMIT = 0.995
 CUE_PEAK_TARGET = 0.97
 HOT_SOURCE_TARGET = 10 ** (-2 / 20)
 MIN_CUE_GAIN = 10 ** (-1.5 / 20)
-DURATION_TOLERANCE = 0.002
 AAC_TAIL_FRAMES = 4096
 OUTPUT_NAME = "dubbed.mp4"
 
@@ -58,6 +57,33 @@ def _decode(path, wav, message, *, soundtrack=False):
     if samples.ndim == 1:
         samples = np.repeat(samples[:, None], 2, axis=1)
     return samples, duration
+
+
+def end_cues_with_clip(takes, slot_ends, duration, review_end=None):
+    """End the last cue with the clip when it overruns by decode slack; refuse a real overrun.
+
+    Decoded AAC can run a few milliseconds past the container, so the reviewed
+    timeline may end just after the MP4 does. `review_end` is the last reviewed
+    line's end, which may be a line that keeps its original audio.
+    """
+    # The same comparison as the manifest and dub-job checks, so all three agree at the bound.
+    if any(end is not None and duration + CUE_END_TOLERANCE < end for end in (takes[-1]["end"], review_end)):
+        raise ValueError("A reviewed cue extends beyond the original MP4. Check the approved timeline.")
+    if takes[-1]["end"] <= duration:
+        return takes, slot_ends
+    last = takes[-1]["turnId"]
+    return ([*takes[:-1], dict(takes[-1], end=duration)],
+            {**slot_ends, last: min(slot_ends[last], duration)})
+
+
+def fit_take(samples, room, turn_id, *, is_last):
+    """Return samples that fit `room`, trimming only the clip's last take by decode slack."""
+    excess = len(samples) - room
+    if excess <= 0:
+        return samples
+    if not is_last or excess > round(CUE_END_TOLERANCE * RATE):
+        raise ValueError(f"The accepted take for {turn_id} does not fit its cue. Generate a shorter take.")
+    return samples[:room]
 
 
 def _check_peak(samples, message):
@@ -181,8 +207,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
              "The export helper could not compile. Check the installed Swift tools.")
         source_error = "The original MP4 is unreadable or has no playable audio and video."
         info = _inspect(helper, source, source_error)
-        if takes[-1]["end"] > info["duration"]:
-            raise ValueError("A reviewed cue extends beyond the original MP4. Check the approved timeline.")
+        takes, slot_ends = end_cues_with_clip(takes, slot_ends, info["duration"], turns[-1]["end"])
         decoded, _ = _decode(source, work / "decoded.wav", source_error, soundtrack=True)
         original = _source_audio(decoded, info)
 
@@ -193,8 +218,8 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
             if abs(duration - cue["duration"]) > 1 / RATE:
                 raise ValueError(f"Decoded audio duration changed for {cue['turnId']}. Retry voice generation.")
             following = slot_ends[cue["turnId"]]
-            if len(samples) > round(max(cue["end"], following) * RATE) - round(cue["start"] * RATE):
-                raise ValueError(f"The accepted take for {cue['turnId']} does not fit its cue. Generate a shorter take.")
+            room = round(max(cue["end"], following) * RATE) - round(cue["start"] * RATE)
+            samples = fit_take(samples, room, cue["turnId"], is_last=index + 1 == len(takes))
             dialogue.append((dict(cue, slotEnd=following), samples))
 
         try:
@@ -214,7 +239,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         export_error = "The dubbed MP4 could not be played. Use an MP4 with browser-compatible video."
         _run([helper, "mux", source, aac, candidate], export_error)
         result = _inspect(helper, candidate, export_error)
-        if (result["duration"] < takes[-1]["end"]
+        if (result["duration"] + DURATION_TOLERANCE < takes[-1]["end"]
                 or any(abs(result[key] - info[key]) > DURATION_TOLERANCE
                 for key in ("duration", "videoStart", "videoDuration"))
                 or abs(result["audioStart"]) > DURATION_TOLERANCE

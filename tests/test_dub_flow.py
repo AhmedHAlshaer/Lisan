@@ -596,3 +596,20 @@ class DubItTest(unittest.TestCase):
                              [(2, 4, "speaker-1"), (4, 6, "speaker-1")])
             # Saudi kept one line, then its single automatic retry voiced it.
             self.assertEqual([call[0] for call in stages.calls].count("voice"), 3)
+
+
+class ClipEndSlackTest(unittest.TestCase):
+    def test_a_finished_mp4_milliseconds_shorter_than_the_last_cue_is_accepted(self):
+        from app.dub_jobs import DubJob, DubJobs
+        review = sample_review(ORIGINAL)
+        review["turns"][-1]["end"] = 46.02
+        with tempfile.TemporaryDirectory() as tmp:
+            job = DubJob(Path(tmp), Path(tmp), "/x", review, "saudi")
+            (Path(tmp) / "dubbed.mp4").write_bytes(OUTPUT)
+            output = {**source_identity(review, "saudi"), "videoPath": "dubbed.mp4", "duration": 46.0}
+            self.assertEqual(DubJobs.export_path(output, job), (Path(tmp) / "dubbed.mp4").resolve())
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                DubJobs.export_path(dict(output, duration=45.5), job)
+            # The last cue used the full 100 ms allowance and the mux trimmed 0.5 ms more.
+            review["turns"][-1]["end"] = 46.1
+            self.assertTrue(DubJobs.export_path(dict(output, duration=45.9995), job).is_file())

@@ -81,6 +81,9 @@ class ExportManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             manifest.validate_manifest({**expected, "duration": 0.5},
                                        self.review, "palestinian", self.job)
+        # A clip ending 50 ms before the last cue is AAC decode slack, not a short export.
+        slack = {**expected, "duration": 0.6495}  # 100 ms cue allowance plus 0.5 ms mux drift
+        self.assertEqual(manifest.validate_manifest(slack, self.review, "palestinian", self.job), slack)
 
     def test_export_refuses_different_source_bytes(self):
         self.source.write_bytes(b"different synthetic source")
@@ -180,3 +183,30 @@ class MixTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClipEndTest(unittest.TestCase):
+    def test_a_last_cue_ending_milliseconds_after_the_clip_is_ended_with_the_clip(self):
+        from app.export.render import end_cues_with_clip, fit_take
+        takes = [{"turnId": "t1", "start": 0.0, "end": 10.0}, {"turnId": "t2", "start": 43.84, "end": 46.02}]
+        fitted, slots = end_cues_with_clip(takes, {"t1": 43.84, "t2": 46.02}, 46.0)
+        self.assertEqual(fitted[-1]["end"], 46.0)
+        self.assertEqual(slots, {"t1": 43.84, "t2": 46.0})
+        self.assertEqual(takes[-1]["end"], 46.02, "the input is not mutated")
+        self.assertEqual(len(fit_take(list(range(110)), 100, "t2", is_last=True)), 100)
+
+    def test_a_real_overrun_or_an_earlier_long_take_is_still_refused(self):
+        from app.export.render import RATE, end_cues_with_clip, fit_take
+        with self.assertRaisesRegex(ValueError, "extends beyond"):
+            end_cues_with_clip([{"turnId": "t1", "start": 0.0, "end": 46.5}], {"t1": 46.5}, 46.0)
+        # A later reviewed line that keeps its original audio is held to the same bound.
+        with self.assertRaisesRegex(ValueError, "extends beyond"):
+            end_cues_with_clip([{"turnId": "t1", "start": 0.0, "end": 40.0}], {"t1": 41.0}, 46.0, review_end=46.15)
+        # Exactly at the bound is accepted, as the manifest and dub-job checks accept it.
+        fitted, _ = end_cues_with_clip([{"turnId": "t1", "start": 0.0, "end": 46.1}], {"t1": 46.1}, 46.0)
+        self.assertEqual(fitted[-1]["end"], 46.0)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            fit_take(list(range(110)), 100, "t1", is_last=False)
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            fit_take([0] * (100 + RATE), 100, "t2", is_last=True)
+
