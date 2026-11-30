@@ -30,6 +30,8 @@ MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 BLOCK_BYTES = 64 * 1024
 MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
 ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
+# A stuck transcript is heard up to three times.
+ANALYSIS_TIMEOUT_SECONDS = 300
 REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
 QUICK_ROUTE = re.compile(r"/media/([0-9a-f]{32})/quick")
 DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview|download))?)?")
@@ -143,7 +145,7 @@ class IntakeServer(ThreadingHTTPServer):
             process = subprocess.run(
                 [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
                  "--cache", self.model_cache],
-                capture_output=True, check=True, timeout=180, env=env,
+                capture_output=True, check=True, timeout=ANALYSIS_TIMEOUT_SECONDS, env=env,
             )
             result = json.loads(process.stdout)
             temporary = working / "draft.json.tmp"
@@ -154,7 +156,7 @@ class IntakeServer(ThreadingHTTPServer):
             raise UploadError("Dialogue analysis timed out. Try analyzing again.",
                               HTTPStatus.GATEWAY_TIMEOUT) from error
         except (subprocess.CalledProcessError, ValueError) as error:
-            raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
+            raise UploadError("Dialogue analysis failed. Check that the local speech models are available and retry.",
                               HTTPStatus.SERVICE_UNAVAILABLE) from error
         finally:
             self.analysis_lock.release()

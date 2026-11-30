@@ -7,6 +7,7 @@ import math
 import re
 import wave
 from pathlib import Path
+from typing import NamedTuple
 
 SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
@@ -18,14 +19,16 @@ ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 ALIGNER_REVISION = "c07281df297b9905d24a508279258cccf987a064"
 NEMOTRON = "nvidia/Nemotron-3-Diarization"
 NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
-# A minute of fast speech is about 250 words; a model stuck in a loop stops here.
-MAX_NEW_TOKENS = 768
-# Real dialogue repeats ("no, no, no, no"), so only a run this long counts as a loop.
-MAX_PHRASE_WORDS = 8
+# Fast speech is about 5 tokens a second; a model stuck in a loop stops here.
+TOKENS_PER_SECOND = 8
+MIN_NEW_TOKENS = 64
+# Real dialogue repeats ("no, no, no, no"), so only a run this long can be a loop.
+MAX_PHRASE_WORDS = 20
 SHORT_PHRASE_WORDS = 2
 SHORT_PHRASE_REPEATS = 12
 LONG_PHRASE_REPEATS = 4
-LOOP_SPLITS = 2
+# No word repeats one character this often; a stuck model can.
+MAX_REPEATED_CHARACTERS = 20
 MIN_SPLIT_SECONDS = 4
 SHORT_WORD = 0.25
 # A word this long usually means the aligner spread it over speech the transcript left out.
@@ -35,6 +38,14 @@ PHRASE_PAUSE = 0.5
 MIN_SPAN = 0.3
 SPAN_PAD = 0.1
 SPAN_EDGE = 0.3
+# A retry must not repeat words this close to the phrase it replaces.
+NEIGHBOUR_WORDS = 8
+
+
+class Heard(NamedTuple):
+    """One transcription: raw word times, and whether the model ran out of room."""
+    words: list
+    truncated: bool
 
 
 def word_key(text):
@@ -45,6 +56,7 @@ def word_key(text):
 def transcript_tokens(transcript):
     """Split a transcript into spoken words that keep their punctuation."""
     # The model can drop the space after a sentence ("past.It").
+    transcript = re.sub(rf"(\w)\1{{{MAX_REPEATED_CHARACTERS},}}", r"\1", transcript)
     spaced = re.sub(r"(?<=[A-Za-z]{2}[.?!,])(?=[A-Za-z])", " ", transcript)
     tokens = []
     for token in spaced.split():
@@ -58,16 +70,24 @@ def transcript_tokens(transcript):
 def timed_words(tokens, aligned):
     """Give each punctuated token the time of its aligned word.
 
-    The aligner drops punctuation, which turn building and translation need.
+    The aligner drops punctuation, which turn building and translation need, and
+    times each Chinese character apart, so one token can span several aligned words.
     """
     def letters(text):
         return "".join(char for char in text.casefold() if char.isalnum())
 
-    if [letters(token) for token in tokens] != [letters(word["text"]) for word in aligned]:
+    words, remaining = [], list(aligned)
+    for token in tokens:
+        wanted, used = letters(token), []
+        while wanted and remaining and wanted.startswith(letters(remaining[0]["text"])):
+            used.append(remaining.pop(0))
+            wanted = wanted[len(letters(used[-1]["text"])):]
+        if wanted or not used:
+            raise ValueError("Word timing does not match the transcript.")
+        words.append({"text": token, "timestamp": (float(used[0]["start_time"]), float(used[-1]["end_time"]))})
+    if remaining:
         raise ValueError("Word timing does not match the transcript.")
-    words = [{"text": token, "timestamp": (float(word["start_time"]), float(word["end_time"]))}
-             for token, word in zip(tokens, aligned)]
-    return spread_instant_words(words)
+    return words
 
 
 def spread_instant_words(words):
@@ -96,23 +116,41 @@ def spread_instant_words(words):
     return spread
 
 
-def find_loop(keys):
-    """Return (start, phrase length, repeats) of the first run only a stuck model writes."""
-    for start in range(len(keys)):
+def find_loop(words, spans, *, truncated=False):
+    """Return (start, phrase length, repeats) of the first run only a stuck model writes.
+
+    People also chant. A repeated run is real when its words take speaking time
+    inside detected speech; a truncated transcript never gets that benefit.
+    """
+    def spoken(word):
+        start, end = word["timestamp"]
+        middle = (start + end) / 2
+        return start < end < start + STRETCHED_WORD and any(left <= middle <= right for left, right, _ in spans)
+
+    keys = [word_key(word["text"]) for word in words]
+    start = 0
+    while start < len(keys):
+        skip = 1
         for size in range(1, MAX_PHRASE_WORDS + 1):
             phrase = keys[start:start + size]
             repeats = 1
             while len(phrase) == size and keys[start + repeats * size:start + (repeats + 1) * size] == phrase:
                 repeats += 1
             needed = SHORT_PHRASE_REPEATS if size <= SHORT_PHRASE_WORDS else LONG_PHRASE_REPEATS
-            if repeats >= needed:
+            if repeats < needed:
+                continue
+            run = words[start:start + size * repeats]
+            if truncated or sum(map(spoken, run)) * 2 < len(run):
                 return start, size, repeats
+            skip = len(run)
+            break
+        start += skip
     return None
 
 
-def trim_loops(words):
+def trim_loops(words, spans, *, truncated=False):
     """Keep one copy of each looping phrase."""
-    while (loop := find_loop([word_key(word["text"]) for word in words])) is not None:
+    while (loop := find_loop(words, spans, truncated=truncated)) is not None:
         start, size, repeats = loop
         words = words[:start + size] + words[start + size * repeats:]
     return words
@@ -132,17 +170,22 @@ def shifted(words, seconds):
     return [{**word, "timestamp": tuple(point + seconds for point in word["timestamp"])} for word in words]
 
 
-def transcribe_without_loops(recognize, waveform, splits=LOOP_SPLITS):
-    """Transcribe, and retry in shorter pieces when the model repeats itself endlessly."""
-    words = recognize(waveform)
-    if find_loop([word_key(word["text"]) for word in words]) is None:
-        return words
-    if splits == 0 or len(waveform) < 2 * MIN_SPLIT_SECONDS * SAMPLE_RATE:
-        logging.warning("The transcript still repeated itself after a retry; kept one copy.")
-        return trim_loops(words)
+def within(spans, start):
+    return [(left - start, right - start, speaker) for left, right, speaker in spans]
+
+
+def transcribe_without_loops(recognize, waveform, spans, *, retry=True):
+    """Transcribe, and retry once in two shorter pieces when the model gets stuck."""
+    heard = recognize(waveform)
+    if not heard.truncated and find_loop(heard.words, spans) is None:
+        return heard.words
+    if not retry or len(waveform) < 2 * MIN_SPLIT_SECONDS * SAMPLE_RATE:
+        logging.warning("The transcript repeated itself or ran too long; kept one copy of each loop.")
+        return trim_loops(heard.words, spans, truncated=heard.truncated)
     middle = quietest_sample(waveform)
-    return (transcribe_without_loops(recognize, waveform[:middle], splits - 1)
-            + shifted(transcribe_without_loops(recognize, waveform[middle:], splits - 1), middle / SAMPLE_RATE))
+    start = middle / SAMPLE_RATE
+    return (transcribe_without_loops(recognize, waveform[:middle], spans, retry=False)
+            + shifted(transcribe_without_loops(recognize, waveform[middle:], within(spans, start), retry=False), start))
 
 
 def stretched_phrases(words):
@@ -158,35 +201,60 @@ def stretched_phrases(words):
     return phrases
 
 
-def keeps_every_word(words, retry):
-    """True when the retry says the same words in order, perhaps with more between them."""
-    remaining = iter(word_key(word["text"]) for word in retry)
-    return all(word_key(word["text"]) in remaining for word in words)
+def added_words(phrase, retry):
+    """Return the retry's extra word keys, or None when it lost or reordered a word."""
+    wanted = [word_key(word["text"]) for word in phrase]
+    extra = []
+    for key in (word_key(word["text"]) for word in retry):
+        if wanted and key == wanted[0]:
+            wanted.pop(0)
+        else:
+            extra.append(key)
+    return None if wanted else extra
+
+
+def can_replace(words, first, last, retry):
+    """True when the retry only adds speech the transcript missed inside this phrase."""
+    extra = added_words(words[first:last + 1], retry)
+    if extra is None or stretched_phrases(retry):
+        return False
+    before, after = words[max(0, first - NEIGHBOUR_WORDS):first], words[last + 1:last + 1 + NEIGHBOUR_WORDS]
+    if set(extra) & {word_key(word["text"]) for word in before + after}:
+        return False
+    middles = [sum(word["timestamp"]) / 2 for word in retry]
+    return not ((before and min(middles) < before[-1]["timestamp"][1])
+                or (after and max(middles) > after[0]["timestamp"][0]))
 
 
 def hear_spans(recognize, waveform, spans):
     """Transcribe each speaker span on its own."""
     heard = []
-    for left, right in spans:
+    for left, right, _ in spans:
         start = max(0, round((left - SPAN_PAD) * SAMPLE_RATE))
         end = min(len(waveform), round((right + SPAN_PAD) * SAMPLE_RATE))
-        heard += shifted(transcribe_without_loops(recognize, waveform[start:end], 0), start / SAMPLE_RATE)
+        offset = start / SAMPLE_RATE
+        heard += shifted(transcribe_without_loops(recognize, waveform[start:end], within(spans, offset), retry=False),
+                         offset)
     return sorted(heard, key=lambda word: word["timestamp"][0])
 
 
 def transcribe_words(recognize, waveform, spans):
     """Return timed words, retrying loops and phrases stretched over unheard speech."""
-    words = transcribe_without_loops(recognize, waveform)
+    words = transcribe_without_loops(recognize, waveform, spans)
     for first, last in reversed(stretched_phrases(words)):
         left, right = words[first]["timestamp"][0], words[last]["timestamp"][1]
-        inside = [(start, end) for start, end, _ in spans
-                  if end - start >= MIN_SPAN and left - SPAN_EDGE <= start and end <= right + SPAN_EDGE]
-        heard = hear_spans(recognize, waveform, inside)
+        inside = [span for span in spans if span[1] - span[0] >= MIN_SPAN
+                  and left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE]
+        try:
+            heard = hear_spans(recognize, waveform, inside)
+        except ValueError as error:
+            logging.warning("Could not hear %.2f-%.2f s again: %s", left, right, error)
+            continue
         # One missed line shifts its neighbours; a retry that loses a word proves nothing.
-        if keeps_every_word(words[first:last + 1], heard) and not stretched_phrases(heard):
+        if can_replace(words, first, last, heard):
             logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
             words = words[:first] + heard + words[last + 1:]
-    return sorted(words, key=lambda word: word["timestamp"][0])
+    return spread_instant_words(sorted(words, key=lambda word: word["timestamp"][0]))
 
 
 def reconcile_words(words, duration):
@@ -312,21 +380,24 @@ def load_recognizer(settings):
     align_processor, aligner = load(Qwen3ASRForTokenClassification, ALIGNER, ALIGNER_REVISION)
 
     def recognize(samples):
+        limit = max(MIN_NEW_TOKENS, math.ceil(len(samples) / SAMPLE_RATE * TOKENS_PER_SECOND))
         with torch.inference_mode():
             inputs = asr_processor.apply_transcription_request(
                 audio=samples, language="English").to(device, dtype)
-            output = asr.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False)
+            output = asr.generate(**inputs, max_new_tokens=limit, do_sample=False)
             answer = output[:, inputs["input_ids"].shape[1]:]
-            tokens = transcript_tokens(asr_processor.decode(answer, return_format="transcription_only")[0])
+            # The parsed formats silently delete repeated speech, so read the raw answer.
+            raw = asr_processor.decode(answer, return_format="raw", skip_special_tokens=True)[0]
+            tokens = transcript_tokens(raw.rpartition("<asr_text>")[2])
             if not tokens:
-                return []
+                return Heard([], False)
             inputs, word_lists = align_processor.prepare_forced_aligner_inputs(
                 audio=samples, transcript=" ".join(tokens), language="English")
             inputs = inputs.to(device, dtype)
             aligned, = align_processor.decode_forced_alignment(
                 logits=aligner(**inputs).logits, input_ids=inputs["input_ids"], word_lists=word_lists,
                 timestamp_token_id=aligner.config.timestamp_token_id)
-        return timed_words(tokens, aligned)
+        return Heard(timed_words(tokens, aligned), answer.shape[1] >= limit)
 
     return recognize
 
