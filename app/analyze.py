@@ -19,8 +19,8 @@ ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 ALIGNER_REVISION = "c07281df297b9905d24a508279258cccf987a064"
 NEMOTRON = "nvidia/Nemotron-3-Diarization"
 NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
-# Fast speech is about 5 tokens a second; a model stuck in a loop stops here.
-TOKENS_PER_SECOND = 8
+# Very fast speech is about 10 tokens a second; a model stuck in a loop stops here.
+TOKENS_PER_SECOND = 12
 MIN_NEW_TOKENS = 64
 # Real dialogue repeats ("no, no, no, no"), so only a run this long can be a loop.
 MAX_PHRASE_WORDS = 20
@@ -38,8 +38,10 @@ PHRASE_PAUSE = 0.5
 MIN_SPAN = 0.3
 SPAN_PAD = 0.1
 SPAN_EDGE = 0.3
-# A retry must not repeat words this close to the phrase it replaces.
-NEIGHBOUR_WORDS = 8
+# One shared word beside a phrase can be chance; two in a row are the neighbour again.
+REPEATED_NEIGHBOURS = 2
+# A repeated run takes at least this long per word when a person says it.
+MIN_WORD_SECONDS = 0.08
 
 
 class Heard(NamedTuple):
@@ -116,16 +118,29 @@ def spread_instant_words(words):
     return spread
 
 
+def merged_times(spans):
+    """Return the times anyone speaks, without counting overlapping speakers twice."""
+    merged = []
+    for left, right, _ in sorted(spans):
+        if merged and left <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], right)
+        else:
+            merged.append([left, right])
+    return merged
+
+
 def find_loop(words, spans, *, truncated=False):
     """Return (start, phrase length, repeats) of the first run only a stuck model writes.
 
-    People also chant. A repeated run is real when its words take speaking time
-    inside detected speech; a truncated transcript never gets that benefit.
+    People also chant. A repeated run is real when it takes speaking time
+    over detected speech; a truncated transcript never gets that benefit.
     """
-    def spoken(word):
-        start, end = word["timestamp"]
-        middle = (start + end) / 2
-        return start < end < start + STRETCHED_WORD and any(left <= middle <= right for left, right, _ in spans)
+    def spoken(run):
+        # The aligner can bunch single words of a chant, so judge the run as a whole.
+        left, right = run[0]["timestamp"][0], run[-1]["timestamp"][1]
+        speech = sum(max(0, min(right, end) - max(left, start)) for start, end in merged_times(spans))
+        return (MIN_WORD_SECONDS <= (right - left) / len(run) < STRETCHED_WORD
+                and speech * 2 >= right - left)
 
     keys = [word_key(word["text"]) for word in words]
     start = 0
@@ -140,7 +155,7 @@ def find_loop(words, spans, *, truncated=False):
             if repeats < needed:
                 continue
             run = words[start:start + size * repeats]
-            if truncated or sum(map(spoken, run)) * 2 < len(run):
+            if truncated or not spoken(run):
                 return start, size, repeats
             skip = len(run)
             break
@@ -201,25 +216,37 @@ def stretched_phrases(words):
     return phrases
 
 
-def added_words(phrase, retry):
-    """Return the retry's extra word keys, or None when it lost or reordered a word."""
-    wanted = [word_key(word["text"]) for word in phrase]
-    extra = []
-    for key in (word_key(word["text"]) for word in retry):
-        if wanted and key == wanted[0]:
-            wanted.pop(0)
-        else:
-            extra.append(key)
-    return None if wanted else extra
+def words_after(wanted, heard):
+    """Return what follows the first complete in-order match of `wanted`, or None without one."""
+    position = 0
+    for key in wanted:
+        if key not in heard[position:]:
+            return None
+        position = heard.index(key, position) + 1
+    return heard[position:]
+
+
+def repeats_neighbour(extra, neighbour):
+    """True when words heard right after a phrase are the words already kept there."""
+    shared = 0
+    while shared < min(len(extra), len(neighbour)) and extra[shared] == neighbour[shared]:
+        shared += 1
+    return shared >= REPEATED_NEIGHBOURS or 0 < shared == len(extra)
 
 
 def can_replace(words, first, last, retry):
     """True when the retry only adds speech the transcript missed inside this phrase."""
-    extra = added_words(words[first:last + 1], retry)
-    if extra is None or stretched_phrases(retry):
+    def keys(some):
+        return [word_key(word["text"]) for word in some]
+
+    phrase, heard = keys(words[first:last + 1]), keys(retry)
+    following = words_after(phrase, heard)
+    if following is None or stretched_phrases(retry):
         return False
-    before, after = words[max(0, first - NEIGHBOUR_WORDS):first], words[last + 1:last + 1 + NEIGHBOUR_WORDS]
-    if set(extra) & {word_key(word["text"]) for word in before + after}:
+    # Read backwards to compare the words heard just before the phrase.
+    preceding = words_after(phrase[::-1], heard[::-1])
+    before, after = words[:first], words[last + 1:]
+    if repeats_neighbour(following, keys(after)) or repeats_neighbour(preceding, keys(before[::-1])):
         return False
     middles = [sum(word["timestamp"]) / 2 for word in retry]
     return not ((before and min(middles) < before[-1]["timestamp"][1])
@@ -254,6 +281,8 @@ def transcribe_words(recognize, waveform, spans):
         if can_replace(words, first, last, heard):
             logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
             words = words[:first] + heard + words[last + 1:]
+        else:
+            logging.info("Kept stretched words at %.2f-%.2f s.", left, right)
     return spread_instant_words(sorted(words, key=lambda word: word["timestamp"][0]))
 
 

@@ -143,6 +143,29 @@ class TranscriptionSafetyTests(unittest.TestCase):
         recognize = Mock(side_effect=[heard(*first), heard(*retry)])
         self.assertEqual(transcribe_words(recognize, self.silence(3), [(0.0, 2.5, "speaker-1")]), first)
 
+    def test_retry_never_repeats_the_line_before_the_phrase(self):
+        first = [spoken("Thank", 0.0, 0.3), spoken("you", 0.3, 0.5), spoken("today.", 1.2, 5.0)]
+        retry = [spoken("Stop.", 0.2, 0.6), spoken("Thank", 2.0, 2.3), spoken("you", 2.3, 2.5),
+                 spoken("today.", 2.5, 3.0)]
+        recognize = Mock(side_effect=[heard(*first), heard(*retry)])
+        self.assertEqual(transcribe_words(recognize, self.silence(6), [(1.2, 5.0, "speaker-1")]), first)
+
+    def test_missed_line_may_share_words_with_its_neighbours(self):
+        first = [spoken("Good", 0.0, 0.5), spoken("sir.", 0.9, 3.2), spoken("Is", 3.6, 3.8),
+                 spoken("the", 3.8, 3.9), spoken("meat", 3.9, 4.2), spoken("for", 4.2, 4.4), spoken("sale?", 4.4, 4.9)]
+        shout = [spoken(text, 0.1 + index / 4, 0.3 + index / 4)
+                 for index, text in enumerate("Grab the meat for sale.".split())]
+        greeting = [spoken("Good", 0.1, 0.4), spoken("sir.", 0.5, 1.0)]
+        recognize = Mock(side_effect=[heard(*first), heard(*shout), heard(*greeting)])
+        words = transcribe_words(recognize, self.silence(6), [
+            (0.1, 2.1, "speaker-2"), (2.2, 3.2, "speaker-1"), (3.5, 5.0, "speaker-1")])
+        self.assertEqual(" ".join(self.texts(words)), "Grab the meat for sale. Good sir. Is the meat for sale?")
+
+    def test_chant_with_bunched_word_times_is_kept(self):
+        bunched = [spoken("No.", index // 5 * 2.0, index // 5 * 2.0 + (0.4 if index % 5 == 4 else 0.0))
+                   for index in range(30)]
+        self.assertIsNone(find_loop(bunched, SPEECH))
+
     def test_retry_outside_the_gap_between_its_neighbours_changes_nothing(self):
         first = [spoken("Run!", 0.0, 2.0), spoken("Now", 2.1, 2.4)]
         retry = [spoken("Run!", 0.1, 0.5), spoken("quickly", 2.2, 2.5)]
