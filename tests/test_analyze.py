@@ -1,6 +1,8 @@
 import unittest
+from unittest.mock import Mock
 
-from app.analyze import make_draft
+from app.analyze import (SAMPLE_RATE, find_loop, make_draft, spread_instant_words, timed_words,
+                         transcribe_words, transcript_tokens)
 
 SPEAKERS = [{"id": "speaker-1", "name": "Speaker 1"}, {"id": "speaker-2", "name": "Speaker 2"}]
 
@@ -12,6 +14,89 @@ def word(text, start, end):
 def turns(words, spans, overlaps=(), *, duration=60):
     draft = make_draft(words, SPEAKERS, spans, list(overlaps), duration)
     return [(t["start"], t["end"], t["speakerId"], t["text"]) for t in draft["turns"]]
+
+
+def spoken(text, start, end):
+    return {"text": text, "timestamp": (start, end)}
+
+
+class WordTimingTests(unittest.TestCase):
+    def test_words_keep_punctuation_the_aligner_drops(self):
+        tokens = transcript_tokens("Hello, Dr. O'Neil - it's a dilly-dally!")
+        aligned = [{"text": text, "start_time": index, "end_time": index + 0.5}
+                   for index, text in enumerate(["Hello", "Dr", "O'Neil", "it's", "a", "dillydally"])]
+        self.assertEqual([word["text"] for word in timed_words(tokens, aligned)],
+                         ["Hello,", "Dr.", "O'Neil-", "it's", "a", "dilly-dally!"])
+
+    def test_missing_space_after_a_sentence_is_restored_but_initials_stay(self):
+        self.assertEqual(transcript_tokens("past.It shed U.S. blood."), ["past.", "It", "shed", "U.S.", "blood."])
+
+    def test_alignment_that_lost_a_word_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            timed_words(["Go", "now."], [{"text": "Go", "start_time": 0, "end_time": 1}])
+
+    def test_instant_word_shares_the_next_words_time(self):
+        result = spread_instant_words([spoken("Of", 2.0, 2.0), spoken("course", 2.0, 2.4)])
+        self.assertEqual([word["timestamp"] for word in result], [(2.0, 2.2), (2.2, 2.4)])
+
+    def test_instant_word_before_silence_takes_only_a_short_time(self):
+        result = spread_instant_words([spoken("asses!", 3.0, 3.0), spoken("Go", 5.0, 5.4)])
+        self.assertEqual([word["timestamp"] for word in result], [(3.0, 3.25), (5.0, 5.4)])
+
+    def test_instant_word_at_the_end_is_left_for_the_draft_to_pad(self):
+        words = [spoken("Go", 1.0, 1.4), spoken("now.", 1.4, 1.4)]
+        self.assertEqual(spread_instant_words(words), words)
+
+
+class TranscriptionSafetyTests(unittest.TestCase):
+    def setUp(self):
+        import numpy
+        self.silence = lambda seconds: numpy.zeros(seconds * SAMPLE_RATE, dtype="float32")
+
+    def test_spoken_repeats_are_not_a_loop(self):
+        self.assertIsNone(find_loop(["no"] * 11))
+        self.assertIsNone(find_loop("wait for me wait for me wait for me".split()))
+
+    def test_long_runs_are_a_loop(self):
+        self.assertEqual(find_loop(["well", *["sorry"] * 12]), (1, 1, 12))
+        self.assertEqual(find_loop("i am not sure".split() * 4), (0, 4, 4))
+
+    def test_loop_is_transcribed_again_in_two_parts(self):
+        loop = [spoken("hey,", index / 10, index / 10 + 0.1) for index in range(20)]
+        recognize = Mock(side_effect=[loop, [spoken("Hi.", 1.0, 1.5)], [spoken("Bye.", 1.0, 1.5)]])
+        words = transcribe_words(recognize, self.silence(30), [])
+        self.assertEqual([word["text"] for word in words], ["Hi.", "Bye."])
+        self.assertEqual(words[0]["timestamp"], (1.0, 1.5))
+        split = len(recognize.call_args_list[1].args[0]) / SAMPLE_RATE
+        self.assertAlmostEqual(words[1]["timestamp"][0], split + 1.0)
+
+    def test_loop_that_survives_every_retry_keeps_one_copy(self):
+        recognize = Mock(side_effect=lambda samples: [spoken("hey,", i / 10, i / 10 + 0.1) for i in range(20)])
+        self.assertEqual(len(transcribe_words(recognize, self.silence(6), [])), 1)
+
+    def test_line_missed_before_a_stretched_phrase_is_heard_by_speaker(self):
+        first = [spoken("Good", 0.0, 0.5), spoken("morning,", 0.8, 1.0), spoken("sir.", 1.1, 3.2),
+                 spoken("Eight", 4.0, 4.4)]
+        shout = [spoken("Fresh", 0.1, 0.5), spoken("meat!", 0.5, 1.0)]
+        greeting = [spoken("Good", 0.1, 0.3), spoken("morning,", 0.3, 0.6), spoken("sir.", 0.6, 1.0)]
+        recognize = Mock(side_effect=[first, shout, greeting])
+        words = transcribe_words(recognize, self.silence(5), [
+            (0.1, 2.1, "speaker-2"), (2.2, 3.3, "speaker-1"), (3.9, 4.5, "speaker-1")])
+        self.assertEqual([word["text"] for word in words], ["Fresh", "meat!", "Good", "morning,", "sir.", "Eight"])
+        self.assertAlmostEqual(words[2]["timestamp"][0], 2.2)
+
+    def test_retry_that_loses_a_word_or_is_still_stretched_changes_nothing(self):
+        first = [spoken("Well,", 0.0, 0.4), spoken("Hector.", 0.4, 2.6)]
+        for retry in ([spoken("Hector.", 0.2, 0.8)],
+                      [spoken("Well,", 0.0, 0.4), spoken("Hector.", 0.4, 2.6)]):
+            with self.subTest(retry=retry):
+                recognize = Mock(side_effect=[first, retry])
+                self.assertEqual(transcribe_words(recognize, self.silence(3), [(0.0, 2.6, "speaker-1")]), first)
+
+    def test_normal_words_are_not_heard_again(self):
+        recognize = Mock(return_value=[spoken("Hi.", 0.2, 1.0)])
+        transcribe_words(recognize, self.silence(2), [(0.1, 1.1, "speaker-1")])
+        recognize.assert_called_once()
 
 
 class DraftTests(unittest.TestCase):
@@ -43,7 +128,7 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(result, [(22.90, 24.50, "speaker-1", "five, four, three, two, one, go")])
 
     def test_word_stretched_across_music_keeps_its_speaker_and_real_start(self):
-        # Whisper can time the first word of a line from the end of the previous speech.
+        # Recognition can time the first word of a line from the end of the previous speech.
         words = [word("You're", 12.96, 23.40), word("a", 23.40, 23.60), word("jerk.", 23.60, 24.30)]
         result = turns(words, [(23.30, 24.38, "speaker-1")])
         self.assertEqual(result, [(23.10, 24.30, "speaker-1", "You're a jerk.")])
@@ -105,7 +190,7 @@ class DraftTests(unittest.TestCase):
             previous_end = end
 
     def test_lines_separated_by_music_stay_separate_cues(self):
-        # Whisper's raw gap is 0.1 s, but the diarized speech is 5.4 s apart.
+        # The raw word gap is 0.1 s, but the diarized speech is 5.4 s apart.
         words = [word("Look.", 4.0, 5.5), word("There!", 5.6, 10.2)]
         result = turns(words, [(4.0, 4.6, "speaker-1"), (10.0, 10.2, "speaker-1")])
         self.assertEqual([(text, start) for start, _, _, text in result], [("Look.", 4.0), ("There!", 9.8)])
