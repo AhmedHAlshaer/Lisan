@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.dialect.adapt import adapt, review_line
-from app.dialect.local import translate
+from app.dialect.local import jais_batches, translate
 from app.dialect.manifest import read_manifest, write_manifest
 
 
@@ -142,6 +142,41 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(retried["lines"][0], first["lines"][0])
         self.assertEqual(retried["lines"][1]["text"], "تحت الدكة.")
         self.assertEqual(retried["lines"][1]["issues"], ["uncertain"])
+
+
+class JaisBatchTest(unittest.TestCase):
+    context = [
+        {"id": f"turn-{i}", "speakerId": speaker, "text": text}
+        for i, (speaker, text) in enumerate([
+            ("a", "Are you coming?"),
+            ("b", "Wait."),
+            ("a", "Tell Dr."),
+            ("a", "Morris I'll be there"),
+            ("a", "as soon as I can."),
+            ("b", "I'll let him know."),
+        ], 1)
+    ]
+
+    def test_batches_keep_sentence_fragments_together_and_speakers_separate(self):
+        ids = [row["id"] for row in self.context]
+        batches = list(jais_batches(self.context, ids, max_turns=4))
+        self.assertEqual([targets for _, targets in batches], [ids[:2], ids[2:]])
+        self.assertEqual(batches[0][0], self.context[:5])
+        self.assertEqual(batches[1][0], self.context[1:])
+
+    def test_retry_retains_sentence_context_without_requesting_unselected_lines(self):
+        batches = list(jais_batches(self.context, ["turn-4"]))
+        self.assertEqual(batches, [(self.context[1:], ["turn-4"])])
+
+    def test_batch_failure_preserves_completed_targets_for_fallback(self):
+        ids = [row["id"] for row in self.context]
+        completed = {id_: {"text": "طيب.", "uncertain": True} for id_ in ids[:2]}
+        with patch("app.dialect.local.translate_jais_batch", side_effect=[completed, ValueError("timeout")]) as batch:
+            with self.assertLogs(level="WARNING"):
+                output = translate("egyptian", self.context, ids)
+        self.assertEqual(output, completed)
+        self.assertEqual(batch.call_args_list[0].args[2], ids[:2])
+        self.assertEqual(batch.call_args_list[1].args[2], ids[2:])
 
 
 class TranslationFallbackTest(unittest.TestCase):

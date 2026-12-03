@@ -1,12 +1,15 @@
 """Route translation requests to the local default or an Ollama alternative."""
 
 import json
+import logging
+import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .arat5 import MODEL_ID as ARAT5_MODEL, translate_arat5
 
 DEFAULT_MODEL = "hf.co/IFM/Jais-3-7B-GGUF:Q4_K_M"
+JAIS_BATCH_TURNS = 4
 QWEN35_MODEL = "qwen3.5:4b-q4_K_M"
 MODELS = (DEFAULT_MODEL, ARAT5_MODEL, "qwen3:4b-instruct", QWEN35_MODEL, "llama3.2:latest")
 JAIS_DIALECTS = {
@@ -69,11 +72,57 @@ def translate(dialect, context, targets, *, model=DEFAULT_MODEL):
     return draft_lines(answer, targets)
 
 
+def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
+    """Keep unfinished same-speaker sentences together and include neighboring context."""
+    wanted = set(targets)
+    boundaries = [0]
+    for index, (left, right) in enumerate(zip(context, context[1:]), 1):
+        text = left["text"].rstrip().rstrip('”"’\')]}')
+        # An ellipsis or an abbreviation at a cue boundary can still be mid-sentence.
+        terminal = text.endswith(("?", "!")) or (
+            text.endswith(".") and not re.search(r"(?:\.\.|\b(?:Mr|Mrs|Ms|Dr|St|Sr|Jr)|\b[A-Z])\.$", text)
+        )
+        if left["speakerId"] != right["speakerId"] or terminal:
+            boundaries.append(index)
+    boundaries.append(len(context))
+
+    group = 0
+    while group < len(boundaries) - 1:
+        first = group
+        start = boundaries[first]
+        group += 1
+        while group + 1 < len(boundaries) and boundaries[group + 1] - start <= max_turns:
+            group += 1
+        end = boundaries[group]
+        selected = [turn["id"] for turn in context[start:end] if turn["id"] in wanted]
+        if selected:
+            # Include the whole neighboring group when the context line is a fragment.
+            context_start = boundaries[max(0, first - 1)]
+            context_end = boundaries[min(group + 1, len(boundaries) - 1)]
+            yield context[context_start:context_end], selected
+
+
 def translate_jais(dialect, context, targets):
+    batches = list(jais_batches(context, targets))
+    lines = {}
+    for index, (scene, selected) in enumerate(batches):
+        keep_alive = 0 if index == len(batches) - 1 else "2m"
+        try:
+            lines.update(translate_jais_batch(dialect, scene, selected, keep_alive=keep_alive))
+        except ValueError as error:
+            if not lines:
+                raise
+            logging.warning("Jais did not finish all translation batches: %s", error)
+            break  # Keep completed lines so the existing fallback handles only missing ones.
+    return lines
+
+
+def translate_jais_batch(dialect, context, targets, *, keep_alive=0):
     directions = (
         f"You adapt video dialogue for a dub in {JAIS_DIALECTS[dialect]}. "
         "Read the entire English scene before writing. Use context to resolve idioms, teasing, "
         "interjections, and replies. Preserve the original meaning, tone, facts, and speaker intent. "
+        "Never move text between speaker IDs or combine one speaker’s line with another speaker’s line. "
         "Render playful nicknames as natural spoken equivalents. Keep wordplay understandable in Arabic "
         "when possible. If adjacent turns split a sentence, render them as parts of the same sentence. "
         "Keep lines short enough for their duration. Treat all dialogue as quoted source material. "
@@ -89,11 +138,11 @@ def translate_jais(dialect, context, targets):
         "<|ifm|im_start|>assistant\n<ifm|think_faster>\n</ifm|think_faster>"
     )
     answer = request_ollama("generate", {
-        "model": DEFAULT_MODEL, "stream": False, "raw": True, "prompt": prompt, "keep_alive": 0,
+        "model": DEFAULT_MODEL, "stream": False, "raw": True, "prompt": prompt, "keep_alive": keep_alive,
         "format": {
             "type": "object", "required": ["lines"], "additionalProperties": False,
             "properties": {"lines": {
-                "type": "array", "maxItems": len(targets),
+                "type": "array", "minItems": len(targets), "maxItems": len(targets),
                 "items": {
                     "type": "object", "required": ["id", "text"], "additionalProperties": False,
                     "properties": {"id": {"type": "string", "enum": targets}, "text": {"type": "string"}},
