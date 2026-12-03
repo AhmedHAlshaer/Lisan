@@ -1,5 +1,6 @@
 import copy
 import struct
+import sys
 import tempfile
 import unittest
 import wave
@@ -13,6 +14,33 @@ from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
 from tools.take_selection import StopReason
+
+
+class LocalModelTests(unittest.TestCase):
+    def test_replica_is_preferred_only_for_egyptian_omnivoice(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber"), \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfEG") as replica:
+            cache = Path(folder)
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+
+            checkpoint = cache / local.REPLICA_HARF_EG
+            checkpoint.mkdir(parents=True)
+            (checkpoint / "model.safetensors").touch()
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, replica.return_value)
+            self.assertEqual(replica.call_args.args[0], checkpoint)
+            for dialect in ("palestinian", "saudi"):
+                model, _ = local.local_models(cache, provider="omnivoice", dialect=dialect)
+                self.assertIs(model, lahgtna.return_value)
+            override = cache / "custom"
+            model, _ = local.local_models(cache, override, "omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+            self.assertEqual(lahgtna.call_args.args[0], override)
 
 
 def audio(path):
