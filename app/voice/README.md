@@ -61,9 +61,10 @@ second), so a one-word line is not stretched across a long cue, and budgets for
 its built-in padding. Screening reads digits 0 to 10 as Arabic number words.
 
 When all attempts fail strict screening, the stage keeps the closest attempt that
-fits, has a character similarity of at least 0.55, no recognized missing words
-and no repeat or missing speech, and records `best_effort` in its checks instead of failing the dub.
-Other rejected attempts are discarded whole.
+fits, has a character similarity of at least 0.55, and has a confirmed ending
+with no recognized missing words, repeats, or unscripted fillers. It records
+`best_effort` in its checks. Scripted reactions are allowed. Other rejected
+attempts are discarded whole.
 
 `voice.json` is the v1 result. `takes` preserve the reviewed cue windows and list
 the decoded WAV duration. A take can be shorter than its cue. `failures`

@@ -17,7 +17,8 @@ MAX_ATTEMPTS = 3
 # is clearly the line, so one hard line does not stop the whole dub.
 BEST_EFFORT_SIMILARITY = 0.55
 # A recognized omission can drop a word such as a negation and reverse the meaning.
-BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "no_verified_speech", "missing_words"}
+BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "unexpected_filler",
+                        "no_verified_speech", "missing_words", "ending_unconfirmed"}
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -35,7 +36,7 @@ class Strategy(Enum):
 
 
 SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
-                 "no_verified_speech", "unexpected_repeat", "unconfirmed_reference_speech"}
+                 "no_verified_speech", "unexpected_repeat", "unexpected_filler", "unconfirmed_reference_speech"}
 
 
 def retry_strategy(issues):

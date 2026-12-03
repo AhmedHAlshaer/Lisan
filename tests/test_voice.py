@@ -278,7 +278,7 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([(row["turnId"], row["attempts"]) for row in manifest["failures"]], [("t1", 3)])
 
     def test_close_take_is_kept_as_best_effort_after_every_attempt_fails(self):
-        _, manifest = self.run_line_attempts([(1.0, "بدنا نخيم هوم"), (1.0, "بدنا"), (1.0, "كلام تاني")])
+        _, manifest = self.run_line_attempts([(1.0, "بدنا نخييييييييييم هون"), (1.0, "بدنا"), (1.0, "كلام تاني")])
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
         self.assertIn("best_effort", manifest["takes"][0]["checks"])
         self.assertEqual(manifest["failures"], [])
@@ -288,6 +288,13 @@ class VoiceStageTests(unittest.TestCase):
         _, manifest = self.run_line_attempts([(1.0, "بدنا نخيم")] * 3)
         self.assertEqual(manifest["takes"], [])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
+
+    def test_a_take_with_an_extra_vocalization_or_incomplete_ending_is_not_kept(self):
+        for text in ("آه بدنا نخيم هون", "بدنا نخيم هناك"):
+            with self.subTest(text=text):
+                _, manifest = self.run_line_attempts([(1.0, text)] * 3)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
 
     def test_garbled_or_overlong_takes_are_never_kept(self):
         _, manifest = self.run_line_attempts([(1.0, "اووووووو"), (3.0, "بدنا نخيم"), (1.0, "كلام تاني")])

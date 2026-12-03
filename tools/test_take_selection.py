@@ -42,6 +42,16 @@ class TakeSelectionTests(TestCase):
         text = "هلا هلا يا شاطر"
         self.assertTrue(review_take(text, text, StopReason.COMPLETE).eligible)
 
+    def test_unscripted_vocalization_fails_even_when_all_dialogue_is_present(self):
+        result = review_take("أهلاً يا فندم", "آآه أهلاً يا فندم", StopReason.COMPLETE)
+        self.assertIn("unexpected_filler", result.issues)
+
+    def test_scripted_reaction_is_allowed_but_extra_reaction_fails(self):
+        script = "آه، افتكرت اسمها."
+        self.assertTrue(review_take(script, "آه افتكرت اسمها", StopReason.COMPLETE).eligible)
+        result = review_take(script, "آه آه افتكرت اسمها", StopReason.COMPLETE)
+        self.assertIn("unexpected_filler", result.issues)
+
     def test_explicit_end_on_last_token_counts_as_complete(self):
         self.assertEqual(generation_stop(token_count=100, token_limit=100, eos=True),
                          StopReason.COMPLETE)

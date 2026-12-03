@@ -2,12 +2,20 @@
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 
 _ARABIC_VARIANTS = str.maketrans("أإآٱىؤئگة", "اااايويکه")
 _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
+_FILLERS = {
+    "ah": re.compile(r"(?:ا+ه+|a+h+)"),
+    "oh": re.compile(r"(?:ا+و+ه+|o+h+)"),
+    "hmm": re.compile(r"(?:ه*م{2,}|h*m{2,})"),
+    "ugh": re.compile(r"(?:ا+[غخ]+|u+g+h+)"),
+    "um": re.compile(r"(?:ا+م{2,}|u+[mh]+)"),
+}
 
 
 class StopReason(str, Enum):
@@ -48,6 +56,10 @@ def normalized_words(text: str) -> list[str]:
 
 def _similarity(expected: str, actual: str) -> float:
     return SequenceMatcher(None, expected, actual, autojunk=False).ratio()
+
+
+def _filler_counts(words: list[str]) -> Counter:
+    return Counter(kind for word in words for kind, pattern in _FILLERS.items() if pattern.fullmatch(word))
 
 
 def _unexpected_repeat(expected: list[str], spoken: list[str]) -> bool:
@@ -91,6 +103,8 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     target = "".join(words)
     heard = "".join(spoken)
     similarity = _similarity(target, heard)
+    if _filler_counts(spoken) - _filler_counts(words):
+        issues.append("unexpected_filler")
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
     # Exact word deletion can keep the character score high on a long line.
