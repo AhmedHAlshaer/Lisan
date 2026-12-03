@@ -24,6 +24,7 @@ else:
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
 from app.one_click import QuickDubs, clean_and_approve
+from app.sortformer import ready as sortformer_ready
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
@@ -138,6 +139,9 @@ class IntakeServer(ThreadingHTTPServer):
                 return self.review_from_draft(saved, read_json(cached))
             if not self.analysis_python.is_file() or not self.model_cache.is_dir():
                 raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
+                                  HTTPStatus.SERVICE_UNAVAILABLE)
+            if not sortformer_ready():
+                raise UploadError("NVIDIA Sortformer is unavailable. Run tools/install-sortformer.sh on this Mac.",
                                   HTTPStatus.SERVICE_UNAVAILABLE)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
             process = subprocess.run(

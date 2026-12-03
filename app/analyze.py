@@ -7,14 +7,22 @@ import re
 import wave
 from pathlib import Path
 
+if __package__:
+    from .sortformer import diarize
+else:
+    from sortformer import diarize
+
 SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
 ZERO_WORD = 0.01
 MIN_CUE = 0.05
 WHISPER = "openai/whisper-small.en"
 WHISPER_REVISION = "e8727524f962ee844a7319d92be39ac1bd25655a"
-NEMOTRON = "nvidia/Nemotron-3-Diarization"
-NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
+
+
+def word_key(text):
+    # Ignore surrounding punctuation while keeping apostrophes inside words.
+    return re.sub(r"^[\W_]+|[\W_]+$", "", text.strip()).casefold()
 
 
 def reconcile_words(words, duration):
@@ -29,8 +37,7 @@ def reconcile_words(words, duration):
         end = max(start, min(duration, end))
         if not text:
             continue
-        # Ignore surrounding punctuation while keeping apostrophes inside words.
-        key = re.sub(r"^[\W_]+|[\W_]+$", "", text).casefold()
+        key = word_key(text)
         if key and reconciled:
             previous_start, previous_end, _, previous_key = reconciled[-1]
             if key == previous_key and min(end, previous_end) > max(start, previous_start):
@@ -40,7 +47,7 @@ def reconcile_words(words, duration):
     return reconciled
 
 
-def make_draft(words, speakers, spans, overlaps, duration):
+def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=None):
     """Align word times to speakers, then reconcile short boundary fragments."""
     timed_words = []
     for start, end, text, _ in reconcile_words(words, duration):
@@ -94,6 +101,9 @@ def make_draft(words, speakers, spans, overlaps, duration):
             if len(candidates) == 1:
                 speaker = candidates.pop()
                 suggested = True
+        if speaker is None and not coverage and recover_speaker is not None:
+            speaker = recover_speaker(start, end)
+            suggested = speaker is not None
         previous = turns[-1] if turns else None
         # Two words with diarized speech are as far apart as that speech; a stretched
         # timestamp must not join lines across a music break.
@@ -127,9 +137,7 @@ def make_draft(words, speakers, spans, overlaps, duration):
 def analyze(path, cache):
     import numpy as np
     import torch
-    from transformers import (
-        AutoModelForAudioFrameClassification, AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline,
-    )
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, pipeline
 
     torch.set_num_threads(3)
     with wave.open(str(path)) as audio:
@@ -158,33 +166,8 @@ def analyze(path, cache):
     # Overlapping ASR windows can return a few words out of order.
     words = sorted(result["chunks"], key=lambda word: word["timestamp"][0] or 0)
 
-    processor = AutoProcessor.from_pretrained(NEMOTRON, revision=NEMOTRON_REVISION, **settings)
-    model = AutoModelForAudioFrameClassification.from_pretrained(
-        NEMOTRON, revision=NEMOTRON_REVISION, use_safetensors=True, dtype=torch.float32, **settings,
-    ).eval()
-    inputs = processor(waveform, sampling_rate=SAMPLE_RATE).to(model.device, dtype=model.dtype)
-    with torch.inference_mode():
-        logits = model(**inputs).logits
-    scores, winners = logits.max(dim=-1, keepdim=True)
-    exclusive = torch.full_like(logits, -torch.inf).scatter(-1, winners, scores)
-    segments = processor.extract_speaker_dict(exclusive, inputs.attention_mask)[0]
-
-    speakers = []
-    labels = {}
-    spans = []
-    for segment in segments:
-        number = segment["Speaker"]
-        if number not in labels:
-            label = f"speaker-{len(labels) + 1}"
-            labels[number] = label
-            speakers.append({"id": label, "name": f"Speaker {len(labels)}"})
-        spans.append((segment["Start"], segment["End"], labels[number]))
-
-    active = ((logits.sigmoid() > 0.5).sum(dim=-1) > 1) & inputs.attention_mask.bool()
-    boundaries = np.flatnonzero(np.diff(active[0].cpu().numpy(), prepend=False, append=False))
-    step = processor.feature_extractor.hop_length / SAMPLE_RATE
-    overlaps = [(start * step, end * step) for start, end in zip(boundaries[::2], boundaries[1::2])]
-    return make_draft(words, speakers, spans, overlaps, duration)
+    speakers, spans, overlaps, recover = diarize(path, duration)
+    return make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
 
 
 def main():

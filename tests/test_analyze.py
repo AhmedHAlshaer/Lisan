@@ -14,6 +14,41 @@ def turns(words, spans, overlaps=(), *, duration=60):
     return [(t["start"], t["end"], t["speakerId"], t["text"]) for t in draft["turns"]]
 
 
+class SortformerDraftTests(unittest.TestCase):
+    def test_strength_of_score_can_fill_gap_but_never_replace_existing_label(self):
+        from app.sortformer import load_timeline
+
+        scores = [[0.01, 0.01, 0.01, 0.01] for _ in range(50)]
+        scores[30:32] = [[0.30, 0.09, 0, 0]] * 2
+        scores[36:38] = [[0.30, 0.25, 0, 0]] * 2
+        scores[41:43] = [[0.60, 0.01, 0, 0]] * 2
+        speakers, spans, overlaps, recover = load_timeline({
+            "segments": [{"start": 0, "end": 2.1, "speaker": 0},
+                         {"start": 3.2, "end": 4, "speaker": 1}],
+            "frameScores": [value for frame in scores for value in frame],
+        }, 4)
+        words = [word("Sure.", 2.4, 2.55), word("What?", 2.88, 3.04), word("Now.", 3.28, 3.44)]
+
+        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=recover)
+
+        self.assertEqual([(t["speakerId"], t["speakerSuggested"]) for t in draft["turns"]],
+                         [("speaker-1", True), (None, False), ("speaker-2", False)])
+
+    def test_overlapping_tracks_are_retained_and_marked(self):
+        from app.sortformer import load_timeline
+
+        speakers, spans, overlaps, _ = load_timeline({
+            "segments": [{"start": 0, "end": 1.2, "speaker": 0},
+                         {"start": 0.8, "end": 1.6, "speaker": 1}],
+            "frameScores": [0.5] * 100,
+        }, 2)
+
+        self.assertEqual(overlaps, [(0.8, 1.2)])
+        draft = make_draft([word("Hi.", 0.85, 1.0)], speakers, spans, overlaps, 2)
+        self.assertTrue(draft["turns"][0]["overlap"])
+        self.assertIsNone(draft["turns"][0]["speakerId"])
+
+
 class DraftTests(unittest.TestCase):
     def test_overlapping_duplicate_keeps_earlier_start_and_later_punctuation(self):
         words = [word("FOUR", 23.10, 23.38), word("four,", 23.30, 23.50)]
