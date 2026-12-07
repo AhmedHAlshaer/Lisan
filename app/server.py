@@ -119,6 +119,13 @@ class IntakeServer(ThreadingHTTPServer):
                                     names_of=self.known_names)
         super().__init__(("127.0.0.1", port), IntakeHandler)
 
+    def analysis_unavailable_reason(self):
+        if not self.analysis_python.is_file() or not self.model_cache.is_dir():
+            return "The local speech models are unavailable. Check the analysis runtime and model cache."
+        if not sortformer_ready():
+            return "NVIDIA Sortformer is unavailable. Run tools/install-sortformer.sh on this Mac."
+        return None
+
     def analyze_upload(self, upload_id):
         working = self.work_dir / upload_id
         audio = working / "analysis.wav"
@@ -137,12 +144,9 @@ class IntakeServer(ThreadingHTTPServer):
         try:
             if cached.is_file():
                 return self.review_from_draft(saved, read_json(cached))
-            if not self.analysis_python.is_file() or not self.model_cache.is_dir():
-                raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
-                                  HTTPStatus.SERVICE_UNAVAILABLE)
-            if not sortformer_ready():
-                raise UploadError("NVIDIA Sortformer is unavailable. Run tools/install-sortformer.sh on this Mac.",
-                                  HTTPStatus.SERVICE_UNAVAILABLE)
+            reason = self.analysis_unavailable_reason()
+            if reason is not None:
+                raise UploadError(reason, HTTPStatus.SERVICE_UNAVAILABLE)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
             process = subprocess.run(
                 [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
@@ -438,12 +442,14 @@ class IntakeHandler(BaseHTTPRequestHandler):
             (working / "sha256").write_text(digest.hexdigest())
             saved = self.review_path(working)
             review = read_json(saved) if saved.is_file() else None
+            warning = None if review is not None else self.server.analysis_unavailable_reason()
             working.rename(self.server.work_dir / upload_id)
         return {
             "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
             "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",
+            **({"warning": warning} if warning else {}),
         }
 
     def send_json(self, status, contents):

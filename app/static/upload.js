@@ -78,7 +78,11 @@ uploadButton.addEventListener("click", async () => {
     durationLabel.hidden = false;
     previewName.textContent = result.name;
     previewName.hidden = false;
-    status("Audio is ready. You can play and seek the original.");
+    if (result.warning) {
+      status(result.warning, true);
+    } else {
+      status("Audio is ready. You can play and seek the original.");
+    }
     document.dispatchEvent(new CustomEvent("video-prepared", { detail: result }));
   } catch (error) {
     const message = error instanceof TypeError || error instanceof SyntaxError
