@@ -201,6 +201,29 @@ class JaisBatchTest(unittest.TestCase):
                 batches = list(jais_batches(rows, ids))
                 self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
 
+    def test_a_lowercase_or_ellipsis_continuation_keeps_a_sentence_in_one_batch(self):
+        prefixes = ["Wait.", "Listen.", "Look."]
+        continuations = [
+            ("I grew up near Mt.", "Rainier in Washington."),
+            ("I worked at Acme Inc.", "before I moved."),
+            ("It was so quiet . . .", "and then it started."),
+            ("It was so quiet…", "and then it started."),
+        ]
+        for first, second in continuations:
+            with self.subTest(continuation=(first, second)):
+                rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                        for i, text in enumerate(prefixes + [first, second], 1)]
+                ids = [row["id"] for row in rows]
+                batches = list(jais_batches(rows, ids))
+                self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
+    def test_a_capitalised_next_cue_still_ends_a_sentence(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["Wait.", "Listen.", "Look.", "Wait.", "Listen."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids))
+        self.assertEqual([targets for _, targets in batches], [ids[:4], ids[4:]])
+
     def test_a_sentence_longer_than_the_cap_bounds_targets_and_keeps_the_sentence_in_context(self):
         rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
                 for i, text in enumerate(["I thought", "we could", "go out", "and get", "some coffee."], 1)]

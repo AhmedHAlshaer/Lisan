@@ -74,17 +74,20 @@ def translate(dialect, context, targets, *, model=DEFAULT_MODEL):
 
 
 MID_SENTENCE_ABBREVIATIONS = {
-    "mr", "mrs", "ms", "dr", "st", "sr", "jr", "prof", "vs", "etc", "no",
+    "mr", "mrs", "ms", "dr", "st", "sr", "jr", "prof", "vs", "etc", "no", "mt", "inc",
     "p.m", "a.m", "e.g", "i.e", "u.s", "u.k", "ph.d", "a.d", "b.c", "approx", "dept",
 }
 
+LEADING_OPENERS = '"\'“‘([{'
+ELLIPSIS = re.compile(r"(?:\.\s*){2,}|…\s*$")
 
-def ends_sentence(text):
-    """False when a cue ends mid-sentence, so the next same-speaker cue continues it."""
+
+def opens_a_new_sentence(text):
+    """False when a cue does not end a sentence, so the next same-speaker cue continues it."""
     text = text.rstrip().rstrip('”"’\')]}')
     if text.endswith(("?", "!")):
         return True
-    if text.endswith("…"):
+    if ELLIPSIS.search(text):
         return False
     if not text.endswith("."):
         return False
@@ -92,7 +95,17 @@ def ends_sentence(text):
     if token is None:
         return True
     word = token.group(1)
-    return "." not in word and word.lower() not in MID_SENTENCE_ABBREVIATIONS and len(word) > 1
+    return "." not in word and len(word) > 1 and word.lower() not in MID_SENTENCE_ABBREVIATIONS
+
+
+def continues_sentence(previous, following):
+    """False when `following` starts a new sentence after `previous`."""
+    if not previous:
+        return False
+    trimmed = following.lstrip().lstrip(LEADING_OPENERS).lstrip()
+    if trimmed[:1].islower():
+        return True
+    return not opens_a_new_sentence(previous)
 
 
 def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
@@ -104,7 +117,7 @@ def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
     wanted = set(targets)
     boundaries = [0]
     for index, (left, right) in enumerate(zip(context, context[1:]), 1):
-        if left["speakerId"] != right["speakerId"] or ends_sentence(left["text"]):
+        if left["speakerId"] != right["speakerId"] or not continues_sentence(left["text"], right["text"]):
             boundaries.append(index)
     boundaries.append(len(context))
 
