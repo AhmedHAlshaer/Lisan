@@ -44,8 +44,6 @@ PHRASE_PAUSE = 0.5
 MIN_SPAN = 0.3
 SPAN_PAD = 0.1
 SPAN_EDGE = 0.3
-# One shared word beside a phrase can be chance; two in a row are the neighbour again.
-REPEATED_NEIGHBOURS = 2
 # A repeated run takes at least this long per word when a person says it.
 MIN_WORD_SECONDS = 0.08
 
@@ -237,57 +235,40 @@ def stretched_phrases(words):
     return phrases
 
 
-def words_after(wanted, heard):
-    """Return what follows the first complete in-order match of `wanted`, or None without one."""
-    position = 0
-    for key in wanted:
-        if key not in heard[position:]:
-            return None
-        position = heard.index(key, position) + 1
-    return heard[position:]
+def reheard_neighbour(neighbours, windows):
+    for word in neighbours:
+        left, right = word["timestamp"]
+        if any(start <= left < end if left == right else start < right and left < end
+               for start, end in windows):
+            return True
+    return False
 
 
-def repeats_neighbour(extra, neighbour):
-    """True when a retry re-speaks the words kept just beside the phrase.
-
-    Ordinary dialogue shares words with its neighbours, so a matching run counts
-    only when it is the whole retry run or the whole neighbouring line.
-    """
-    shared = 0
-    while shared < min(len(extra), len(neighbour)) and extra[shared] == neighbour[shared]:
-        shared += 1
-    return 0 < shared == len(extra) or (REPEATED_NEIGHBOURS <= shared == len(neighbour))
-
-
-def can_replace(words, first, last, retry):
-    """True when the retry only adds speech the transcript missed inside this phrase."""
-    def keys(some):
-        return [word_key(word["text"]) for word in some]
-
-    phrase, heard = keys(words[first:last + 1]), keys(retry)
-    following = words_after(phrase, heard)
-    if following is None or stretched_phrases(retry):
+def can_replace(words, first, last, retry, windows):
+    heard = iter(word_key(word["text"]) for word in retry)
+    if not all(word_key(word["text"]) in heard for word in words[first:last + 1]):
         return False
-    # Read backwards to compare the words heard just before the phrase.
-    preceding = words_after(phrase[::-1], heard[::-1])
-    before, after = words[:first], words[last + 1:]
-    if repeats_neighbour(following, keys(after)) or repeats_neighbour(preceding, keys(before[::-1])):
+    if stretched_phrases(retry):
+        return False
+    before, after = words[first - 1:first] if first else [], words[last + 1:last + 2]
+    if reheard_neighbour(before + after, windows):
         return False
     middles = [sum(word["timestamp"]) / 2 for word in retry]
-    return not ((before and min(middles) < before[-1]["timestamp"][1])
+    return not ((before and min(middles) < before[0]["timestamp"][1])
                 or (after and max(middles) > after[0]["timestamp"][0]))
 
 
 def hear_spans(recognize, waveform, spans):
     """Transcribe each speaker span on its own."""
-    heard = []
+    heard, windows = [], []
     for left, right, _ in spans:
         start = max(0, round((left - SPAN_PAD) * SAMPLE_RATE))
         end = min(len(waveform), round((right + SPAN_PAD) * SAMPLE_RATE))
         offset = start / SAMPLE_RATE
+        windows.append((offset, end / SAMPLE_RATE))
         heard += shifted(transcribe_without_loops(recognize, waveform[start:end], within(spans, offset), retry=False),
                          offset)
-    return sorted(heard, key=lambda word: word["timestamp"][0])
+    return sorted(heard, key=lambda word: word["timestamp"][0]), windows
 
 
 def transcribe_words(recognize, waveform, spans):
@@ -298,12 +279,12 @@ def transcribe_words(recognize, waveform, spans):
         inside = [span for span in spans if span[1] - span[0] >= MIN_SPAN
                   and left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE]
         try:
-            heard = hear_spans(recognize, waveform, inside)
+            heard, windows = hear_spans(recognize, waveform, inside)
         except ValueError as error:
             logging.warning("Could not hear %.2f-%.2f s again: %s", left, right, error)
             continue
         # One missed line shifts its neighbours; a retry that loses a word proves nothing.
-        if can_replace(words, first, last, heard):
+        if can_replace(words, first, last, heard, windows):
             logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
             words = words[:first] + heard + words[last + 1:]
         else:

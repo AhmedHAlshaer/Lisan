@@ -162,11 +162,11 @@ class TranscriptionSafetyTests(unittest.TestCase):
         self.assertEqual(transcribe_words(recognize, self.silence(3), [(0.0, 2.5, "speaker-1")]), first)
 
     def test_retry_never_repeats_the_line_before_the_phrase(self):
-        first = [spoken("Thank", 0.0, 0.3), spoken("you", 0.3, 0.5), spoken("today.", 1.2, 5.0)]
+        first = [spoken("Thank", 0.0, 0.2), spoken("you", 0.2, 1.8), spoken("today.", 2.0, 5.0)]
         retry = [spoken("Stop.", 0.2, 0.6), spoken("Thank", 2.0, 2.3), spoken("you", 2.3, 2.5),
                  spoken("today.", 2.5, 3.0)]
         recognize = Mock(side_effect=[heard(*first), heard(*retry)])
-        self.assertEqual(transcribe_words(recognize, self.silence(6), [(1.2, 5.0, "speaker-1")]), first)
+        self.assertEqual(transcribe_words(recognize, self.silence(6), [(1.75, 5.0, "speaker-1")]), first)
 
     def test_missed_line_may_share_words_with_its_neighbours(self):
         first = [spoken("Good", 0.0, 0.5), spoken("sir.", 0.9, 3.2), spoken("Is", 3.6, 3.8),
@@ -190,6 +190,27 @@ class TranscriptionSafetyTests(unittest.TestCase):
         self.assertEqual([(turn["speakerId"], turn["text"]) for turn in draft["turns"]],
                          [("speaker-2", "I bought fresh meat."), ("speaker-1", "Grab fresh meat!"),
                           ("speaker-3", "Good morning.")])
+
+    def test_echoed_reply_and_greeting_keep_their_speakers(self):
+        spans = [(0, 0.8, "old"), (1.4, 3.1, "vendor"), (3.2, 4.3, "customer")]
+        first = [spoken("I", 0, 0.1), spoken("bought", 0.1, 0.3), spoken("fresh", 0.3, 0.5),
+                 spoken("meat.", 0.5, 0.8), spoken("Good", 1.45, 1.8), spoken("morning.", 1.9, 4.2)]
+        reply = [spoken("Fresh", 0.4, 0.7), spoken("meat!", 0.7, 1)]
+        greeting = [spoken("Good", 0.15, 0.4), spoken("morning.", 0.4, 1)]
+        recognize = Mock(side_effect=[heard(*first), heard(*reply), heard(*greeting)])
+        draft = make_draft(transcribe_words(recognize, self.silence(5), spans), SPEAKERS, spans, [], 5)
+        self.assertEqual([(turn["speakerId"], turn["text"]) for turn in draft["turns"]],
+                         [("old", "I bought fresh meat."), ("vendor", "Fresh meat!"),
+                          ("customer", "Good morning.")])
+
+    def test_retry_that_rehears_part_of_next_line_is_rejected(self):
+        spans = [(0, 2.45, "a"), (2.46, 4, "b")]
+        first = [spoken("Go!", 0, 2.2), spoken("Fresh", 2.3, 2.4), spoken("meat.", 2.4, 2.6),
+                 spoken("Coming", 2.8, 3), spoken("soon.", 3, 3.4)]
+        retry = [spoken("Go!", 0.1, 0.3), spoken("Fresh", 0.8, 1), spoken("meat.", 1, 1.2),
+                 spoken("Okay.", 1.3, 1.5)]
+        recognize = Mock(side_effect=[heard(*first), heard(*retry)])
+        self.assertEqual(self.texts(transcribe_words(recognize, self.silence(4), spans)), self.texts(first))
 
     def test_chant_with_bunched_word_times_is_kept(self):
         bunched = [spoken("No.", index // 5 * 2.0, index // 5 * 2.0 + (0.4 if index % 5 == 4 else 0.0))
