@@ -242,9 +242,12 @@ def stretched_phrases(words):
 def reheard_neighbour(neighbours, windows):
     for word in neighbours:
         left, right = word["timestamp"]
-        if any(start <= left < end if left == right else start < right and left < end
-               for start, end in windows):
-            return True
+        for start, end in windows:
+            if left == right:
+                if start <= left < end:
+                    return True
+            elif 2 * (min(right, end) - max(left, start)) >= right - left:
+                return True
     return False
 
 
