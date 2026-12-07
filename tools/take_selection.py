@@ -12,10 +12,11 @@ _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
 _FILLERS = {
     "ah": re.compile(r"(?:ا+ه+|a+h+)"),
     "oh": re.compile(r"(?:ا+و+ه+|o+h+)"),
-    "hmm": re.compile(r"(?:ه*م{2,}|h*m{2,})"),
+    "hmm": re.compile(r"(?:ه*م{2,}|h+m+|m{2,})"),
     "ugh": re.compile(r"(?:ا+[غخ]+|u+g+h+)"),
     "um": re.compile(r"(?:ا+م{2,}|u+[mh]+)"),
 }
+_RUN = re.compile(r"(.)\1+")
 
 
 class StopReason(str, Enum):
@@ -58,8 +59,16 @@ def _similarity(expected: str, actual: str) -> float:
     return SequenceMatcher(None, expected, actual, autojunk=False).ratio()
 
 
+def _filler_kind(word: str) -> str | None:
+    return next((kind for kind, pattern in _FILLERS.items() if pattern.fullmatch(word)), None)
+
+
+def _canonical_word(word: str) -> str:
+    return _RUN.sub(r"\1", word) if _filler_kind(word) else word
+
+
 def _filler_counts(words: list[str]) -> Counter:
-    return Counter(kind for word in words for kind, pattern in _FILLERS.items() if pattern.fullmatch(word))
+    return Counter(kind for word in words if (kind := _filler_kind(word)))
 
 
 def _unexpected_repeat(expected: list[str], spoken: list[str]) -> bool:
@@ -100,11 +109,14 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     if not spoken:
         return Review(0.0, (*issues, "no_verified_speech"))
 
+    if _filler_counts(spoken) - _filler_counts(words):
+        issues.append("unexpected_filler")
+    words = [_canonical_word(word) for word in words]
+    spoken = [_canonical_word(word) for word in spoken]
+
     target = "".join(words)
     heard = "".join(spoken)
     similarity = _similarity(target, heard)
-    if _filler_counts(spoken) - _filler_counts(words):
-        issues.append("unexpected_filler")
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
     # Exact word deletion can keep the character score high on a long line.

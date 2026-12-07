@@ -296,6 +296,24 @@ class VoiceStageTests(unittest.TestCase):
                 self.assertEqual(manifest["takes"], [])
                 self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
 
+    def test_an_unscripted_short_hum_is_never_kept(self):
+        for heard in ("hm بدنا نخيم هون", "همم بدنا نخيم هون"):
+            with self.subTest(heard=heard):
+                _, manifest = self.run_line_attempts([(1.0, heard)] * 3)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
+
+    def test_a_held_scripted_reaction_survives_and_a_cut_off_one_does_not(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "آه؟"
+        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+            _, kept = self.run_line_attempts([(1.0, "آهههه")] * 3)
+            _, cut = self.run_line_attempts([(1.0, "آ")] * 3)
+        self.assertEqual([take["turnId"] for take in kept["takes"]], ["t1"])
+        self.assertEqual(kept["failures"], [])
+        self.assertEqual(cut["takes"], [])
+        self.assertEqual([row["turnId"] for row in cut["failures"]], ["t1"])
+
     def test_garbled_or_overlong_takes_are_never_kept(self):
         _, manifest = self.run_line_attempts([(1.0, "اووووووو"), (3.0, "بدنا نخيم"), (1.0, "كلام تاني")])
         self.assertEqual(manifest["takes"], [])
