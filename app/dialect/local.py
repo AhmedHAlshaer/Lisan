@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -186,7 +187,7 @@ def request_ollama(endpoint, payload):
         if error.code == 404:
             raise ValueError(f"Download the local model first with ollama pull {payload['model']}.") from error
         raise ValueError(f"Local Ollama returned HTTP {error.code}.") from error
-    except (URLError, TimeoutError) as error:
+    except (URLError, TimeoutError, HTTPException, OSError) as error:
         raise ValueError("Local Ollama could not answer. Check that it is running and try again.") from error
 
 

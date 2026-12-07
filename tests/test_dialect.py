@@ -261,6 +261,63 @@ class TranslationFallbackTest(unittest.TestCase):
             adapt_with_fallback(REVIEW, "saudi", [("a", broken), ("b", broken)])
 
 
+class TruncatedTransportTest(unittest.TestCase):
+    review = {
+        "version": 1, "sourceId": "5" * 64, "revision": 2, "approved": True,
+        "speakers": [{"id": "speaker-1"}],
+        "turns": [
+            {"id": f"turn-{i}", "speakerId": "speaker-1", "start": i - 1, "end": i,
+             "overlap": False, "text": "Yes."}
+            for i in range(1, 6)
+        ],
+    }
+
+    class _Response:
+        def __init__(self, reads):
+            self._reads = list(reads)
+            self._count = 0
+
+        def read(self, *_):
+            value = self._reads[self._count]
+            self._count += 1
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class _Opener:
+        def __init__(self, sequences):
+            self._sequences = iter(sequences)
+
+        def open(self, _request, timeout=None):
+            return TruncatedTransportTest._Response(next(self._sequences))
+
+    def test_a_truncated_later_response_keeps_completed_batches_for_fallback(self):
+        import http.client
+        from app.dialect.adapt import adapt_with_fallback
+        from app.dialect.local import translate
+
+        completed = json.dumps({"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": f"turn-{i}", "text": "نعم."} for i in range(1, 5)]})}).encode()
+        sequences = [[completed], [http.client.IncompleteRead(b"{", 20)]]
+        seen = []
+
+        def fallback(_dialect, _context, targets):
+            seen.append(list(targets))
+            return {turn_id: {"text": "بديل.", "uncertain": False} for turn_id in targets}
+
+        with patch("app.dialect.local.build_opener", return_value=self._Opener(sequences)):
+            result = adapt_with_fallback(self.review, "saudi", [("jais", translate), ("fb", fallback)])
+
+        self.assertEqual(seen, [["turn-5"]])
+        self.assertEqual([line["text"] for line in result["lines"]], ["نعم."] * 4 + ["بديل."])
+
+
 class TranslationChainThroughStagesTest(unittest.TestCase):
     def ollama(self, replies):
         def request(endpoint, payload):
