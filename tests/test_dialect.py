@@ -164,6 +164,18 @@ class JaisBatchTest(unittest.TestCase):
         self.assertEqual(batches[0][0], self.context[:5])
         self.assertEqual(batches[1][0], self.context[1:])
 
+    def test_dotted_abbreviations_and_ellipses_do_not_end_a_sentence_at_a_boundary(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["Wait.", "Listen.", "Look.", "Meet me at 5 p.m.", "tomorrow."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids, max_turns=4))
+        self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
+        ellipsis = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                    for i, text in enumerate(["It was", "so quiet...", "and then", "it started."], 1)]
+        ellipsis_ids = [row["id"] for row in ellipsis]
+        self.assertEqual([targets for _, targets in jais_batches(ellipsis, ellipsis_ids)], [ellipsis_ids])
+
     def test_retry_retains_sentence_context_without_requesting_unselected_lines(self):
         batches = list(jais_batches(self.context, ["turn-4"]))
         self.assertEqual(batches, [(self.context[1:], ["turn-4"])])

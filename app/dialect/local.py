@@ -72,17 +72,32 @@ def translate(dialect, context, targets, *, model=DEFAULT_MODEL):
     return draft_lines(answer, targets)
 
 
+MID_SENTENCE_ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "st", "sr", "jr", "prof", "vs", "etc", "no",
+    "p.m", "a.m", "e.g", "i.e", "u.s", "u.k", "ph.d", "a.d", "b.c", "approx", "dept",
+}
+
+
+def ends_sentence(text):
+    """False when a cue ends mid-sentence, so the next same-speaker cue continues it."""
+    text = text.rstrip().rstrip('”"’\')]}')
+    if text.endswith(("?", "!", "…")):
+        return True
+    if not text.endswith("."):
+        return False
+    token = re.search(r"([A-Za-z.]+)\.$", text)
+    if token is None:
+        return True
+    word = token.group(1)
+    return "." not in word and word.lower() not in MID_SENTENCE_ABBREVIATIONS and len(word) > 1
+
+
 def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
     """Keep unfinished same-speaker sentences together and include neighboring context."""
     wanted = set(targets)
     boundaries = [0]
     for index, (left, right) in enumerate(zip(context, context[1:]), 1):
-        text = left["text"].rstrip().rstrip('”"’\')]}')
-        # An ellipsis or an abbreviation at a cue boundary can still be mid-sentence.
-        terminal = text.endswith(("?", "!")) or (
-            text.endswith(".") and not re.search(r"(?:\.\.|\b(?:Mr|Mrs|Ms|Dr|St|Sr|Jr)|\b[A-Z])\.$", text)
-        )
-        if left["speakerId"] != right["speakerId"] or terminal:
+        if left["speakerId"] != right["speakerId"] or ends_sentence(left["text"]):
             boundaries.append(index)
     boundaries.append(len(context))
 
