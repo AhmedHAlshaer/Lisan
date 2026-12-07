@@ -30,7 +30,8 @@ class LocalModelTests(unittest.TestCase):
 
             checkpoint = cache / local.REPLICA_HARF_EG
             checkpoint.mkdir(parents=True)
-            (checkpoint / "model.safetensors").touch()
+            for name in local.REPLICA_HARF_EG_FILES:
+                (checkpoint / name).touch()
             model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
             self.assertIs(model, replica.return_value)
             self.assertEqual(replica.call_args.args[0], checkpoint)
@@ -41,6 +42,35 @@ class LocalModelTests(unittest.TestCase):
             model, _ = local.local_models(cache, override, "omnivoice", dialect="egyptian")
             self.assertIs(model, lahgtna.return_value)
             self.assertEqual(lahgtna.call_args.args[0], override)
+
+    def test_incomplete_replica_snapshot_falls_back_to_lahgtna(self):
+        loaded = mock.Mock()
+
+        def replica_loader(checkpoint, *_):
+            missing = [name for name in local.REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+            if missing:
+                raise OSError(f"missing {missing}")
+            return loaded
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber"), \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfEG", side_effect=replica_loader) as replica:
+            checkpoint = Path(folder) / local.REPLICA_HARF_EG
+            checkpoint.mkdir(parents=True)
+            for name in ("model.safetensors", "config.json"):
+                (checkpoint / name).touch()
+            model, _ = local.local_models(Path(folder), provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+            replica.assert_not_called()
+
+            for name in local.REPLICA_HARF_EG_FILES:
+                (checkpoint / name).touch()
+            model, _ = local.local_models(Path(folder), provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, loaded)
+            replica.assert_called_once_with(checkpoint, Path(folder) / local.AUDIO_TOKENIZER, mock.ANY)
 
 
 def audio(path):

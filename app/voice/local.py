@@ -19,6 +19,8 @@ OMNIVOICE = ("hub/models--oddadmix--lahgtna-omnivoice-v2/snapshots/"
              "55c38a613e316499829eef60b006edc6da9499e2")
 REPLICA_HARF_EG = ("hub/models--tokenaii--Replica-Harf-EG/snapshots/"
                    "85ea014605425bb41a9936e07909dc9118005565")
+REPLICA_HARF_EG_FILES = ("config.json", "inference_config.json", "chat_template.jinja",
+                         "tokenizer.json", "tokenizer_config.json", "model.safetensors")
 AUDIO_TOKENIZER = ("hub/models--eustlb--higgs-audio-v2-tokenizer/snapshots/"
                    "0e3a9177c2991016b8e5e17d23aa474ee665bef2")
 COHERE = "CohereLabs/cohere-transcribe-arabic-07-2026"
