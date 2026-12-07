@@ -314,6 +314,33 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual(cut["takes"], [])
         self.assertEqual([row["turnId"] for row in cut["failures"]], ["t1"])
 
+    def test_an_extra_held_oh_is_never_kept(self):
+        for heard in ("أووو بدنا نخيم هون", "أووو بدنا نخيييييييم هون"):
+            with self.subTest(heard=heard):
+                _, manifest = self.run_line_attempts([(1.0, heard)] * 3)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual([(row["turnId"], row["attempts"])
+                                  for row in manifest["failures"]], [("t1", 3)])
+
+    def test_scripted_hum_with_an_alternate_spelling_is_kept_strictly(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "همم؟"
+        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+            _, manifest = self.run_line_attempts([(1.0, "ممم")] * 3)
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
+        self.assertIn("asr_confirmed_ending", manifest["takes"][0]["checks"])
+        self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
+        self.assertEqual(manifest["failures"], [])
+
+    def test_an_unrelated_final_word_does_not_publish_as_a_scripted_reaction(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "آهههه؟"
+        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+            _, manifest = self.run_line_attempts([(1.0, "ياه")] * 3)
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual([(row["turnId"], row["attempts"])
+                          for row in manifest["failures"]], [("t1", 3)])
+
     def test_garbled_or_overlong_takes_are_never_kept(self):
         _, manifest = self.run_line_attempts([(1.0, "اووووووو"), (3.0, "بدنا نخيم"), (1.0, "كلام تاني")])
         self.assertEqual(manifest["takes"], [])
