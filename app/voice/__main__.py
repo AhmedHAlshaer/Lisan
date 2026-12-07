@@ -53,9 +53,9 @@ def main():
                 raise ValueError(f"{VOICES_FILE} and {VOICES_DIR}/ are kept for designed voices; "
                                  "choose other paths.")
         try:
-            provider, transcribe = local_models(args.cache, args.checkpoint, args.provider)
+            provider, transcribe = local_models(args.cache, args.checkpoint, args.provider, dialect=args.dialect)
         except (ImportError, OSError, RuntimeError, ValueError):
-            parser.exit(1, "Could not load local Lahgtna and the speech recognizer (Cohere Transcribe Arabic or Whisper). Check the voice runtime and model cache.\n")
+            parser.exit(1, "Could not load the local voice model and speech recognizer. Check the voice runtime and model cache.\n")
         if args.voices == "designed":
             voices = designed_voices(args, review, provider)
             if voices and hasattr(provider, "use_voices"):

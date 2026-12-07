@@ -1,4 +1,4 @@
-"""Local Lahgtna voice providers and take screening (Cohere Transcribe Arabic, else Whisper)."""
+"""Local voice providers and take screening (Cohere Transcribe Arabic, else Whisper)."""
 
 import logging
 import os
@@ -17,6 +17,10 @@ CHATTERBOX = ("hub/models--oddadmix--lahgtna-chatterbox-v1/snapshots/"
               "6b37e50d1952f07306dc9ff3f3d4ff4ddaf32541")
 OMNIVOICE = ("hub/models--oddadmix--lahgtna-omnivoice-v2/snapshots/"
              "55c38a613e316499829eef60b006edc6da9499e2")
+REPLICA_HARF_EG = ("hub/models--tokenaii--Replica-Harf-EG/snapshots/"
+                   "85ea014605425bb41a9936e07909dc9118005565")
+REPLICA_HARF_EG_FILES = ("config.json", "inference_config.json", "chat_template.jinja",
+                         "tokenizer.json", "tokenizer_config.json", "model.safetensors")
 AUDIO_TOKENIZER = ("hub/models--eustlb--higgs-audio-v2-tokenizer/snapshots/"
                    "0e3a9177c2991016b8e5e17d23aa474ee665bef2")
 COHERE = "CohereLabs/cohere-transcribe-arabic-07-2026"
@@ -260,6 +264,8 @@ class OmniVoice:
     name = "lahgtna-omnivoice-v2"
     languages = {"palestinian": "Palestinian Lahgtna", "egyptian": "Egyptian Lahgtna",
                  "saudi": "Saudi Lahgtna"}
+    language_ids = ["ps", "eg", "sa"]
+    use_mps_half_precision = True
 
     def __init__(self, checkpoint, tokenizer, transcribe):
         import numpy
@@ -268,18 +274,20 @@ class OmniVoice:
         from omnivoice import OmniVoice as Model
         from omnivoice.utils.lang_map import LANG_NAME_TO_ID
 
-        if [LANG_NAME_TO_ID.get(name.lower()) for name in self.languages.values()] != ["ps", "eg", "sa"]:
-            raise RuntimeError("The local OmniVoice runtime lacks the Lahgtna dialect map.")
+        if [LANG_NAME_TO_ID.get(name.lower()) for name in self.languages.values()] != self.language_ids:
+            raise RuntimeError(f"The local OmniVoice runtime lacks the {self.name} dialect map.")
         self.numpy, self.soundfile, self.torch = numpy, soundfile, torch
         self.transcribe = transcribe
         self.prompts = {}
         self.voices = {}
         device = "mps" if torch.backends.mps.is_available() else "cpu"
-        dtype = torch.float16 if device == "mps" else torch.float32
+        dtype = torch.float16 if device == "mps" and self.use_mps_half_precision else torch.float32
         checkpoint = Path(checkpoint).resolve(strict=True)
         with _INFERENCE_LOCK, TemporaryDirectory() as temporary:
             folder = Path(temporary)
             for file in checkpoint.iterdir():
+                if file.name.startswith("."):
+                    continue
                 (folder / file.name).symlink_to(file)
             if not (folder / "audio_tokenizer").is_dir():
                 (folder / "audio_tokenizer").symlink_to(Path(tokenizer).resolve(strict=True),
@@ -359,6 +367,14 @@ class OmniVoice:
         return StopReason.FIXED_LENGTH_COMPLETE
 
 
+class ReplicaHarfEG(OmniVoice):
+    name = "replica-harf-eg"
+    languages = {"egyptian": "Egyptian Arabic"}
+    language_ids = ["arz"]
+    # The audition checkpoint produced non-finite samples in float16 on MPS.
+    use_mps_half_precision = False
+
+
 GENDER_MODEL = "prithivMLmods/Common-Voice-Gender-Detection"
 
 
@@ -388,7 +404,19 @@ def load_gender_classifier(cache):
     return classify
 
 
-def local_models(cache, checkpoint=None, provider="chatterbox"):
+def replica_installed(checkpoint):
+    """True only when the pinned Replica snapshot carries every file its loader needs."""
+    missing = [name for name in REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+    if missing:
+        logging.getLogger(__name__).warning(
+            "Replica Harf EG at %s is incomplete (missing %s); using Lahgtna.",
+            checkpoint, ", ".join(missing),
+        )
+        return False
+    return True
+
+
+def local_models(cache, checkpoint=None, provider="chatterbox", *, dialect=None):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -398,6 +426,9 @@ def local_models(cache, checkpoint=None, provider="chatterbox"):
     cache = Path(cache)
     transcribe = load_transcriber(cache)
     if provider == "omnivoice":
+        replica = cache / REPLICA_HARF_EG
+        if dialect == "egyptian" and checkpoint is None and replica_installed(replica):
+            return ReplicaHarfEG(replica, cache / AUDIO_TOKENIZER, transcribe.transcribe), transcribe
         return OmniVoice(checkpoint or cache / OMNIVOICE, cache / AUDIO_TOKENIZER,
                          transcribe.transcribe), transcribe
     if provider != "chatterbox":
