@@ -24,14 +24,14 @@ else:
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
 from app.one_click import QuickDubs, clean_and_approve
+from app.analyze import analysis_timeout
+from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 BLOCK_BYTES = 64 * 1024
 MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
 ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
-# A stuck transcript is heard up to three times.
-ANALYSIS_TIMEOUT_SECONDS = 300
 REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
 QUICK_ROUTE = re.compile(r"/media/([0-9a-f]{32})/quick")
 DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview|download))?)?")
@@ -120,6 +120,18 @@ class IntakeServer(ThreadingHTTPServer):
                                     names_of=self.known_names)
         super().__init__(("127.0.0.1", port), IntakeHandler)
 
+    def analysis_unavailable_reason(self):
+        missing = []
+        if not self.analysis_python.is_file():
+            missing.append("the analysis runtime")
+        if not self.model_cache.is_dir():
+            missing.append("the model cache")
+        if not sortformer_ready():
+            missing.append("NVIDIA Sortformer (run tools/install-sortformer.sh on this Mac)")
+        if not missing:
+            return None
+        return "The local speech models are unavailable. Check " + ", ".join(missing) + "."
+
     def analyze_upload(self, upload_id):
         working = self.work_dir / upload_id
         audio = working / "analysis.wav"
@@ -138,14 +150,16 @@ class IntakeServer(ThreadingHTTPServer):
         try:
             if cached.is_file():
                 return self.review_from_draft(saved, read_json(cached))
-            if not self.analysis_python.is_file() or not self.model_cache.is_dir():
-                raise UploadError("The local speech models are unavailable. Check the analysis runtime and model cache.",
-                                  HTTPStatus.SERVICE_UNAVAILABLE)
+            reason = self.analysis_unavailable_reason()
+            if reason is not None:
+                raise UploadError(reason, HTTPStatus.SERVICE_UNAVAILABLE)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
+            with wave.open(str(audio)) as track:
+                deadline = analysis_timeout(track.getnframes() / track.getframerate())
             process = subprocess.run(
                 [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
                  "--cache", self.model_cache],
-                capture_output=True, check=True, timeout=ANALYSIS_TIMEOUT_SECONDS, env=env,
+                capture_output=True, check=True, timeout=deadline, env=env,
             )
             result = json.loads(process.stdout)
             temporary = working / "draft.json.tmp"
@@ -155,7 +169,13 @@ class IntakeServer(ThreadingHTTPServer):
         except subprocess.TimeoutExpired as error:
             raise UploadError("Dialogue analysis timed out. Try analyzing again.",
                               HTTPStatus.GATEWAY_TIMEOUT) from error
-        except (subprocess.CalledProcessError, ValueError) as error:
+        except subprocess.CalledProcessError as error:
+            if error.returncode == SORTFORMER_TIMEOUT_EXIT:
+                raise UploadError("Dialogue analysis timed out. Try analyzing again.",
+                                  HTTPStatus.GATEWAY_TIMEOUT) from error
+            raise UploadError("Dialogue analysis failed. Check that the local speech models are available and retry.",
+                              HTTPStatus.SERVICE_UNAVAILABLE) from error
+        except ValueError as error:
             raise UploadError("Dialogue analysis failed. Check that the local speech models are available and retry.",
                               HTTPStatus.SERVICE_UNAVAILABLE) from error
         finally:
@@ -436,12 +456,14 @@ class IntakeHandler(BaseHTTPRequestHandler):
             (working / "sha256").write_text(digest.hexdigest())
             saved = self.review_path(working)
             review = read_json(saved) if saved.is_file() else None
+            warning = None if review is not None else self.server.analysis_unavailable_reason()
             working.rename(self.server.work_dir / upload_id)
         return {
             "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
             "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",
+            **({"warning": warning} if warning else {}),
         }
 
     def send_json(self, status, contents):

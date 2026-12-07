@@ -5,9 +5,15 @@ import json
 import logging
 import math
 import re
+import sys
 import wave
 from pathlib import Path
 from typing import NamedTuple
+
+if __package__:
+    from .sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
+else:
+    from sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 
 SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
@@ -17,8 +23,8 @@ TRANSCRIBER = "Qwen/Qwen3-ASR-1.7B-hf"
 TRANSCRIBER_REVISION = "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
 ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 ALIGNER_REVISION = "c07281df297b9905d24a508279258cccf987a064"
-NEMOTRON = "nvidia/Nemotron-3-Diarization"
-NEMOTRON_REVISION = "52a432672732425e4c19765b9fec9b5810e6f4ba"
+MIN_ASR_TIMEOUT_SECONDS = 120
+ASR_TIMEOUT_PER_AUDIO_SECOND = 4
 # Very fast speech is about 10 tokens a second; a model stuck in a loop stops here.
 TOKENS_PER_SECOND = 12
 MIN_NEW_TOKENS = 64
@@ -48,6 +54,10 @@ class Heard(NamedTuple):
     """One transcription: raw word times, and whether the model ran out of room."""
     words: list
     truncated: bool
+
+
+def analysis_timeout(duration):
+    return max(MIN_ASR_TIMEOUT_SECONDS, duration * ASR_TIMEOUT_PER_AUDIO_SECOND) + diarize_timeout(duration)
 
 
 def word_key(text):
@@ -323,7 +333,7 @@ def reconcile_words(words, duration):
     return reconciled
 
 
-def make_draft(words, speakers, spans, overlaps, duration):
+def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=None):
     """Align word times to speakers, then reconcile short boundary fragments."""
     timed_words = []
     for start, end, text, _ in reconcile_words(words, duration):
@@ -356,7 +366,7 @@ def make_draft(words, speakers, spans, overlaps, duration):
     previous_heard = False
     for index, (start, end, text, speaker, overlap, coverage, cue, heard) in enumerate(timed_words):
         suggested = False
-        if speaker is None and not overlap:
+        if speaker is None and not overlap and recover_speaker is None:
             candidates = set()
             for neighbor in (index - 1, index + 1):
                 if not 0 <= neighbor < len(timed_words):
@@ -377,6 +387,9 @@ def make_draft(words, speakers, spans, overlaps, duration):
             if len(candidates) == 1:
                 speaker = candidates.pop()
                 suggested = True
+        if speaker is None and not coverage and recover_speaker is not None:
+            speaker = recover_speaker(start, end)
+            suggested = speaker is not None
         previous = turns[-1] if turns else None
         # Two words with diarized speech are as far apart as that speech; a stretched
         # timestamp must not join lines across a music break.
@@ -446,41 +459,6 @@ def load_recognizer(settings):
     return recognize
 
 
-def diarize(waveform, settings):
-    """Return speakers, their speech spans, and the spans where several speak."""
-    import numpy as np
-    import torch
-    from transformers import AutoModelForAudioFrameClassification, AutoProcessor
-
-    processor = AutoProcessor.from_pretrained(NEMOTRON, revision=NEMOTRON_REVISION, **settings)
-    model = AutoModelForAudioFrameClassification.from_pretrained(
-        NEMOTRON, revision=NEMOTRON_REVISION, use_safetensors=True, dtype=torch.float32, **settings,
-    ).eval()
-    inputs = processor(waveform, sampling_rate=SAMPLE_RATE).to(model.device, dtype=model.dtype)
-    with torch.inference_mode():
-        logits = model(**inputs).logits
-    scores, winners = logits.max(dim=-1, keepdim=True)
-    exclusive = torch.full_like(logits, -torch.inf).scatter(-1, winners, scores)
-    segments = processor.extract_speaker_dict(exclusive, inputs.attention_mask)[0]
-
-    speakers = []
-    labels = {}
-    spans = []
-    for segment in segments:
-        number = segment["Speaker"]
-        if number not in labels:
-            label = f"speaker-{len(labels) + 1}"
-            labels[number] = label
-            speakers.append({"id": label, "name": f"Speaker {len(labels)}"})
-        spans.append((segment["Start"], segment["End"], labels[number]))
-
-    active = ((logits.sigmoid() > 0.5).sum(dim=-1) > 1) & inputs.attention_mask.bool()
-    boundaries = np.flatnonzero(np.diff(active[0].cpu().numpy(), prepend=False, append=False))
-    step = processor.feature_extractor.hop_length / SAMPLE_RATE
-    overlaps = [(start * step, end * step) for start, end in zip(boundaries[::2], boundaries[1::2])]
-    return speakers, spans, overlaps
-
-
 def analyze(path, cache):
     import numpy as np
     import torch
@@ -492,9 +470,10 @@ def analyze(path, cache):
         samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
     waveform = samples.astype(np.float32) / 32768
     settings = {"cache_dir": cache, "local_files_only": True}
-    speakers, spans, overlaps = diarize(waveform, settings)
+    duration = len(waveform) / SAMPLE_RATE
+    speakers, spans, overlaps, recover = diarize(path, duration)
     words = transcribe_words(load_recognizer(settings), waveform, spans)
-    return make_draft(words, speakers, spans, overlaps, len(waveform) / SAMPLE_RATE)
+    return make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
 
 
 def main():
@@ -502,7 +481,12 @@ def main():
     parser.add_argument("audio", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(analyze(args.audio, args.cache), ensure_ascii=False))
+    try:
+        draft = analyze(args.audio, args.cache)
+    except SortformerTimeout as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(SORTFORMER_TIMEOUT_EXIT) from error
+    print(json.dumps(draft, ensure_ascii=False))
 
 
 if __name__ == "__main__":
