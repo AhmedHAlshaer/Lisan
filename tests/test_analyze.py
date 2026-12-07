@@ -161,6 +161,18 @@ class TranscriptionSafetyTests(unittest.TestCase):
             (0.1, 2.1, "speaker-2"), (2.2, 3.2, "speaker-1"), (3.5, 5.0, "speaker-1")])
         self.assertEqual(" ".join(self.texts(words)), "Grab the meat for sale. Good sir. Is the meat for sale?")
 
+    def test_missed_line_that_shares_a_suffix_with_an_earlier_line_is_kept(self):
+        spans = [(0.1, 1.4, "speaker-2"), (1.4, 3.1, "speaker-1"), (3.2, 4.3, "speaker-3")]
+        first = [spoken("I", 0.0, 0.1), spoken("bought", 0.1, 0.3), spoken("fresh", 0.3, 0.5),
+                 spoken("meat.", 0.5, 0.8), spoken("Good", 1.45, 1.8), spoken("morning.", 1.9, 4.2)]
+        missed = [spoken("Grab", 0.15, 0.4), spoken("fresh", 0.4, 0.7), spoken("meat!", 0.7, 1.0)]
+        greeting = [spoken("Good", 0.15, 0.4), spoken("morning.", 0.4, 1.0)]
+        recognize = Mock(side_effect=[heard(*first), heard(*missed), heard(*greeting)])
+        draft = make_draft(transcribe_words(recognize, self.silence(30), spans), SPEAKERS, spans, [], 30)
+        self.assertEqual([(turn["speakerId"], turn["text"]) for turn in draft["turns"]],
+                         [("speaker-2", "I bought fresh meat."), ("speaker-1", "Grab fresh meat!"),
+                          ("speaker-3", "Good morning.")])
+
     def test_chant_with_bunched_word_times_is_kept(self):
         bunched = [spoken("No.", index // 5 * 2.0, index // 5 * 2.0 + (0.4 if index % 5 == 4 else 0.0))
                    for index in range(30)]

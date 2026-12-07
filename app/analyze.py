@@ -227,11 +227,15 @@ def words_after(wanted, heard):
 
 
 def repeats_neighbour(extra, neighbour):
-    """True when words heard right after a phrase are the words already kept there."""
+    """True when a retry re-speaks the words kept just beside the phrase.
+
+    Ordinary dialogue shares words with its neighbours, so a matching run counts
+    only when it is the whole retry run or the whole neighbouring line.
+    """
     shared = 0
     while shared < min(len(extra), len(neighbour)) and extra[shared] == neighbour[shared]:
         shared += 1
-    return shared >= REPEATED_NEIGHBOURS or 0 < shared == len(extra)
+    return 0 < shared == len(extra) or (REPEATED_NEIGHBOURS <= shared == len(neighbour))
 
 
 def can_replace(words, first, last, retry):
