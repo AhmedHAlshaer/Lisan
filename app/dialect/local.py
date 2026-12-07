@@ -221,7 +221,14 @@ def draft_lines(answer, targets, *, require_all=True):
         raise ValueError("Local model returned invalid dialogue.") from error
     lines = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("id") not in targets or row["id"] in lines:
+        if not isinstance(row, dict):
+            raise ValueError("Local model returned invalid dialogue.")
+        if row.get("id") not in targets:
+            # The chat model can echo a context-only ID; keep the requested rows it did return.
+            if require_all:
+                raise ValueError("Local model returned invalid dialogue.")
+            continue
+        if row["id"] in lines:
             raise ValueError("Local model returned invalid dialogue.")
         # The local pilots changed meanings even when the model reported confidence.
         lines[row["id"]] = {"text": row.get("text"), "uncertain": True}
