@@ -404,6 +404,18 @@ def load_gender_classifier(cache):
     return classify
 
 
+def replica_installed(checkpoint):
+    """True only when the pinned Replica snapshot carries every file its loader needs."""
+    missing = [name for name in REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+    if missing:
+        logging.getLogger(__name__).warning(
+            "Replica Harf EG at %s is incomplete (missing %s); using Lahgtna.",
+            checkpoint, ", ".join(missing),
+        )
+        return False
+    return True
+
+
 def local_models(cache, checkpoint=None, provider="chatterbox", *, dialect=None):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -415,7 +427,7 @@ def local_models(cache, checkpoint=None, provider="chatterbox", *, dialect=None)
     transcribe = load_transcriber(cache)
     if provider == "omnivoice":
         replica = cache / REPLICA_HARF_EG
-        if dialect == "egyptian" and checkpoint is None and (replica / "model.safetensors").is_file():
+        if dialect == "egyptian" and checkpoint is None and replica_installed(replica):
             return ReplicaHarfEG(replica, cache / AUDIO_TOKENIZER, transcribe.transcribe), transcribe
         return OmniVoice(checkpoint or cache / OMNIVOICE, cache / AUDIO_TOKENIZER,
                          transcribe.transcribe), transcribe
