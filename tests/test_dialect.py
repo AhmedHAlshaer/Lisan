@@ -176,6 +176,17 @@ class JaisBatchTest(unittest.TestCase):
         ellipsis_ids = [row["id"] for row in ellipsis]
         self.assertEqual([targets for _, targets in jais_batches(ellipsis, ellipsis_ids)], [ellipsis_ids])
 
+    def test_a_sentence_longer_than_the_cap_bounds_targets_and_keeps_the_sentence_in_context(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["I thought", "we could", "go out", "and get", "some coffee."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids))
+        self.assertTrue(all(len(targets) <= 4 for _, targets in batches))
+        self.assertEqual([targets for _, targets in batches], [ids[:4], ids[4:]])
+        sentence = {row["id"] for row in rows}
+        for scene, _targets in batches:
+            self.assertTrue(sentence.issubset({row["id"] for row in scene}))
+
     def test_retry_retains_sentence_context_without_requesting_unselected_lines(self):
         batches = list(jais_batches(self.context, ["turn-4"]))
         self.assertEqual(batches, [(self.context[1:], ["turn-4"])])

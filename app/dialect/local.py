@@ -93,7 +93,11 @@ def ends_sentence(text):
 
 
 def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
-    """Keep unfinished same-speaker sentences together and include neighboring context."""
+    """Keep unfinished same-speaker sentences together and include neighboring context.
+
+    A sentence longer than ``max_turns`` cues is sent over several requests; each request
+    targets at most ``max_turns`` cues of it and carries the whole sentence as context.
+    """
     wanted = set(targets)
     boundaries = [0]
     for index, (left, right) in enumerate(zip(context, context[1:]), 1):
@@ -114,7 +118,9 @@ def jais_batches(context, targets, *, max_turns=JAIS_BATCH_TURNS):
             # Include the whole neighboring group when the context line is a fragment.
             context_start = boundaries[max(0, first - 1)]
             context_end = boundaries[min(group + 1, len(boundaries) - 1)]
-            yield context[context_start:context_end], selected
+            scene = context[context_start:context_end]
+            for offset in range(0, len(selected), max_turns):
+                yield scene, selected[offset:offset + max_turns]
 
 
 def translate_jais(dialect, context, targets):
