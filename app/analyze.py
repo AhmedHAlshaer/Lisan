@@ -251,8 +251,7 @@ def time_contains(interval, point):
     return left <= point < right or left == right == point
 
 
-def can_replace(phrase, retry, retained):
-    left, right = phrase[0]["timestamp"][0], phrase[-1]["timestamp"][1]
+def can_replace(phrase, retry, retained, bounds):
     neighbour_times = {}
     for word in retained:
         neighbour_times.setdefault(word_key(word["text"]), []).append(word["timestamp"])
@@ -260,7 +259,7 @@ def can_replace(phrase, retry, retained):
     needed = next(pending)
     for word, source in retry:
         center = sum(word["timestamp"]) / 2
-        if not time_contains((left, right), center):
+        if not time_contains(bounds, center):
             return False
         key = word_key(word["text"])
         if key == needed:
@@ -283,6 +282,16 @@ def hear_spans(recognize, waveform, spans):
     return sorted(heard, key=lambda item: item[0]["timestamp"][0])
 
 
+def retry_bounds(spans, before, after):
+    left = min(span[0] for span in spans)
+    right = max(span[1] for span in spans)
+    if before:
+        left = max(left, before[-1]["timestamp"][1])
+    if after:
+        right = min(right, after[0]["timestamp"][0])
+    return left, right
+
+
 def transcribe_words(recognize, waveform, spans):
     """Return timed words, retrying loops and phrases stretched over unheard speech."""
     words = transcribe_without_loops(recognize, waveform, spans)
@@ -290,6 +299,8 @@ def transcribe_words(recognize, waveform, spans):
         left, right = words[first]["timestamp"][0], words[last]["timestamp"][1]
         inside = [span for span in spans if span[1] - span[0] >= MIN_SPAN
                   and left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE]
+        if not inside:
+            continue
         try:
             retry = hear_spans(recognize, waveform, inside)
         except ValueError as error:
@@ -297,7 +308,8 @@ def transcribe_words(recognize, waveform, spans):
             continue
         heard = [word for word, _ in retry]
         before, after = words[:first], words[last + 1:]
-        if stretched_phrases(heard) or not can_replace(words[first:last + 1], retry, before + after):
+        bounds = retry_bounds(inside, before, after)
+        if stretched_phrases(heard) or not can_replace(words[first:last + 1], retry, before + after, bounds):
             logging.info("Kept stretched words at %.2f-%.2f s.", left, right)
             continue
         proposed = before + heard + after

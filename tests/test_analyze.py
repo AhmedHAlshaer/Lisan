@@ -250,6 +250,25 @@ class TranscriptionSafetyTests(unittest.TestCase):
                                  [("vendor", "Rabbit, duck meat for sale."), ("customer", "Good morning, sir."),
                                   ("old", " ".join(text for text, _ in reply))])
 
+    def test_market_retry_owns_the_reheard_span_edges(self):
+        first = [spoken("I", 0, 0.1), spoken("bought", 0.1, 0.3), spoken("fresh", 0.3, 0.5),
+                 spoken("meat.", 0.5, 0.8), spoken("Good", 1.45, 1.8), spoken("morning.", 1.9, 4.2)]
+        cases = [
+            (1.2, [spoken("Grab", 0.1, 0.3), spoken("fresh", 0.3, 0.6), spoken("meat!", 0.6, 0.9)],
+             [spoken("Good", 0.15, 0.4), spoken("morning.", 0.4, 1)], "Good morning."),
+            (1.4, [spoken("Grab", 0.15, 0.4), spoken("fresh", 0.4, 0.7), spoken("meat!", 0.7, 1)],
+             [spoken("Good", 0.15, 0.4), spoken("morning,", 0.4, 0.9), spoken("sir.", 1.05, 1.2)],
+             "Good morning, sir."),
+        ]
+        for start, shout, greeting, line in cases:
+            with self.subTest(vendor_start=start):
+                spans = [(0, 0.8, "old"), (start, 3.1, "vendor"), (3.2, 4.3, "customer")]
+                recognize = Mock(side_effect=[heard(*first), heard(*shout), heard(*greeting)])
+                words = transcribe_words(recognize, self.silence(5), spans)
+                self.assertEqual([(speaker, text) for _, _, speaker, text in turns(words, spans, duration=5)],
+                                 [("old", "I bought fresh meat."), ("vendor", "Grab fresh meat!"),
+                                  ("customer", line)])
+
     def test_retry_cannot_add_words_beyond_the_last_phrase(self):
         first = [spoken("Run!", 0, 2)]
         retry = [spoken("Run!", 0.1, 0.5), spoken("quickly", 2.1, 2.3)]
