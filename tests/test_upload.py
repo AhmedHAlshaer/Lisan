@@ -136,14 +136,18 @@ class UploadDeadlineTest(unittest.TestCase):
             seen.append(kwargs["timeout"])
             return behavior()
 
+        with patch("app.server.subprocess.run", side_effect=fake_run):
+            status, body = self.request_analysis(upload_id)
+        return status, body, seen
+
+    def request_analysis(self, upload_id):
         url = f"/media/{upload_id}/analyze"
-        with patch("app.server.sortformer_ready", return_value=True), \
-             patch("app.server.subprocess.run", side_effect=fake_run):
-            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        with patch("app.server.sortformer_ready", return_value=True):
+            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
             try:
                 connection.request("POST", url, b"", {"Content-Type": "application/json"})
                 response = connection.getresponse()
-                return response.status, json.loads(response.read()), seen
+                return response.status, json.loads(response.read())
             finally:
                 connection.close()
 
@@ -172,32 +176,42 @@ class UploadDeadlineTest(unittest.TestCase):
         self.assertEqual(status, 504)
         self.assertIn("timed out", body["error"])
 
-    def test_child_sortformer_timeout_surfaces_as_timeout(self):
-        upload = self.prepare_upload(60)
+    def run_analyzer_child(self, upload_id, setup):
         repo = Path(__file__).resolve().parents[1]
         self.python.write_text(
             "#!/bin/sh\n"
             f"exec python3 -B -c 'import sys; sys.path.insert(0, \"{repo}\"); "
             "sys.argv = [\"analyze.py\", \"analysis.wav\", \"--cache\", \"cache\"]; "
-            "from app import analyze; from app.sortformer import SortformerTimeout; "
-            "analyze.analyze = lambda path, cache: (_ for _ in ()).throw("
-            "SortformerTimeout(\"NVIDIA Sortformer ran out of time.\")); "
+            "from app import analyze; "
+            f"{setup}"
             "analyze.main()'\n"
         )
         self.python.chmod(0o755)
+        return self.request_analysis(upload_id)
 
-        url = f"/media/{upload}/analyze"
-        with patch("app.server.sortformer_ready", return_value=True):
-            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-            try:
-                connection.request("POST", url, b"", {"Content-Type": "application/json"})
-                response = connection.getresponse()
-                status, body = response.status, json.loads(response.read())
-            finally:
-                connection.close()
-
+    def test_child_sortformer_timeout_surfaces_as_timeout(self):
+        upload = self.prepare_upload(60)
+        status, body = self.run_analyzer_child(
+            upload,
+            "from app.sortformer import SortformerTimeout; "
+            "analyze.analyze = lambda path, cache: (_ for _ in ()).throw("
+            "SortformerTimeout(\"NVIDIA Sortformer ran out of time.\")); ",
+        )
         self.assertEqual(status, 504)
         self.assertIn("timed out", body["error"])
+
+    def test_unreliable_transcript_surfaces_a_safe_reason_without_caching(self):
+        upload = self.prepare_upload(1)
+        status, body = self.run_analyzer_child(
+            upload,
+            "print(\"private dialogue\", file=sys.stderr); "
+            "analyze.analyze = lambda path, cache: analyze.transcribe_words("
+            "lambda samples: analyze.Heard([{\"text\": \"private dialogue\", \"timestamp\": (0, 1)}], True), "
+            "bytes(analyze.SAMPLE_RATE), []); ",
+        )
+        self.assertEqual(body["error"], "The speech could not be transcribed reliably.")
+        self.assertEqual(status, 422)
+        self.assertFalse((self.work / upload / "draft.json").exists())
 
 
 if __name__ == "__main__":
