@@ -1,5 +1,6 @@
 import copy
 import struct
+import sys
 import tempfile
 import unittest
 import wave
@@ -13,6 +14,63 @@ from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
 from tools.take_selection import StopReason
+
+
+class LocalModelTests(unittest.TestCase):
+    def test_replica_is_preferred_only_for_egyptian_omnivoice(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber"), \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfEG") as replica:
+            cache = Path(folder)
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+
+            checkpoint = cache / local.REPLICA_HARF_EG
+            checkpoint.mkdir(parents=True)
+            for name in local.REPLICA_HARF_EG_FILES:
+                (checkpoint / name).touch()
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, replica.return_value)
+            self.assertEqual(replica.call_args.args[0], checkpoint)
+            for dialect in ("palestinian", "saudi"):
+                model, _ = local.local_models(cache, provider="omnivoice", dialect=dialect)
+                self.assertIs(model, lahgtna.return_value)
+            override = cache / "custom"
+            model, _ = local.local_models(cache, override, "omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+            self.assertEqual(lahgtna.call_args.args[0], override)
+
+    def test_incomplete_replica_snapshot_falls_back_to_lahgtna(self):
+        loaded = mock.Mock()
+
+        def replica_loader(checkpoint, *_):
+            missing = [name for name in local.REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+            if missing:
+                raise OSError(f"missing {missing}")
+            return loaded
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber"), \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfEG", side_effect=replica_loader) as replica:
+            checkpoint = Path(folder) / local.REPLICA_HARF_EG
+            checkpoint.mkdir(parents=True)
+            for name in ("model.safetensors", "config.json"):
+                (checkpoint / name).touch()
+            model, _ = local.local_models(Path(folder), provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, lahgtna.return_value)
+            replica.assert_not_called()
+
+            for name in local.REPLICA_HARF_EG_FILES:
+                (checkpoint / name).touch()
+            model, _ = local.local_models(Path(folder), provider="omnivoice", dialect="egyptian")
+            self.assertIs(model, loaded)
+            replica.assert_called_once_with(checkpoint, Path(folder) / local.AUDIO_TOKENIZER, mock.ANY)
 
 
 def audio(path):

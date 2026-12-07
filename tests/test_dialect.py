@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from app.dialect.adapt import adapt, review_line
-from app.dialect.local import translate
+from app.dialect.local import jais_batches, translate
 from app.dialect.manifest import read_manifest, write_manifest
 
 
@@ -119,6 +119,21 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(confirmed["lines"][0]["issues"], [])
         self.assertEqual(confirmed["lines"][1]["issues"], ["uncertain"])
 
+    def test_translate_rejects_duplicate_and_missing_ids_through_the_response_path(self):
+        context = [
+            {"id": "turn-1", "speakerId": "a", "text": "hello", "seconds": 1.0, "characterBudget": 15},
+            {"id": "turn-2", "speakerId": "a", "text": "world", "seconds": 1.0, "characterBudget": 15},
+        ]
+        duplicate = {"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": "turn-1", "text": "طيب"}, {"id": "turn-1", "text": "تمام"}]})}
+        missing = {"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": "turn-1", "text": "طيب"}]})}
+        for answer in (duplicate, missing):
+            with self.subTest(answer=answer):
+                with patch("app.dialect.local.request_ollama", return_value=answer):
+                    with self.assertRaisesRegex(ValueError, "invalid dialogue"):
+                        translate("egyptian", context, ["turn-1", "turn-2"])
+
     def test_default_jais_uses_scene_context_and_keeps_drafts_unconfirmed(self):
         with patch("app.dialect.local.build_opener") as build_opener:
             opener = build_opener.return_value
@@ -142,6 +157,97 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(retried["lines"][0], first["lines"][0])
         self.assertEqual(retried["lines"][1]["text"], "تحت الدكة.")
         self.assertEqual(retried["lines"][1]["issues"], ["uncertain"])
+
+
+class JaisBatchTest(unittest.TestCase):
+    context = [
+        {"id": f"turn-{i}", "speakerId": speaker, "text": text}
+        for i, (speaker, text) in enumerate([
+            ("a", "Are you coming?"),
+            ("b", "Wait."),
+            ("a", "Tell Dr."),
+            ("a", "Morris I'll be there"),
+            ("a", "as soon as I can."),
+            ("b", "I'll let him know."),
+        ], 1)
+    ]
+
+    def test_batches_keep_sentence_fragments_together_and_speakers_separate(self):
+        ids = [row["id"] for row in self.context]
+        batches = list(jais_batches(self.context, ids, max_turns=4))
+        self.assertEqual([targets for _, targets in batches], [ids[:2], ids[2:]])
+        self.assertEqual(batches[0][0], self.context[:5])
+        self.assertEqual(batches[1][0], self.context[1:])
+
+    def test_dotted_abbreviations_and_ellipses_do_not_end_a_sentence_at_a_boundary(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["Wait.", "Listen.", "Look.", "Meet me at 5 p.m.", "tomorrow."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids, max_turns=4))
+        self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
+        ellipsis = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                    for i, text in enumerate(["It was", "so quiet...", "and then", "it started."], 1)]
+        ellipsis_ids = [row["id"] for row in ellipsis]
+        self.assertEqual([targets for _, targets in jais_batches(ellipsis, ellipsis_ids)], [ellipsis_ids])
+
+    def test_unicode_and_ascii_ellipses_continue_a_sentence_at_a_batch_boundary(self):
+        texts = ["Wait.", "Listen.", "Look.", "It was so quiet{}", "and then it started."]
+        for mark in ("…", "..."):
+            with self.subTest(mark=mark):
+                rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text.format(mark)}
+                        for i, text in enumerate(texts, 1)]
+                ids = [row["id"] for row in rows]
+                batches = list(jais_batches(rows, ids))
+                self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
+    def test_a_lowercase_or_ellipsis_continuation_keeps_a_sentence_in_one_batch(self):
+        prefixes = ["Wait.", "Listen.", "Look."]
+        continuations = [
+            ("I grew up near Mt.", "Rainier in Washington."),
+            ("I worked at Acme Inc.", "before I moved."),
+            ("It was so quiet . . .", "and then it started."),
+            ("It was so quiet…", "and then it started."),
+        ]
+        for first, second in continuations:
+            with self.subTest(continuation=(first, second)):
+                rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                        for i, text in enumerate(prefixes + [first, second], 1)]
+                ids = [row["id"] for row in rows]
+                batches = list(jais_batches(rows, ids))
+                self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
+    def test_a_capitalised_next_cue_still_ends_a_sentence(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["Wait.", "Listen.", "Look.", "Wait.", "Listen."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids))
+        self.assertEqual([targets for _, targets in batches], [ids[:4], ids[4:]])
+
+    def test_a_sentence_longer_than_the_cap_bounds_targets_and_keeps_the_sentence_in_context(self):
+        rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
+                for i, text in enumerate(["I thought", "we could", "go out", "and get", "some coffee."], 1)]
+        ids = [row["id"] for row in rows]
+        batches = list(jais_batches(rows, ids))
+        self.assertTrue(all(len(targets) <= 4 for _, targets in batches))
+        self.assertEqual([targets for _, targets in batches], [ids[:4], ids[4:]])
+        sentence = {row["id"] for row in rows}
+        for scene, _targets in batches:
+            self.assertTrue(sentence.issubset({row["id"] for row in scene}))
+
+    def test_retry_retains_sentence_context_without_requesting_unselected_lines(self):
+        batches = list(jais_batches(self.context, ["turn-4"]))
+        self.assertEqual(batches, [(self.context[1:], ["turn-4"])])
+
+    def test_batch_failure_preserves_completed_targets_for_fallback(self):
+        ids = [row["id"] for row in self.context]
+        completed = {id_: {"text": "طيب.", "uncertain": True} for id_ in ids[:2]}
+        with patch("app.dialect.local.translate_jais_batch", side_effect=[completed, ValueError("timeout")]) as batch:
+            with self.assertLogs(level="WARNING"):
+                output = translate("egyptian", self.context, ids)
+        self.assertEqual(output, completed)
+        self.assertEqual(batch.call_args_list[0].args[2], ids[:2])
+        self.assertEqual(batch.call_args_list[1].args[2], ids[2:])
 
 
 class TranslationFallbackTest(unittest.TestCase):
@@ -188,11 +294,74 @@ class TranslationFallbackTest(unittest.TestCase):
             adapt_with_fallback(REVIEW, "saudi", [("a", broken), ("b", broken)])
 
 
+class TruncatedTransportTest(unittest.TestCase):
+    review = {
+        "version": 1, "sourceId": "5" * 64, "revision": 2, "approved": True,
+        "speakers": [{"id": "speaker-1"}],
+        "turns": [
+            {"id": f"turn-{i}", "speakerId": "speaker-1", "start": i - 1, "end": i,
+             "overlap": False, "text": "Yes."}
+            for i in range(1, 6)
+        ],
+    }
+
+    class _Response:
+        def __init__(self, reads):
+            self._reads = list(reads)
+            self._count = 0
+
+        def read(self, *_):
+            value = self._reads[self._count]
+            self._count += 1
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    class _Opener:
+        def __init__(self, sequences):
+            self._sequences = iter(sequences)
+
+        def open(self, _request, timeout=None):
+            return TruncatedTransportTest._Response(next(self._sequences))
+
+    def test_a_truncated_later_response_keeps_completed_batches_for_fallback(self):
+        import http.client
+        from app.dialect.adapt import adapt_with_fallback
+        from app.dialect.local import translate
+
+        completed = json.dumps({"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": f"turn-{i}", "text": "نعم."} for i in range(1, 5)]})}).encode()
+        sequences = [[completed], [http.client.IncompleteRead(b"{", 20)]]
+        seen = []
+
+        def fallback(_dialect, _context, targets):
+            seen.append(list(targets))
+            return {turn_id: {"text": "بديل.", "uncertain": False} for turn_id in targets}
+
+        with patch("app.dialect.local.build_opener", return_value=self._Opener(sequences)):
+            result = adapt_with_fallback(self.review, "saudi", [("jais", translate), ("fb", fallback)])
+
+        self.assertEqual(seen, [["turn-5"]])
+        self.assertEqual([line["text"] for line in result["lines"]], ["نعم."] * 4 + ["بديل."])
+
+
 class TranslationChainThroughStagesTest(unittest.TestCase):
     def ollama(self, replies):
         def request(endpoint, payload):
             text = replies[payload["model"]]
-            body = json.dumps({"lines": [{"id": "turn-1", "text": text[0]}, {"id": "turn-2", "text": text[1]}]})
+            wanted = json.loads(payload["messages"][-1]["content"])["targets"] if "messages" in payload \
+                else None
+            if wanted is None:
+                body = json.dumps({"lines": [{"id": "turn-1", "text": text[0]}, {"id": "turn-2", "text": text[1]}]})
+            else:
+                body = json.dumps({"lines": [{"id": turn_id, "text": text[int(turn_id[-1]) - 1]}
+                                             for turn_id in wanted]})
             key = "response" if endpoint == "generate" else "message"
             return {"done_reason": "stop", key: body if key == "response" else {"content": body}}
         return request
@@ -215,6 +384,68 @@ class TranslationChainThroughStagesTest(unittest.TestCase):
                 patch("app.dialect.local.translate_arat5", side_effect=RuntimeError("weights")):
             result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
         self.assertEqual([line["text"] for line in result["lines"]], ["وين راح؟", "under"])
+
+    def test_a_partial_qwen_response_keeps_its_usable_line_for_the_next_model(self):
+        from app.dialect.local import DEFAULT_MODEL
+        from app.dub_jobs import LocalStages
+
+        def request(endpoint, payload):
+            if payload["model"] == DEFAULT_MODEL:
+                raise ValueError("Local Ollama could not answer.")
+            body = json.dumps({"lines": [{"id": "turn-1", "text": "راح فين؟"}]})
+            return {"done_reason": "stop", "message": {"content": body}}
+
+        seen = []
+
+        def arat5(_dialect, _context, targets):
+            seen.append(list(targets))
+            return {turn_id: {"text": "تحت الدكة.", "uncertain": True} for turn_id in targets}
+
+        with patch("app.dialect.local.request_ollama", side_effect=request), \
+                patch("app.dub_jobs.ask_model_for_names", side_effect=ValueError("names unavailable")), \
+                patch("app.dialect.local.translate_arat5", side_effect=arat5):
+            result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
+        self.assertEqual(seen, [["turn-2"]])
+        self.assertEqual([line["text"] for line in result["lines"]], ["راح فين؟", "تحت الدكة."])
+
+    def test_a_qwen_reply_with_a_context_id_keeps_its_usable_requested_lines(self):
+        from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL
+        from app.dub_jobs import LocalStages
+        review = {
+            "version": 1, "sourceId": "5" * 64, "revision": 2, "approved": True,
+            "speakers": [{"id": "speaker-1"}],
+            "turns": [
+                {"id": f"turn-{i}", "speakerId": "speaker-1", "start": i - 1, "end": i,
+                 "overlap": False, "text": "Yes."}
+                for i in range(1, 7)
+            ],
+        }
+        jais_calls = []
+
+        def request(endpoint, payload):
+            if payload["model"] == DEFAULT_MODEL:
+                jais_calls.append(payload)
+                if len(jais_calls) == 1:
+                    body = json.dumps({"lines": [{"id": f"turn-{i}", "text": "نعم."} for i in range(1, 5)]})
+                    return {"done_reason": "stop", "response": body}
+                raise ValueError("Local Ollama could not answer.")
+            body = json.dumps({"lines": [
+                {"id": "turn-4", "text": "تمام."}, {"id": "turn-5", "text": "أيوه."}]})
+            return {"done_reason": "stop", "message": {"content": body}}
+
+        seen = []
+
+        def arat5(_dialect, _context, targets):
+            seen.append(list(targets))
+            raise ValueError("Local Ollama could not answer.")
+
+        with patch("app.dialect.local.request_ollama", side_effect=request), \
+                patch("app.dub_jobs.ask_model_for_names", side_effect=ValueError("names unavailable")), \
+                patch("app.dialect.local.translate_arat5", side_effect=arat5):
+            result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(review, "saudi")
+        self.assertEqual(seen, [["turn-6"]])
+        self.assertEqual([line["text"] for line in result["lines"]],
+                         ["نعم.", "نعم.", "نعم.", "نعم.", "أيوه.", None])
 
 
 class RepeatedDialogueTest(unittest.TestCase):

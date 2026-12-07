@@ -44,8 +44,10 @@ more turns. Other turns in the file keep their existing wording. Use
 any length or script warning that still applies. No line timing can be changed
 by adaptation or review.
 
-AraT5v2 translates each turn independently. The Ollama models receive
-neighboring dialogue and a length estimate for each turn. The length check
+AraT5v2 translates each turn independently. Jais targets four turns per batch
+and reads neighboring dialogue for context. A batch can contain multiple speakers,
+with a separate output line for each turn ID. If a same-speaker sentence spans
+several turns, Jais translates those turns together in one batch. The length check
 counts letters and digits, with an initial
 ceiling of about 15 per second and a minimum of eight for very short reactions.
 This is a wording check. Measured speech fit belongs to the voice stage.

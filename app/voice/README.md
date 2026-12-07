@@ -26,7 +26,11 @@ speaker may have bled into its audio.
 
 For the faster candidate, use `"$voice_home/omnivoice-venv/bin/python"` and add
 `--provider omnivoice`. Chatterbox samples on CPU. OmniVoice uses MPS when
-available and otherwise CPU. Both use the installed Lahgtna checkpoints. Screening, and the English transcript of the reference that OmniVoice
+available and otherwise CPU. For Egyptian Arabic, OmniVoice prefers the installed
+[Replica Harf EG checkpoint](https://huggingface.co/tokenaii/Replica-Harf-EG/tree/85ea014605425bb41a9936e07909dc9118005565).
+Install that revision in the Hugging Face cache under `$voice_home/hf-cache/hub`.
+OmniVoice uses Lahgtna for Palestinian and Saudi Arabic and on machines without
+Replica. Chatterbox uses its Lahgtna checkpoint. Screening, and the English transcript of the reference that OmniVoice
 conditions on, use Cohere Transcribe Arabic
 (`CohereLabs/cohere-transcribe-arabic-07-2026`, gated: accept its terms on
 Hugging Face, then download it into the cache) on MPS when available. Without
