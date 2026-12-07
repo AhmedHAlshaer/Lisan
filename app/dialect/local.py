@@ -70,7 +70,7 @@ def translate(dialect, context, targets, *, model=DEFAULT_MODEL):
     if model == QWEN35_MODEL:
         payload["think"] = False
     answer = request_ollama("chat", payload)
-    return draft_lines(answer, targets)
+    return draft_lines(answer, targets, require_all=False)
 
 
 MID_SENTENCE_ABBREVIATIONS = {
@@ -193,7 +193,7 @@ def request_ollama(endpoint, payload):
         raise ValueError("Local Ollama could not answer. Check that it is running and try again.") from error
 
 
-def draft_lines(answer, targets):
+def draft_lines(answer, targets, *, require_all=True):
     try:
         if answer["done_reason"] == "length":
             return {}  # Keep missing turns visible and available for single-turn retry.
@@ -212,6 +212,6 @@ def draft_lines(answer, targets):
             raise ValueError("Local model returned invalid dialogue.")
         # The local pilots changed meanings even when the model reported confidence.
         lines[row["id"]] = {"text": row.get("text"), "uncertain": True}
-    if sorted(lines) != sorted(targets):
+    if require_all and sorted(lines) != sorted(targets):
         raise ValueError("Local model returned invalid dialogue.")
     return lines

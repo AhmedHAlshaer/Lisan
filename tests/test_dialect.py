@@ -362,6 +362,29 @@ class TranslationChainThroughStagesTest(unittest.TestCase):
             result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
         self.assertEqual([line["text"] for line in result["lines"]], ["وين راح؟", "under"])
 
+    def test_a_partial_qwen_response_keeps_its_usable_line_for_the_next_model(self):
+        from app.dialect.local import DEFAULT_MODEL
+        from app.dub_jobs import LocalStages
+
+        def request(endpoint, payload):
+            if payload["model"] == DEFAULT_MODEL:
+                raise ValueError("Local Ollama could not answer.")
+            body = json.dumps({"lines": [{"id": "turn-1", "text": "راح فين؟"}]})
+            return {"done_reason": "stop", "message": {"content": body}}
+
+        seen = []
+
+        def arat5(_dialect, _context, targets):
+            seen.append(list(targets))
+            return {turn_id: {"text": "تحت الدكة.", "uncertain": True} for turn_id in targets}
+
+        with patch("app.dialect.local.request_ollama", side_effect=request), \
+                patch("app.dub_jobs.ask_model_for_names", side_effect=ValueError("names unavailable")), \
+                patch("app.dialect.local.translate_arat5", side_effect=arat5):
+            result = LocalStages(Path("/x"), "omnivoice", Path("/x"), None).adapt(REVIEW, "saudi")
+        self.assertEqual(seen, [["turn-2"]])
+        self.assertEqual([line["text"] for line in result["lines"]], ["راح فين؟", "تحت الدكة."])
+
 
 class RepeatedDialogueTest(unittest.TestCase):
     def test_go_go_go_is_dialogue_and_a_long_loop_is_a_failure(self):
