@@ -24,7 +24,7 @@ else:
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
 from app.one_click import QuickDubs, clean_and_approve
-from app.analyze import analysis_timeout
+from app.analyze import UNRELIABLE_TRANSCRIPT_EXIT, analysis_timeout
 from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
 
 APP_DIR = Path(__file__).resolve().parent
@@ -173,6 +173,9 @@ class IntakeServer(ThreadingHTTPServer):
             if error.returncode == SORTFORMER_TIMEOUT_EXIT:
                 raise UploadError("Dialogue analysis timed out. Try analyzing again.",
                                   HTTPStatus.GATEWAY_TIMEOUT) from error
+            if error.returncode == UNRELIABLE_TRANSCRIPT_EXIT:
+                raise UploadError("The speech could not be transcribed reliably.",
+                                  HTTPStatus.UNPROCESSABLE_ENTITY) from error
             raise UploadError("Dialogue analysis failed. Check that the local speech models are available and retry.",
                               HTTPStatus.SERVICE_UNAVAILABLE) from error
         except ValueError as error:

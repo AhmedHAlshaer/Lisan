@@ -47,6 +47,13 @@ SPAN_EDGE = 0.3
 MIN_WORD_SECONDS = 0.08
 
 
+UNRELIABLE_TRANSCRIPT_EXIT = 65
+
+
+class UnreliableTranscript(ValueError):
+    pass
+
+
 class Heard(NamedTuple):
     """One transcription: raw word times, and whether the model ran out of room."""
     words: list
@@ -214,7 +221,7 @@ def transcribe_without_loops(recognize, waveform, spans, *, retry=True):
         return heard.words
     if not retry or len(waveform) < 2 * MIN_SPLIT_SECONDS * SAMPLE_RATE:
         if heard.truncated:
-            raise ValueError("The transcript was truncated and could not be retried.")
+            raise UnreliableTranscript("The transcript was truncated and could not be retried.")
         logging.warning("The transcript repeated itself; kept one copy of each loop.")
         return trim_loops(heard.words, spans)
     middle = quietest_sample(waveform)
@@ -222,7 +229,7 @@ def transcribe_without_loops(recognize, waveform, spans, *, retry=True):
     joined = (transcribe_without_loops(recognize, waveform[:middle], spans, retry=False)
               + shifted(transcribe_without_loops(recognize, waveform[middle:], within(spans, start), retry=False), start))
     if find_loop(joined, spans) is not None:
-        raise ValueError("The transcript still repeated itself after being split.")
+        raise UnreliableTranscript("The transcript still repeated itself after being split.")
     return joined
 
 
@@ -301,7 +308,7 @@ def transcribe_words(recognize, waveform, spans):
         words = proposed
     words = sorted(words, key=lambda word: word["timestamp"][0])
     if find_loop(words, spans) is not None:
-        raise ValueError("The final transcript still repeated itself.")
+        raise UnreliableTranscript("The final transcript still repeated itself.")
     return spread_instant_words(words)
 
 
@@ -480,6 +487,9 @@ def main():
     except SortformerTimeout as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(SORTFORMER_TIMEOUT_EXIT) from error
+    except UnreliableTranscript as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(UNRELIABLE_TRANSCRIPT_EXIT) from error
     print(json.dumps(draft, ensure_ascii=False))
 
 
