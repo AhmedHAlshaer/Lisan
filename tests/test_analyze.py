@@ -126,6 +126,18 @@ class TranscriptionSafetyTests(unittest.TestCase):
         self.assertEqual(len(transcribe_words(recognize, self.silence(30), SPEECH)), 2)
         self.assertEqual(recognize.call_count, 3)
 
+    def test_retry_halves_that_reassemble_a_loop_are_not_returned(self):
+        run = stuck("Hey!", 11)
+        recognize = Mock(side_effect=[heard(*(run + run)), heard(*run), heard(*run)])
+        with self.assertRaisesRegex(ValueError, "[Rr]epeat"):
+            transcribe_words(recognize, self.silence(30), [])
+
+    def test_truncated_retry_halves_are_never_returned(self):
+        phrase = "i do not know what you are talking about but if you show me the letter we can figure it out "
+        recognize = Mock(return_value=heard(*stuck(phrase, 4), truncated=True))
+        with self.assertRaisesRegex(ValueError, "[Tt]runcat"):
+            transcribe_words(recognize, self.silence(30), [])
+
     def test_line_missed_before_a_stretched_phrase_is_heard_by_speaker(self):
         first = [spoken("Good", 0.0, 0.5), spoken("morning,", 0.8, 1.0), spoken("sir.", 1.1, 3.2),
                  spoken("Eight", 4.0, 4.4)]

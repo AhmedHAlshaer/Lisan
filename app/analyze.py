@@ -133,7 +133,8 @@ def find_loop(words, spans, *, truncated=False):
     """Return (start, phrase length, repeats) of the first run only a stuck model writes.
 
     People also chant. A repeated run is real when it takes speaking time
-    over detected speech; a truncated transcript never gets that benefit.
+    over detected speech; a truncated transcript never gets that benefit, and
+    a cycle longer than normal dialogue repeats is a loop on its own.
     """
     def spoken(run):
         # The aligner can bunch single words of a chant, so judge the run as a whole.
@@ -143,10 +144,11 @@ def find_loop(words, spans, *, truncated=False):
                 and speech * 2 >= right - left)
 
     keys = [word_key(word["text"]) for word in words]
+    longest = len(keys) if truncated else MAX_PHRASE_WORDS
     start = 0
     while start < len(keys):
         skip = 1
-        for size in range(1, MAX_PHRASE_WORDS + 1):
+        for size in range(1, longest + 1):
             phrase = keys[start:start + size]
             repeats = 1
             while len(phrase) == size and keys[start + repeats * size:start + (repeats + 1) * size] == phrase:
@@ -190,17 +192,26 @@ def within(spans, start):
 
 
 def transcribe_without_loops(recognize, waveform, spans, *, retry=True):
-    """Transcribe, and retry once in two shorter pieces when the model gets stuck."""
+    """Transcribe, and retry once in two shorter pieces when the model gets stuck.
+
+    A transcript that still repeats or ran out of room after both pieces is
+    handed back as an error, so a stuck model never becomes an ordinary draft.
+    """
     heard = recognize(waveform)
     if not heard.truncated and find_loop(heard.words, spans) is None:
         return heard.words
     if not retry or len(waveform) < 2 * MIN_SPLIT_SECONDS * SAMPLE_RATE:
-        logging.warning("The transcript repeated itself or ran too long; kept one copy of each loop.")
+        if heard.truncated:
+            raise ValueError("The transcript was truncated and could not be retried.")
+        logging.warning("The transcript repeated itself; kept one copy of each loop.")
         return trim_loops(heard.words, spans, truncated=heard.truncated)
     middle = quietest_sample(waveform)
     start = middle / SAMPLE_RATE
-    return (transcribe_without_loops(recognize, waveform[:middle], spans, retry=False)
-            + shifted(transcribe_without_loops(recognize, waveform[middle:], within(spans, start), retry=False), start))
+    joined = (transcribe_without_loops(recognize, waveform[:middle], spans, retry=False)
+              + shifted(transcribe_without_loops(recognize, waveform[middle:], within(spans, start), retry=False), start))
+    if find_loop(joined, spans) is not None:
+        raise ValueError("The transcript still repeated itself after being split.")
+    return joined
 
 
 def stretched_phrases(words):
