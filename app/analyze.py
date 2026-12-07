@@ -28,8 +28,7 @@ ASR_TIMEOUT_PER_AUDIO_SECOND = 4
 # Very fast speech is about 10 tokens a second; a model stuck in a loop stops here.
 TOKENS_PER_SECOND = 12
 MIN_NEW_TOKENS = 64
-# Real dialogue repeats ("no, no, no, no"), so only a run this long can be a loop.
-MAX_PHRASE_WORDS = 20
+MAX_CYCLE_WORDS = 128
 SHORT_PHRASE_WORDS = 2
 SHORT_PHRASE_REPEATS = 12
 LONG_PHRASE_REPEATS = 4
@@ -137,45 +136,50 @@ def merged_times(spans):
     return merged
 
 
-def find_loop(words, spans, *, truncated=False):
-    """Return (start, phrase length, repeats) of the first run only a stuck model writes.
+def repeat_count(keys, start, size, needed):
+    if start + size * needed > len(keys) or keys[start] != keys[start + size]:
+        return 0
+    phrase = keys[start:start + size]
+    end = start + size
+    while keys[end:end + size] == phrase:
+        end += size
+    return (end - start) // size
 
-    People also chant. A repeated run is real when it takes speaking time
-    over detected speech; a truncated transcript never gets that benefit, and
-    a cycle longer than normal dialogue repeats is a loop on its own.
-    """
+
+def find_loop(words, spans):
+    """Return (start, phrase length, repeats) of the first implausible repeated run."""
+    speech_times = merged_times(spans)
+
     def spoken(run):
-        # The aligner can bunch single words of a chant, so judge the run as a whole.
         left, right = run[0]["timestamp"][0], run[-1]["timestamp"][1]
-        speech = sum(max(0, min(right, end) - max(left, start)) for start, end in merged_times(spans))
-        return (MIN_WORD_SECONDS <= (right - left) / len(run) < STRETCHED_WORD
-                and speech * 2 >= right - left)
+        seconds = right - left
+        if not MIN_WORD_SECONDS <= seconds / len(run) < STRETCHED_WORD:
+            return False
+        speech = sum(max(0, min(right, end) - max(left, start)) for start, end in speech_times)
+        return speech * 2 >= seconds
 
     keys = [word_key(word["text"]) for word in words]
-    longest = len(keys) if truncated else MAX_PHRASE_WORDS
     start = 0
     while start < len(keys):
-        skip = 1
+        longest = min(MAX_CYCLE_WORDS, (len(keys) - start) // LONG_PHRASE_REPEATS)
         for size in range(1, longest + 1):
-            phrase = keys[start:start + size]
-            repeats = 1
-            while len(phrase) == size and keys[start + repeats * size:start + (repeats + 1) * size] == phrase:
-                repeats += 1
             needed = SHORT_PHRASE_REPEATS if size <= SHORT_PHRASE_WORDS else LONG_PHRASE_REPEATS
+            repeats = repeat_count(keys, start, size, needed)
             if repeats < needed:
                 continue
-            run = words[start:start + size * repeats]
-            if truncated or not spoken(run):
+            end = start + size * repeats
+            if not spoken(words[start:end]):
                 return start, size, repeats
-            skip = len(run)
+            start = end
             break
-        start += skip
+        else:
+            start += 1
     return None
 
 
-def trim_loops(words, spans, *, truncated=False):
+def trim_loops(words, spans):
     """Keep one copy of each looping phrase."""
-    while (loop := find_loop(words, spans, truncated=truncated)) is not None:
+    while (loop := find_loop(words, spans)) is not None:
         start, size, repeats = loop
         words = words[:start + size] + words[start + size * repeats:]
     return words
@@ -212,7 +216,7 @@ def transcribe_without_loops(recognize, waveform, spans, *, retry=True):
         if heard.truncated:
             raise ValueError("The transcript was truncated and could not be retried.")
         logging.warning("The transcript repeated itself; kept one copy of each loop.")
-        return trim_loops(heard.words, spans, truncated=heard.truncated)
+        return trim_loops(heard.words, spans)
     middle = quietest_sample(waveform)
     start = middle / SAMPLE_RATE
     joined = (transcribe_without_loops(recognize, waveform[:middle], spans, retry=False)
@@ -283,13 +287,19 @@ def transcribe_words(recognize, waveform, spans):
         except ValueError as error:
             logging.warning("Could not hear %.2f-%.2f s again: %s", left, right, error)
             continue
-        # One missed line shifts its neighbours; a retry that loses a word proves nothing.
-        if can_replace(words, first, last, heard, windows):
-            logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
-            words = words[:first] + heard + words[last + 1:]
-        else:
+        if not can_replace(words, first, last, heard, windows):
             logging.info("Kept stretched words at %.2f-%.2f s.", left, right)
-    return spread_instant_words(sorted(words, key=lambda word: word["timestamp"][0]))
+            continue
+        proposed = words[:first] + heard + words[last + 1:]
+        if find_loop(proposed, spans) is not None:
+            logging.warning("Rejected a repeating span repair at %.2f-%.2f s.", left, right)
+            continue
+        logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
+        words = proposed
+    words = sorted(words, key=lambda word: word["timestamp"][0])
+    if find_loop(words, spans) is not None:
+        raise ValueError("The final transcript still repeated itself.")
+    return spread_instant_words(words)
 
 
 def reconcile_words(words, duration):

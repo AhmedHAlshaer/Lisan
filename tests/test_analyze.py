@@ -102,7 +102,9 @@ class TranscriptionSafetyTests(unittest.TestCase):
         self.assertEqual(find_loop(chant("hey", 20), []), (0, 1, 20))
 
     def test_truncated_run_is_a_loop(self):
-        self.assertEqual(find_loop(chant("hey", 20), SPEECH, truncated=True), (0, 1, 20))
+        recognize = Mock(return_value=heard(*chant("hey", 20), truncated=True))
+        with self.assertRaisesRegex(ValueError, "[Tt]runcat"):
+            transcribe_words(recognize, self.silence(7), SPEECH)
 
     def test_loop_after_a_real_chant_is_found(self):
         self.assertEqual(find_loop(chant("no", 12) + stuck("hey", 12, at=9.0), SPEECH), (12, 1, 12))
@@ -137,6 +139,20 @@ class TranscriptionSafetyTests(unittest.TestCase):
         recognize = Mock(side_effect=[heard(*(run + run)), heard(*run), heard(*run)])
         with self.assertRaisesRegex(ValueError, "[Rr]epeat"):
             transcribe_words(recognize, self.silence(30), [])
+
+    def test_span_retries_that_join_into_a_loop_leave_original_words(self):
+        spans = [(0, 1, "a"), (1.1, 4, "b")]
+        first = spoken("Go!", 0, 4)
+        run = stuck("Hey!", 11, at=0.2)
+        recognize = Mock(side_effect=[heard(first), heard(*run), heard(*run, spoken("Go!", 0.5, 0.8))])
+        self.assertEqual(self.texts(transcribe_words(recognize, self.silence(4), spans)), ["Go!"])
+
+    def test_completed_long_cycle_triggers_split_retry(self):
+        phrase = "i do not know what you are talking about but if you show me the letter we can figure it out"
+        recognize = Mock(side_effect=[heard(*stuck(phrase, 4)), heard(spoken("Hi.", 1, 1.5)),
+                                      heard(spoken("Bye.", 1, 1.5))])
+        words = transcribe_words(recognize, self.silence(30), [])
+        self.assertEqual(" ".join(self.texts(words)), "Hi. Bye.")
 
     def test_truncated_retry_halves_are_never_returned(self):
         phrase = "i do not know what you are talking about but if you show me the letter we can figure it out "
