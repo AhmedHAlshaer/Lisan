@@ -4,13 +4,14 @@ import argparse
 import json
 import math
 import re
+import sys
 import wave
 from pathlib import Path
 
 if __package__:
-    from .sortformer import diarize, diarize_timeout
+    from .sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 else:
-    from sortformer import diarize, diarize_timeout
+    from sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 
 SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
@@ -181,7 +182,12 @@ def main():
     parser.add_argument("audio", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(analyze(args.audio, args.cache), ensure_ascii=False))
+    try:
+        draft = analyze(args.audio, args.cache)
+    except SortformerTimeout as error:
+        print(str(error), file=sys.stderr)
+        raise SystemExit(SORTFORMER_TIMEOUT_EXIT) from error
+    print(json.dumps(draft, ensure_ascii=False))
 
 
 if __name__ == "__main__":

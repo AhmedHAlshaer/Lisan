@@ -25,7 +25,7 @@ else:
 from app.dub_jobs import DubError, DubJobs, LocalStages
 from app.one_click import QuickDubs, clean_and_approve
 from app.analyze import analysis_timeout
-from app.sortformer import ready as sortformer_ready
+from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
 
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
@@ -164,7 +164,13 @@ class IntakeServer(ThreadingHTTPServer):
         except subprocess.TimeoutExpired as error:
             raise UploadError("Dialogue analysis timed out. Try analyzing again.",
                               HTTPStatus.GATEWAY_TIMEOUT) from error
-        except (subprocess.CalledProcessError, ValueError) as error:
+        except subprocess.CalledProcessError as error:
+            if error.returncode == SORTFORMER_TIMEOUT_EXIT:
+                raise UploadError("Dialogue analysis timed out. Try analyzing again.",
+                                  HTTPStatus.GATEWAY_TIMEOUT) from error
+            raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
+                              HTTPStatus.SERVICE_UNAVAILABLE) from error
+        except ValueError as error:
             raise UploadError("Dialogue analysis failed. Check that both local models are available and retry.",
                               HTTPStatus.SERVICE_UNAVAILABLE) from error
         finally:

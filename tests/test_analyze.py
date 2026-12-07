@@ -51,6 +51,20 @@ class SortformerTimelineTests(unittest.TestCase):
                 load_timeline({"segments": [], "frameScores": [0.01] * (4 * count)}, samples / 16000)
 
 
+class SortformerTimeoutTests(unittest.TestCase):
+    def test_diarize_reports_a_timeout_distinctly(self):
+        import subprocess
+        from unittest.mock import patch
+
+        from app.sortformer import SortformerTimeout, diarize
+
+        with patch("app.sortformer.ready", return_value=True), \
+             patch("app.sortformer.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired(["sortformer"], 120)):
+            with self.assertRaises(SortformerTimeout):
+                diarize("analysis.wav", 60)
+
+
 class SortformerDraftTests(unittest.TestCase):
     def test_strength_of_score_can_fill_gap_but_never_replace_existing_label(self):
         from app.sortformer import load_timeline

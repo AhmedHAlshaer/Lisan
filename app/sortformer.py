@@ -24,6 +24,13 @@ TIMEOUT_PER_AUDIO_SECOND = 2
 MIN_RECOVERY_ACTIVITY = 0.2
 MIN_RECOVERY_MARGIN = 0.1
 MIN_ESTABLISHED_SPEECH_SECONDS = 2
+# The analysis child exits with this code when Sortformer runs out of time, so the
+# server can tell a timeout apart from a missing or broken model.
+SORTFORMER_TIMEOUT_EXIT = 75
+
+
+class SortformerTimeout(Exception):
+    """The Sortformer child exceeded its own time budget."""
 
 
 def diarize_timeout(duration):
@@ -108,8 +115,10 @@ def diarize(path, duration):
                            capture_output=True, check=True,
                            timeout=diarize_timeout(duration))
             return load_timeline(json.loads(output.read_text()), duration)
+        except subprocess.TimeoutExpired as error:
+            raise SortformerTimeout("NVIDIA Sortformer ran out of time.") from error
         except subprocess.CalledProcessError as error:
             logging.error("Sortformer failed: %s", error.stderr.decode(errors="replace").strip())
             raise ValueError("NVIDIA Sortformer could not analyze the clip.") from error
-        except (OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        except (OSError, KeyError, TypeError) as error:
             raise ValueError("NVIDIA Sortformer could not produce a speaker timeline.") from error

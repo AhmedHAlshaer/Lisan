@@ -148,6 +148,33 @@ class UploadDeadlineTest(unittest.TestCase):
         self.assertEqual(status, 504)
         self.assertIn("timed out", body["error"])
 
+    def test_child_sortformer_timeout_surfaces_as_timeout(self):
+        upload = self.prepare_upload(60)
+        repo = Path(__file__).resolve().parents[1]
+        self.python.write_text(
+            "#!/bin/sh\n"
+            f"exec python3 -B -c 'import sys; sys.path.insert(0, \"{repo}\"); "
+            "sys.argv = [\"analyze.py\", \"analysis.wav\", \"--cache\", \"cache\"]; "
+            "from app import analyze; from app.sortformer import SortformerTimeout; "
+            "analyze.analyze = lambda path, cache: (_ for _ in ()).throw("
+            "SortformerTimeout(\"NVIDIA Sortformer ran out of time.\")); "
+            "analyze.main()'\n"
+        )
+        self.python.chmod(0o755)
+
+        url = f"/media/{upload}/analyze"
+        with patch("app.server.sortformer_ready", return_value=True):
+            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            try:
+                connection.request("POST", url, b"", {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                status, body = response.status, json.loads(response.read())
+            finally:
+                connection.close()
+
+        self.assertEqual(status, 504)
+        self.assertIn("timed out", body["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
