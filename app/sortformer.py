@@ -11,6 +11,10 @@ from tempfile import TemporaryDirectory
 RUNTIME = Path.home() / "Library/Application Support/Language Converter/tools/sortformer"
 MODEL_BUNDLE = "SortformerOffline_v2.1.mlmodelc"
 FRAME_SECONDS = 0.08
+MEL_WINDOW_SAMPLES = 400
+MEL_HOP_SAMPLES = 160
+MEL_PAD_SAMPLES = 512
+FRAMES_PER_BLOCK = 8
 SPEAKER_CHANNELS = 4
 # The runtime processes audio far faster than real time; allow long clips a proportional budget.
 MIN_TIMEOUT_SECONDS = 60
@@ -28,16 +32,27 @@ def ready():
     return binary.is_file() and os.access(binary, os.X_OK) and (model / "weights/weight.bin").is_file()
 
 
+def expected_frames(duration):
+    samples = round(duration * 16000)
+    mel = 1 + (samples + MEL_PAD_SAMPLES - MEL_WINDOW_SAMPLES) // MEL_HOP_SAMPLES
+    return -(-mel // FRAMES_PER_BLOCK)
+
+
 def load_timeline(payload, duration):
     import numpy as np
+
+    frames = np.asarray(payload["frameScores"], dtype=np.float32).reshape(-1, SPEAKER_CHANNELS)
+    if len(frames) != expected_frames(duration) or not np.all((frames >= 0) & (frames <= 1)):
+        raise ValueError("Sortformer returned invalid speaker scores.")
 
     labels = {}
     spans = []
     boundaries = defaultdict(int)
     speech = Counter()
+    timeline_end = len(frames) * FRAME_SECONDS
     for segment in sorted(payload["segments"], key=lambda s: (s["start"], s["speaker"])):
         left, right, channel = segment["start"], segment["end"], segment["speaker"]
-        if not (0 <= channel < SPEAKER_CHANNELS and 0 <= left < right <= duration + FRAME_SECONDS):
+        if not (0 <= channel < SPEAKER_CHANNELS and 0 <= left < right <= timeline_end + 1e-6):
             raise ValueError("Sortformer returned an invalid speaker segment.")
         right = min(right, duration)
         if left >= right:
@@ -57,12 +72,6 @@ def load_timeline(payload, duration):
             start = position
         elif active < 2 <= before:
             overlaps.append((start, position))
-
-    # Check only gaps in the speaker timeline and only for channels established elsewhere.
-    frames = np.asarray(payload["frameScores"], dtype=np.float32).reshape(-1, SPEAKER_CHANNELS)
-    if (abs(len(frames) * FRAME_SECONDS - duration) > FRAME_SECONDS + 1e-6
-            or not np.all((frames >= 0) & (frames <= 1))):
-        raise ValueError("Sortformer returned invalid speaker scores.")
 
     def recover(start, end):
         first = max(0, int(start / FRAME_SECONDS))

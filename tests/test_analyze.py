@@ -9,16 +9,53 @@ def word(text, start, end):
     return {"text": " " + text, "timestamp": (start, end)}
 
 
+def runtime_frames(duration):
+    samples = round(duration * 16000)
+    mel = 1 + (samples + 512 - 400) // 160
+    return -(-mel // 8)
+
+
 def turns(words, spans, overlaps=(), *, duration=60):
     draft = make_draft(words, SPEAKERS, spans, list(overlaps), duration)
     return [(t["start"], t["end"], t["speakerId"], t["text"]) for t in draft["turns"]]
+
+
+class SortformerTimelineTests(unittest.TestCase):
+    def test_padded_silent_tail_is_accepted(self):
+        from app.sortformer import load_timeline
+
+        samples = 511_984
+        frames = runtime_frames(samples / 16000)
+        speakers, spans, overlaps, _ = load_timeline(
+            {"segments": [], "frameScores": [0.01] * (4 * frames)}, samples / 16000)
+        self.assertEqual((speakers, spans, overlaps), ([], [], []))
+
+    def test_speech_segment_reaching_padded_tail_is_clipped_to_audio(self):
+        from app.sortformer import load_timeline
+
+        samples = 511_984
+        duration = samples / 16000
+        frames = runtime_frames(duration)
+        speakers, spans, overlaps, _ = load_timeline(
+            {"segments": [{"start": 31.0, "end": frames * 0.08, "speaker": 0}],
+             "frameScores": [0.01] * (4 * frames)}, duration)
+        self.assertEqual(spans, [(31.0, duration, "speaker-1")])
+
+    def test_out_of_range_frame_count_is_rejected(self):
+        from app.sortformer import load_timeline
+
+        samples = 511_984
+        frames = runtime_frames(samples / 16000)
+        for count in (frames - 2, frames + 2):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                load_timeline({"segments": [], "frameScores": [0.01] * (4 * count)}, samples / 16000)
 
 
 class SortformerDraftTests(unittest.TestCase):
     def test_strength_of_score_can_fill_gap_but_never_replace_existing_label(self):
         from app.sortformer import load_timeline
 
-        scores = [[0.01, 0.01, 0.01, 0.01] for _ in range(50)]
+        scores = [[0.01, 0.01, 0.01, 0.01] for _ in range(runtime_frames(4))]
         scores[30:32] = [[0.30, 0.09, 0, 0]] * 2
         scores[36:38] = [[0.30, 0.25, 0, 0]] * 2
         scores[41:43] = [[0.60, 0.01, 0, 0]] * 2
@@ -40,7 +77,7 @@ class SortformerDraftTests(unittest.TestCase):
         speakers, spans, overlaps, _ = load_timeline({
             "segments": [{"start": 0, "end": 1.2, "speaker": 0},
                          {"start": 0.8, "end": 1.6, "speaker": 1}],
-            "frameScores": [0.5] * 100,
+            "frameScores": [0.5] * (4 * runtime_frames(2)),
         }, 2)
 
         self.assertEqual(overlaps, [(0.8, 1.2)])
