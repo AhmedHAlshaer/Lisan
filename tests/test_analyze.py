@@ -147,6 +147,12 @@ class TranscriptionSafetyTests(unittest.TestCase):
         recognize = Mock(side_effect=[heard(first), heard(*run), heard(*run, spoken("Go!", 0.5, 0.8))])
         self.assertEqual(self.texts(transcribe_words(recognize, self.silence(4), spans)), ["Go!"])
 
+    def test_final_time_sort_cannot_create_a_loop_in_the_draft(self):
+        run = stuck("Hey!", 11)
+        recognize = Mock(return_value=heard(*run, spoken("Go!", 2, 2.4), *run))
+        with self.assertRaisesRegex(ValueError, "final transcript still repeated"):
+            transcribe_words(recognize, self.silence(4), SPEECH)
+
     def test_completed_long_cycle_triggers_split_retry(self):
         phrase = "i do not know what you are talking about but if you show me the letter we can figure it out"
         recognize = Mock(side_effect=[heard(*stuck(phrase, 4)), heard(spoken("Hi.", 1, 1.5)),
