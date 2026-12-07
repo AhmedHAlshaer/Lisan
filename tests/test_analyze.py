@@ -269,6 +269,37 @@ class TranscriptionSafetyTests(unittest.TestCase):
                                  [("old", "I bought fresh meat."), ("vendor", "Grab fresh meat!"),
                                   ("customer", line)])
 
+    def test_market_gap_recovers_the_missed_vendor_and_reassigns_the_greeting(self):
+        spans = [(0, 0.24, "s1"), (0.16, 2.24, "s2"), (2.32, 3.28, "s1"), (3.76, 4.8, "s3")]
+        first = [spoken("Good", 0.16, 0.48), spoken("morning,", 0.80, 1.04), spoken("sir.", 2.80, 3.20),
+                 spoken("Is", 3.76, 3.84), spoken("the", 3.84, 4.00), spoken("meat", 4.00, 4.16),
+                 spoken("for", 4.16, 4.32), spoken("sale?", 4.32, 4.32)]
+        shout = [spoken("Lava", 0.06, 0.46), spoken("duck", 0.46, 0.86), spoken("meat", 0.86, 1.02),
+                 spoken("for", 1.10, 1.26), spoken("sale.", 1.26, 2.14)]
+        greeting = [spoken("Good", 2.22, 2.38), spoken("morning,", 2.38, 2.78), spoken("sir.", 2.78, 3.26)]
+
+        def local(words, padded_start):
+            return heard(*(spoken(word["text"], *(time - padded_start for time in word["timestamp"]))
+                           for word in words))
+
+        recognize = Mock(side_effect=[heard(*first), local(shout, 0.06), local(greeting, 2.22)])
+        words = transcribe_words(recognize, self.silence(5), spans)
+        self.assertEqual([(speaker, text) for _, _, speaker, text in turns(words, spans, duration=5)][:3],
+                         [("s2", "Lava duck meat for sale."), ("s1", "Good morning, sir."),
+                          ("s3", "Is the meat for sale?")])
+
+    def test_gap_in_a_mostly_covered_span_triggers_retry(self):
+        first = heard(spoken("Come", 0, 0.6), spoken("here.", 1.2, 1.8))
+        retry = heard(spoken("Come", 0, 0.5), spoken("right", 0.6, 1.1), spoken("here.", 1.2, 1.8))
+        recognize = Mock(side_effect=[first, retry])
+        words = transcribe_words(recognize, self.silence(2), [(0, 1.8, "speaker-1")])
+        self.assertEqual(self.texts(words), ["Come", "right", "here."])
+
+    def test_uncovered_span_without_an_interword_gap_triggers_retry(self):
+        recognize = Mock(side_effect=[heard(), heard(spoken("Hello!", 0.2, 0.5))])
+        words = transcribe_words(recognize, self.silence(2), [(0.1, 0.8, "speaker-1")])
+        self.assertEqual(self.texts(words), ["Hello!"])
+
     def test_retry_cannot_add_words_beyond_the_last_phrase(self):
         first = [spoken("Run!", 0, 2)]
         retry = [spoken("Run!", 0.1, 0.5), spoken("quickly", 2.1, 2.3)]
@@ -281,8 +312,11 @@ class TranscriptionSafetyTests(unittest.TestCase):
                  spoken("Coming", 2.8, 3), spoken("soon.", 3, 3.4)]
         retry = [spoken("Go!", 0.1, 0.3), spoken("Fresh", 0.8, 1), spoken("meat.", 1, 1.2),
                  spoken("Okay.", 1.3, 1.5)]
-        recognize = Mock(side_effect=[heard(*first), heard(*retry)])
+        recognize = Mock(side_effect=lambda samples: {
+            4: heard(*first), 2.55: heard(*retry), 1.64: heard(),
+        }[len(samples) / SAMPLE_RATE])
         self.assertEqual(self.texts(transcribe_words(recognize, self.silence(4), spans)), self.texts(first))
+        self.assertIn(round(2.55 * SAMPLE_RATE), [len(call.args[0]) for call in recognize.call_args_list])
 
     def test_chant_with_bunched_word_times_is_kept(self):
         bunched = [spoken("No.", index // 5 * 2.0, index // 5 * 2.0 + (0.4 if index % 5 == 4 else 0.0))

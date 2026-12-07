@@ -132,10 +132,9 @@ def spread_instant_words(words):
     return spread
 
 
-def merged_times(spans):
-    """Return the times anyone speaks, without counting overlapping speakers twice."""
+def merged_times(intervals):
     merged = []
-    for left, right, _ in sorted(spans):
+    for left, right in sorted(intervals):
         if merged and left <= merged[-1][1]:
             merged[-1][1] = max(merged[-1][1], right)
         else:
@@ -155,7 +154,7 @@ def repeat_count(keys, start, size, needed):
 
 def find_loop(words, spans):
     """Return (start, phrase length, repeats) of the first implausible repeated run."""
-    speech_times = merged_times(spans)
+    speech_times = merged_times((left, right) for left, right, _ in spans)
 
     def spoken(run):
         left, right = run[0]["timestamp"][0], run[-1]["timestamp"][1]
@@ -256,7 +255,7 @@ def can_replace(phrase, retry, retained, bounds):
     for word in retained:
         neighbour_times.setdefault(word_key(word["text"]), []).append(word["timestamp"])
     pending = iter(word_key(word["text"]) for word in phrase)
-    needed = next(pending)
+    needed = next(pending, None)
     for word, source in retry:
         center = sum(word["timestamp"]) / 2
         if not time_contains(bounds, center):
@@ -282,9 +281,12 @@ def hear_spans(recognize, waveform, spans):
     return sorted(heard, key=lambda item: item[0]["timestamp"][0])
 
 
-def retry_bounds(spans, before, after):
-    left = min(span[0] for span in spans)
-    right = max(span[1] for span in spans)
+def span_bounds(spans):
+    return min(span[0] for span in spans), max(span[1] for span in spans)
+
+
+def retry_bounds(bounds, before, after):
+    left, right = bounds
     if before:
         left = max(left, before[-1]["timestamp"][1])
     if after:
@@ -292,31 +294,91 @@ def retry_bounds(spans, before, after):
     return left, right
 
 
-def transcribe_words(recognize, waveform, spans):
-    """Return timed words, retrying loops and phrases stretched over unheard speech."""
-    words = transcribe_without_loops(recognize, waveform, spans)
-    for first, last in reversed(stretched_phrases(words)):
-        left, right = words[first]["timestamp"][0], words[last]["timestamp"][1]
-        inside = [span for span in spans if span[1] - span[0] >= MIN_SPAN
-                  and left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE]
-        if not inside:
+def long_word_gaps(word_times):
+    return [(end, start) for (_, end), (start, _) in zip(word_times, word_times[1:])
+            if start - end > PHRASE_PAUSE]
+
+
+def needs_span_retry(span, word_times, gaps):
+    left, right, _ = span
+    covered = sum(max(0, min(right, end) - max(left, start)) for start, end in word_times)
+    return covered * 2 < right - left or any(left <= start and end <= right for start, end in gaps)
+
+
+def sparse_span_groups(spans, word_times):
+    gaps = long_word_gaps(word_times)
+    groups = []
+    right = -math.inf
+    for span in spans:
+        left, end, _ = span
+        if not needs_span_retry(span, word_times, gaps):
             continue
+        shared_gap = left - right <= PHRASE_PAUSE and any(start < right <= left < stop for start, stop in gaps)
+        if left <= right or shared_gap:
+            groups[-1].append(span)
+        else:
+            groups.append([span])
+        right = max(right, end)
+    return groups
+
+
+def words_in_region(words, left, right):
+    inside = [i for i, word in enumerate(words) if time_contains((left, right), sum(word["timestamp"]) / 2)]
+    if inside:
+        return inside[0], inside[-1] + 1
+    insertion = next((i for i, word in enumerate(words) if word["timestamp"][0] >= left), len(words))
+    return insertion, insertion
+
+
+def retry_regions(words, spans, duration):
+    eligible = sorted(span for span in spans if 0 <= span[0] and span[1] <= duration
+                      and span[1] - span[0] >= MIN_SPAN)
+    regions = []
+    for first, last in stretched_phrases(words):
+        left, right = words[first]["timestamp"][0], words[last]["timestamp"][1]
+        inside = {span for span in eligible if left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE}
+        if inside:
+            regions.append((first, last + 1, inside))
+
+    word_times = merged_times(word["timestamp"] for word in words)
+    for group in sparse_span_groups(eligible, word_times):
+        first, stop = words_in_region(words, *span_bounds(group))
+        regions.append((first, stop, set(group)))
+    return merge_retry_regions(regions)
+
+
+def merge_retry_regions(regions):
+    merged = []
+    for first, stop, spans in sorted(regions, key=lambda region: (region[0], region[1], min(region[2]))):
+        while merged and (first < merged[-1][1] or spans & merged[-1][2]):
+            earlier_first, earlier_stop, earlier_spans = merged.pop()
+            first, stop, spans = earlier_first, max(earlier_stop, stop), earlier_spans | spans
+        merged.append((first, stop, spans))
+    return merged
+
+
+def transcribe_words(recognize, waveform, spans):
+    """Return timed words, retrying loops and regions with evidence of unheard speech."""
+    words = transcribe_without_loops(recognize, waveform, spans)
+    for first, stop, region in reversed(retry_regions(words, spans, len(waveform) / SAMPLE_RATE)):
+        inside = sorted(region)
+        left, right = span_bounds(inside)
         try:
             retry = hear_spans(recognize, waveform, inside)
         except ValueError as error:
             logging.warning("Could not hear %.2f-%.2f s again: %s", left, right, error)
             continue
         heard = [word for word, _ in retry]
-        before, after = words[:first], words[last + 1:]
-        bounds = retry_bounds(inside, before, after)
-        if stretched_phrases(heard) or not can_replace(words[first:last + 1], retry, before + after, bounds):
-            logging.info("Kept stretched words at %.2f-%.2f s.", left, right)
+        before, after = words[:first], words[stop:]
+        bounds = retry_bounds((left, right), before, after)
+        if not heard or stretched_phrases(heard) or not can_replace(words[first:stop], retry, before + after, bounds):
+            logging.info("Rejected span repair at %.2f-%.2f s.", left, right)
             continue
         proposed = before + heard + after
         if find_loop(proposed, spans) is not None:
             logging.warning("Rejected a repeating span repair at %.2f-%.2f s.", left, right)
             continue
-        logging.info("Retimed stretched words at %.2f-%.2f s.", left, right)
+        logging.info("Accepted span repair at %.2f-%.2f s.", left, right)
         words = proposed
     words = sorted(words, key=lambda word: word["timestamp"][0])
     if find_loop(words, spans) is not None:
