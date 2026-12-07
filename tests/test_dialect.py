@@ -191,6 +191,16 @@ class JaisBatchTest(unittest.TestCase):
         ellipsis_ids = [row["id"] for row in ellipsis]
         self.assertEqual([targets for _, targets in jais_batches(ellipsis, ellipsis_ids)], [ellipsis_ids])
 
+    def test_unicode_and_ascii_ellipses_continue_a_sentence_at_a_batch_boundary(self):
+        texts = ["Wait.", "Listen.", "Look.", "It was so quiet{}", "and then it started."]
+        for mark in ("…", "..."):
+            with self.subTest(mark=mark):
+                rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text.format(mark)}
+                        for i, text in enumerate(texts, 1)]
+                ids = [row["id"] for row in rows]
+                batches = list(jais_batches(rows, ids))
+                self.assertEqual([targets for _, targets in batches], [ids[:3], ids[3:]])
+
     def test_a_sentence_longer_than_the_cap_bounds_targets_and_keeps_the_sentence_in_context(self):
         rows = [{"id": f"turn-{i}", "speakerId": "a", "text": text}
                 for i, text in enumerate(["I thought", "we could", "go out", "and get", "some coffee."], 1)]

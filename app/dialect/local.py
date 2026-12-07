@@ -82,8 +82,10 @@ MID_SENTENCE_ABBREVIATIONS = {
 def ends_sentence(text):
     """False when a cue ends mid-sentence, so the next same-speaker cue continues it."""
     text = text.rstrip().rstrip('”"’\')]}')
-    if text.endswith(("?", "!", "…")):
+    if text.endswith(("?", "!")):
         return True
+    if text.endswith("…"):
+        return False
     if not text.endswith("."):
         return False
     token = re.search(r"([A-Za-z.]+)\.$", text)
