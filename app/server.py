@@ -24,6 +24,7 @@ else:
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
 from app.one_click import QuickDubs, clean_and_approve
+from app.analyze import analysis_timeout
 from app.sortformer import ready as sortformer_ready
 
 APP_DIR = Path(__file__).resolve().parent
@@ -148,10 +149,12 @@ class IntakeServer(ThreadingHTTPServer):
             if reason is not None:
                 raise UploadError(reason, HTTPStatus.SERVICE_UNAVAILABLE)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
+            with wave.open(str(audio)) as track:
+                deadline = analysis_timeout(track.getnframes() / track.getframerate())
             process = subprocess.run(
                 [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
                  "--cache", self.model_cache],
-                capture_output=True, check=True, timeout=180, env=env,
+                capture_output=True, check=True, timeout=deadline, env=env,
             )
             result = json.loads(process.stdout)
             temporary = working / "draft.json.tmp"

@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -45,6 +46,15 @@ class UploadWarningTest(unittest.TestCase):
         finally:
             connection.close()
 
+    def analyze(self, url):
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request("POST", url, b"", {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
     def extract(self, original, analysis, probe):
         write_analysis_wav(analysis)
         return 30.0
@@ -66,6 +76,77 @@ class UploadWarningTest(unittest.TestCase):
 
         self.assertEqual(status, 201)
         self.assertNotIn("warning", body)
+
+
+class UploadDeadlineTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "uploads"
+        self.work.mkdir()
+        self.reviews = self.root / "reviews"
+        self.python = self.root / "analysis-python"
+        self.python.write_text("#!/bin/sh\n")
+        self.cache = self.root / "model-cache"
+        self.cache.mkdir()
+        self.server = IntakeServer(0, self.work, None, self.python, self.cache, self.reviews)
+        self.addCleanup(self.server.server_close)
+        thread = Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+
+    def prepare_upload(self, seconds):
+        upload_id = f"{seconds:032d}"
+        working = self.work / upload_id
+        working.mkdir()
+        (working / "sha256").write_text(upload_id)
+        write_analysis_wav(working / "analysis.wav", seconds)
+        return upload_id
+
+    def run_analysis(self, upload_id, behavior):
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(kwargs["timeout"])
+            return behavior()
+
+        url = f"/media/{upload_id}/analyze"
+        with patch("app.server.sortformer_ready", return_value=True), \
+             patch("app.server.subprocess.run", side_effect=fake_run):
+            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+            try:
+                connection.request("POST", url, b"", {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read()), seen
+            finally:
+                connection.close()
+
+    def test_deadline_scales_with_audio_length(self):
+        short = self.prepare_upload(30)
+        long = self.prepare_upload(60)
+
+        def ok():
+            return subprocess.CompletedProcess([], 0, b'{"version": 1, "speakers": [], "turns": []}', b"")
+
+        _, _, short_seen = self.run_analysis(short, ok)
+        _, _, long_seen = self.run_analysis(long, ok)
+
+        self.assertEqual(short_seen, [180.0])
+        self.assertGreater(long_seen[0], short_seen[0])
+        self.assertGreater(long_seen[0], 180)
+
+    def test_inner_timeout_surfaces_as_timeout(self):
+        upload = self.prepare_upload(60)
+
+        def timed_out():
+            raise subprocess.TimeoutExpired(["analyze.py"], 240)
+
+        status, body, _ = self.run_analysis(upload, timed_out)
+
+        self.assertEqual(status, 504)
+        self.assertIn("timed out", body["error"])
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ MIN_RECOVERY_MARGIN = 0.1
 MIN_ESTABLISHED_SPEECH_SECONDS = 2
 
 
+def diarize_timeout(duration):
+    return max(MIN_TIMEOUT_SECONDS, duration * TIMEOUT_PER_AUDIO_SECOND)
+
+
 def ready():
     binary = RUNTIME / "sortformer"
     model = RUNTIME / MODEL_BUNDLE
@@ -102,7 +106,7 @@ def diarize(path, duration):
         try:
             subprocess.run([RUNTIME / "sortformer", RUNTIME / MODEL_BUNDLE, path, output],
                            capture_output=True, check=True,
-                           timeout=max(MIN_TIMEOUT_SECONDS, duration * TIMEOUT_PER_AUDIO_SECOND))
+                           timeout=diarize_timeout(duration))
             return load_timeline(json.loads(output.read_text()), duration)
         except subprocess.CalledProcessError as error:
             logging.error("Sortformer failed: %s", error.stderr.decode(errors="replace").strip())

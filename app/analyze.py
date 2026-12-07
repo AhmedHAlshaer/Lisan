@@ -8,9 +8,9 @@ import wave
 from pathlib import Path
 
 if __package__:
-    from .sortformer import diarize
+    from .sortformer import diarize, diarize_timeout
 else:
-    from sortformer import diarize
+    from sortformer import diarize, diarize_timeout
 
 SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
@@ -18,6 +18,13 @@ ZERO_WORD = 0.01
 MIN_CUE = 0.05
 WHISPER = "openai/whisper-small.en"
 WHISPER_REVISION = "e8727524f962ee844a7319d92be39ac1bd25655a"
+# ASR runs beside Sortformer; the enclosing deadline must fund both stages.
+MIN_ASR_TIMEOUT_SECONDS = 120
+ASR_TIMEOUT_PER_AUDIO_SECOND = 4
+
+
+def analysis_timeout(duration):
+    return max(MIN_ASR_TIMEOUT_SECONDS, duration * ASR_TIMEOUT_PER_AUDIO_SECOND) + diarize_timeout(duration)
 
 
 def word_key(text):
