@@ -77,6 +77,30 @@ class UploadWarningTest(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertNotIn("warning", body)
 
+    def test_clean_setup_reports_both_prerequisites_and_sortformer_install(self):
+        self.python.unlink()
+        for entry in self.cache.iterdir():
+            entry.unlink()
+        self.cache.rmdir()
+
+        with patch("app.server.extract_audio", side_effect=self.extract), \
+             patch("app.server.sortformer_ready", return_value=False):
+            status, body = self.upload()
+
+        self.assertEqual(status, 201)
+        warning = body["warning"]
+        self.assertIn("analysis runtime", warning)
+        self.assertIn("model cache", warning)
+        self.assertIn("Sortformer", warning)
+        self.assertIn("install-sortformer.sh", warning)
+
+        status, body = self.analyze(body["analysisUrl"])
+        self.assertEqual(status, 503)
+        self.assertIn("analysis runtime", body["error"])
+        self.assertIn("model cache", body["error"])
+        self.assertIn("Sortformer", body["error"])
+        self.assertIn("install-sortformer.sh", body["error"])
+
 
 class UploadDeadlineTest(unittest.TestCase):
     def setUp(self):

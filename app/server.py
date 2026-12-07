@@ -121,11 +121,16 @@ class IntakeServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), IntakeHandler)
 
     def analysis_unavailable_reason(self):
-        if not self.analysis_python.is_file() or not self.model_cache.is_dir():
-            return "The local speech models are unavailable. Check the analysis runtime and model cache."
+        missing = []
+        if not self.analysis_python.is_file():
+            missing.append("the analysis runtime")
+        if not self.model_cache.is_dir():
+            missing.append("the model cache")
         if not sortformer_ready():
-            return "NVIDIA Sortformer is unavailable. Run tools/install-sortformer.sh on this Mac."
-        return None
+            missing.append("NVIDIA Sortformer (run tools/install-sortformer.sh on this Mac)")
+        if not missing:
+            return None
+        return "The local speech models are unavailable. Check " + ", ".join(missing) + "."
 
     def analyze_upload(self, upload_id):
         working = self.work_dir / upload_id
