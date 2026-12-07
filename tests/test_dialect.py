@@ -119,6 +119,21 @@ class DialectTest(unittest.TestCase):
         self.assertEqual(confirmed["lines"][0]["issues"], [])
         self.assertEqual(confirmed["lines"][1]["issues"], ["uncertain"])
 
+    def test_translate_rejects_duplicate_and_missing_ids_through_the_response_path(self):
+        context = [
+            {"id": "turn-1", "speakerId": "a", "text": "hello", "seconds": 1.0, "characterBudget": 15},
+            {"id": "turn-2", "speakerId": "a", "text": "world", "seconds": 1.0, "characterBudget": 15},
+        ]
+        duplicate = {"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": "turn-1", "text": "طيب"}, {"id": "turn-1", "text": "تمام"}]})}
+        missing = {"done_reason": "stop", "response": json.dumps({"lines": [
+            {"id": "turn-1", "text": "طيب"}]})}
+        for answer in (duplicate, missing):
+            with self.subTest(answer=answer):
+                with patch("app.dialect.local.request_ollama", return_value=answer):
+                    with self.assertRaisesRegex(ValueError, "invalid dialogue"):
+                        translate("egyptian", context, ["turn-1", "turn-2"])
+
     def test_default_jais_uses_scene_context_and_keeps_drafts_unconfirmed(self):
         with patch("app.dialect.local.build_opener") as build_opener:
             opener = build_opener.return_value
@@ -250,7 +265,13 @@ class TranslationChainThroughStagesTest(unittest.TestCase):
     def ollama(self, replies):
         def request(endpoint, payload):
             text = replies[payload["model"]]
-            body = json.dumps({"lines": [{"id": "turn-1", "text": text[0]}, {"id": "turn-2", "text": text[1]}]})
+            wanted = json.loads(payload["messages"][-1]["content"])["targets"] if "messages" in payload \
+                else None
+            if wanted is None:
+                body = json.dumps({"lines": [{"id": "turn-1", "text": text[0]}, {"id": "turn-2", "text": text[1]}]})
+            else:
+                body = json.dumps({"lines": [{"id": turn_id, "text": text[int(turn_id[-1]) - 1]}
+                                             for turn_id in wanted]})
             key = "response" if endpoint == "generate" else "message"
             return {"done_reason": "stop", key: body if key == "response" else {"content": body}}
         return request

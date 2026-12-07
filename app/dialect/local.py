@@ -205,10 +205,10 @@ def draft_lines(answer, targets):
         raise ValueError("Local model returned invalid dialogue.") from error
     lines = {}
     for row in rows:
-        if not isinstance(row, dict) or row.get("id") not in targets:
-            continue
-        turn_id = row["id"]
+        if not isinstance(row, dict) or row.get("id") not in targets or row["id"] in lines:
+            raise ValueError("Local model returned invalid dialogue.")
         # The local pilots changed meanings even when the model reported confidence.
-        if turn_id not in lines:
-            lines[turn_id] = {"text": row.get("text"), "uncertain": True}
+        lines[row["id"]] = {"text": row.get("text"), "uncertain": True}
+    if sorted(lines) != sorted(targets):
+        raise ValueError("Local model returned invalid dialogue.")
     return lines
