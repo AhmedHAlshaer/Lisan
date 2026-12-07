@@ -239,43 +239,41 @@ def stretched_phrases(words):
     return phrases
 
 
-def reheard_neighbour(neighbours, windows):
-    for word in neighbours:
-        left, right = word["timestamp"]
-        for start, end in windows:
-            if left == right:
-                if start <= left < end:
-                    return True
-            elif 2 * (min(right, end) - max(left, start)) >= right - left:
-                return True
-    return False
+def time_contains(interval, point):
+    left, right = interval
+    return left <= point < right or left == right == point
 
 
-def can_replace(words, first, last, retry, windows):
-    heard = iter(word_key(word["text"]) for word in retry)
-    if not all(word_key(word["text"]) in heard for word in words[first:last + 1]):
-        return False
-    if stretched_phrases(retry):
-        return False
-    before, after = words[first - 1:first] if first else [], words[last + 1:last + 2]
-    if reheard_neighbour(before + after, windows):
-        return False
-    middles = [sum(word["timestamp"]) / 2 for word in retry]
-    return not ((before and min(middles) < before[0]["timestamp"][1])
-                or (after and max(middles) > after[0]["timestamp"][0]))
+def can_replace(phrase, retry, retained):
+    left, right = phrase[0]["timestamp"][0], phrase[-1]["timestamp"][1]
+    neighbour_times = {}
+    for word in retained:
+        neighbour_times.setdefault(word_key(word["text"]), []).append(word["timestamp"])
+    pending = iter(word_key(word["text"]) for word in phrase)
+    needed = next(pending)
+    for word, source in retry:
+        center = sum(word["timestamp"]) / 2
+        if not time_contains((left, right), center):
+            return False
+        key = word_key(word["text"])
+        if key == needed:
+            needed = next(pending, None)
+        elif any(time_contains(times, center) or time_contains(source, times[0])
+                 for times in neighbour_times.get(key, ())):
+            return False
+    return needed is None
 
 
 def hear_spans(recognize, waveform, spans):
     """Transcribe each speaker span on its own."""
-    heard, windows = [], []
+    heard = []
     for left, right, _ in spans:
         start = max(0, round((left - SPAN_PAD) * SAMPLE_RATE))
         end = min(len(waveform), round((right + SPAN_PAD) * SAMPLE_RATE))
         offset = start / SAMPLE_RATE
-        windows.append((offset, end / SAMPLE_RATE))
-        heard += shifted(transcribe_without_loops(recognize, waveform[start:end], within(spans, offset), retry=False),
-                         offset)
-    return sorted(heard, key=lambda word: word["timestamp"][0]), windows
+        words = transcribe_without_loops(recognize, waveform[start:end], within(spans, offset), retry=False)
+        heard.extend((word, (left, right)) for word in shifted(words, offset))
+    return sorted(heard, key=lambda item: item[0]["timestamp"][0])
 
 
 def transcribe_words(recognize, waveform, spans):
@@ -286,14 +284,16 @@ def transcribe_words(recognize, waveform, spans):
         inside = [span for span in spans if span[1] - span[0] >= MIN_SPAN
                   and left - SPAN_EDGE <= span[0] and span[1] <= right + SPAN_EDGE]
         try:
-            heard, windows = hear_spans(recognize, waveform, inside)
+            retry = hear_spans(recognize, waveform, inside)
         except ValueError as error:
             logging.warning("Could not hear %.2f-%.2f s again: %s", left, right, error)
             continue
-        if not can_replace(words, first, last, heard, windows):
+        heard = [word for word, _ in retry]
+        before, after = words[:first], words[last + 1:]
+        if stretched_phrases(heard) or not can_replace(words[first:last + 1], retry, before + after):
             logging.info("Kept stretched words at %.2f-%.2f s.", left, right)
             continue
-        proposed = words[:first] + heard + words[last + 1:]
+        proposed = before + heard + after
         if find_loop(proposed, spans) is not None:
             logging.warning("Rejected a repeating span repair at %.2f-%.2f s.", left, right)
             continue

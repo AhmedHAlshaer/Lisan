@@ -230,18 +230,31 @@ class TranscriptionSafetyTests(unittest.TestCase):
         shout = [spoken("Rabbit,", 0.15, 0.4), spoken("duck", 0.4, 0.7), spoken("meat", 0.7, 0.95),
                  spoken("for", 0.95, 1.1), spoken("sale.", 1.1, 1.35)]
         greeting = [spoken("Good", 0.15, 0.4), spoken("morning,", 0.4, 0.7), spoken("sir.", 0.7, 1.0)]
-        for gap in (0.25, 0.15, 0.08, 0.05):
-            with self.subTest(gap=gap):
+        cases = [(gap, [("The", 0.15), ("usual?", 0.35)])
+                 for gap in (0.25, 0.15, 0.08, 0.05, 0.02, 0.0)]
+        cases += [(gap, [("Usually", 0.25), ("now?", 0.25)]) for gap in (0.02, 0.0)]
+        cases.append((0.0, [("Is", 0.15), ("the", 0.1), ("meat", 0.2), ("for", 0.15), ("sale?", 0.25)]))
+        for gap, reply in cases:
+            with self.subTest(gap=gap, reply=reply):
                 next_start = 4.3 + gap
-                spans = [(1.4, 3.1, "vendor"), (3.2, 4.3, "customer"), (next_start, next_start + 0.6, "old")]
                 first = [spoken("Good", 1.45, 1.65), spoken("morning,", 1.65, 1.9),
-                         spoken("sir.", 1.9, next_start), spoken("The", next_start, next_start + 0.15),
-                         spoken("usual?", next_start + 0.15, next_start + 0.5)]
+                         spoken("sir.", 1.9, next_start)]
+                end = next_start
+                for text, duration in reply:
+                    first.append(spoken(text, end, end + duration))
+                    end += duration
+                spans = [(1.4, 3.1, "vendor"), (3.2, 4.3, "customer"), (next_start, max(end, next_start + 0.6), "old")]
                 recognize = Mock(side_effect=[heard(*first), heard(*shout), heard(*greeting)])
                 words = transcribe_words(recognize, self.silence(48), spans)
                 self.assertEqual([(speaker, line) for _, _, speaker, line in turns(words, spans, duration=48)],
                                  [("vendor", "Rabbit, duck meat for sale."), ("customer", "Good morning, sir."),
-                                  ("old", "The usual?")])
+                                  ("old", " ".join(text for text, _ in reply))])
+
+    def test_retry_cannot_add_words_beyond_the_last_phrase(self):
+        first = [spoken("Run!", 0, 2)]
+        retry = [spoken("Run!", 0.1, 0.5), spoken("quickly", 2.1, 2.3)]
+        recognize = Mock(side_effect=[heard(*first), heard(*retry)])
+        self.assertEqual(transcribe_words(recognize, self.silence(4), [(0, 2.2, "speaker-1")]), first)
 
     def test_retry_that_rehears_part_of_next_line_is_rejected(self):
         spans = [(0, 2.45, "a"), (2.46, 4, "b")]
