@@ -80,7 +80,7 @@ def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=No
     previous_heard = False
     for index, (start, end, text, speaker, overlap, coverage, cue, heard) in enumerate(timed_words):
         suggested = False
-        if speaker is None and not overlap:
+        if speaker is None and not overlap and recover_speaker is None:
             candidates = set()
             for neighbor in (index - 1, index + 1):
                 if not 0 <= neighbor < len(timed_words):

@@ -71,6 +71,20 @@ class SortformerDraftTests(unittest.TestCase):
         self.assertEqual([(t["speakerId"], t["speakerSuggested"]) for t in draft["turns"]],
                          [("speaker-1", True), (None, False), ("speaker-2", False)])
 
+    def test_uncovered_word_does_not_inherit_neighbour_without_frame_evidence(self):
+        from app.sortformer import load_timeline
+
+        speakers, spans, overlaps, recover = load_timeline({
+            "segments": [{"start": 0, "end": 0.8, "speaker": 0}],
+            "frameScores": [0.01] * (4 * runtime_frames(4)),
+        }, 4)
+        words = [word("I", 0.65, 0.8), word("agree", 0.81, 1.0)]
+
+        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=recover)
+
+        self.assertEqual([(t["speakerId"], t["text"]) for t in draft["turns"]],
+                         [("speaker-1", "I"), (None, "agree")])
+
     def test_overlapping_tracks_are_retained_and_marked(self):
         from app.sortformer import load_timeline
 
