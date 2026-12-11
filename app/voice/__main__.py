@@ -10,6 +10,7 @@ from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        speaker_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
+from .conversion import ConvertToActor
 from .generate import TakeError, generate_takes
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
@@ -41,6 +42,12 @@ def make_parser():
                         help="Python in the ClearerVoice runtime")
     parser.add_argument("--enhance-models", type=Path, default=VOICE_HOME / "clearvoice",
                         help="where ClearerVoice keeps its checkpoints")
+    parser.add_argument("--convert-to-actor", action="store_true",
+                        help="convert every take's voice to its actor's with Seed-VC (wording stays)")
+    parser.add_argument("--seedvc-python", type=Path, default=VOICE_HOME / "seedvc-venv/bin/python",
+                        help="Python in the Seed-VC runtime")
+    parser.add_argument("--seed-vc", type=Path, default=VOICE_HOME / "seed-vc-src",
+                        help="the Seed-VC source checkout")
     return parser
 
 
@@ -57,9 +64,13 @@ def main():
         else:
             references, alternates = extract_reference_sets(args.job_dir, args.source_wav, review, count=2)
         too_little = set()
-        if args.voices == "actors" and args.source_wav:
+        # The actors' samples are used when copying them, and as the target of a conversion.
+        uses_actors = args.voices == "actors" or args.convert_to_actor
+        if uses_actors and args.source_wav:
             references, clean_seconds = join_references(args.job_dir, args.source_wav, review, references)
-            too_little = {speaker for speaker, seconds in clean_seconds.items() if seconds < MIN_ACTOR_SECONDS}
+            if args.voices == "actors":
+                too_little = {speaker for speaker, seconds in clean_seconds.items()
+                              if seconds < MIN_ACTOR_SECONDS}
         paths = validate_references(references, review, args.job_dir)
         alternate_paths = validate_references(alternates, review, args.job_dir)
         inputs = [args.review, args.adapted, args.references, args.source_wav,
@@ -84,18 +95,29 @@ def main():
             voices = {}
         if voices:
             provider.use_voices(voices)
-        if args.clean_references and args.voices == "actors":
+        if args.clean_references and uses_actors:
             references, alternates = clean_references([references, alternates], args.job_dir,
                                                       args.enhance_python, args.enhance_models,
-                                                      skip=set(voices))
+                                                      skip=set(voices) if args.voices == "actors" else ())
             validate_references(references, review, args.job_dir)
             validate_references(alternates, review, args.job_dir)
         matches_voice = None
         if classify is not None:
             matches_voice = voice_check(args.source_wav, review, classify, skip=set(voices))
-        manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
-                                  transcribe, alternate_references=alternates, voiced_speakers=set(voices),
-                                  matches_voice=matches_voice)
+        converter = None
+        if args.convert_to_actor:
+            try:
+                converter = provider = ConvertToActor(provider, args.seedvc_python, args.seed_vc,
+                                                      job_path(args.job_dir, "conversion.log"))
+            except (OSError, RuntimeError) as error:
+                print(f"Voice conversion unavailable ({error}); using the unconverted voices.")
+        try:
+            manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
+                                      transcribe, alternate_references=alternates,
+                                      voiced_speakers=set(voices), matches_voice=matches_voice)
+        finally:
+            if converter is not None:
+                converter.close()
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")

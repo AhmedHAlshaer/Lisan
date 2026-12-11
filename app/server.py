@@ -496,6 +496,8 @@ def main():
     parser.add_argument("--separator-model", type=Path)
     parser.add_argument("--clean-references", action="store_true",
                         help="remove music and noise from the actors' samples first (needs ClearerVoice)")
+    parser.add_argument("--convert-to-actor", action="store_true",
+                        help="convert every take's voice to its actor's (needs Seed-VC)")
     args = parser.parse_args()
     voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
     fallback = "chatterbox" if args.voice_provider == "omnivoice" else "omnivoice"
@@ -504,7 +506,9 @@ def main():
                              args.separator_model.absolute() if args.separator_model else None,
                              fallback_python.absolute() if fallback_python.is_file() else None, fallback,
                              args.review_dir.absolute() / "names",
-                             ("--clean-references",) if args.clean_references else ())
+                             tuple(option for option, chosen in (("--clean-references", args.clean_references),
+                                                                 ("--convert-to-actor", args.convert_to_actor))
+                                   if chosen))
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

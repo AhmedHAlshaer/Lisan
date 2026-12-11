@@ -127,6 +127,44 @@ warning, removes any partial copies and uses the uncleaned samples, so the dub
 still finishes. The app runs the voice stage offline, so download the checkpoint
 once by running the voice stage with `--clean-references` from a terminal.
 
+### Converting takes to the actor
+
+`--convert-to-actor` changes each take's voice to its actor's with Seed-VC, keeping
+the wording, timing and pronunciation the voice model gave it. Screening checks the
+converted take, and its `provider` reads, for example, `omnivoice+seed-vc`. It is
+off by default, and the server takes the same setting. A speaker without an actor
+sample is left as voiced.
+
+Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
+(`--seedvc-python`), from a Seed-VC checkout in `$voice_home/seed-vc-src`
+(`--seed-vc`), and writes its log to `conversion.log` in the job directory. If it
+doesn't start within 10 minutes, the stage uses the unconverted voices. A take that
+fails to convert stays as voiced. If one take takes longer than 2 minutes, the stage
+stops Seed-VC and every later take stays as voiced, so a stuck worker can't hold up
+the dub. Seed-VC has been tested in English only, so listen before relying on it.
+
+### Comparing the approaches by ear
+
+Copying the actor directly can carry the English accent of the sample into the
+Arabic. Speaking with a designed dialect voice and converting it to the actor may
+avoid that. To compare them on one clip, copy the job directory once per approach
+(the choice of designed voices is saved per job) and run, from the repository root:
+
+```sh
+py="$voice_home/omnivoice-venv/bin/python"
+voice() {  # voice <job copy> [settings...]
+  "$py" -B -m app.voice "$1" "$1/review.json" saudi "$1/adapted.json" \
+    --source-wav "$1/analysis.wav" --provider omnivoice "${@:2}"
+}
+voice "$job_dir-designed" --voices designed
+voice "$job_dir-direct"
+voice "$job_dir-convert" --voices designed --convert-to-actor
+```
+
+Each run lists its takes in its `voice.json`. Listen for likeness to the actor,
+accent, complete lines and each speaker keeping one voice, in each dialect, on at
+least two clips.
+
 ## Designed voices
 
 With `--voices designed` every speaker is voiced from a clean designed
