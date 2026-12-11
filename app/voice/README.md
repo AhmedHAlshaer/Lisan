@@ -111,6 +111,22 @@ voice. The retry uses the speaker's alternate reference, and such a take is neve
 kept as best effort. Speakers whose gender is unclear, designed voices and takes
 under 0.5 s are not screened.
 
+### Cleaning the actors' samples
+
+`--clean-references` removes music and noise from each copied actor's samples with
+ClearerVoice (`MossFormer2_SE_48K`) before they are used. It is off by default until
+a listening test shows it helps. The server takes the same `--clean-references`
+setting and passes it to every voice run. Designed voices are never cleaned.
+
+ClearerVoice runs in its own runtime, `$voice_home/enhance-venv` by default
+(`--enhance-python`), with its checkpoints in `$voice_home/clearvoice`
+(`--enhance-models`). Each cleaned copy is written beside its sample as
+`<name>-clean.wav` at the sample's own rate and keeps the sample's source window.
+If the runtime is missing, fails, or takes longer than 15 minutes, the stage logs a
+warning, removes any partial copies and uses the uncleaned samples, so the dub
+still finishes. The app runs the voice stage offline, so download the checkpoint
+once by running the voice stage with `--clean-references` from a terminal.
+
 ## Designed voices
 
 With `--voices designed` every speaker is voiced from a clean designed

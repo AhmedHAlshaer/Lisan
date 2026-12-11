@@ -494,6 +494,8 @@ def main():
     parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
     parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--separator-model", type=Path)
+    parser.add_argument("--clean-references", action="store_true",
+                        help="remove music and noise from the actors' samples first (needs ClearerVoice)")
     args = parser.parse_args()
     voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
     fallback = "chatterbox" if args.voice_provider == "omnivoice" else "omnivoice"
@@ -501,7 +503,8 @@ def main():
     dub_stages = LocalStages(voice_python.absolute(), args.voice_provider, args.export_python.absolute(),
                              args.separator_model.absolute() if args.separator_model else None,
                              fallback_python.absolute() if fallback_python.is_file() else None, fallback,
-                             args.review_dir.absolute() / "names")
+                             args.review_dir.absolute() / "names",
+                             ("--clean-references",) if args.clean_references else ())
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

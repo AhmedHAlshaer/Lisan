@@ -9,8 +9,9 @@ from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        speaker_genders, voice_descriptions, voices_decided)
+from .cleaning import clean_references
 from .generate import TakeError, generate_takes
-from .local import CACHE, load_gender_classifier, local_models
+from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
 from .references import MIN_ACTOR_SECONDS, extract_reference_sets, join_references
 
@@ -34,6 +35,12 @@ def make_parser():
     parser.add_argument("--voices", choices=("actors", "designed"), default="actors",
                         help="actors: copy each original actor, with a designed voice for a speaker who has "
                              "too little clean speech; designed: a clean voice of each speaker's gender")
+    parser.add_argument("--clean-references", action="store_true",
+                        help="remove music and noise from the actors' samples with ClearerVoice first")
+    parser.add_argument("--enhance-python", type=Path, default=VOICE_HOME / "enhance-venv/bin/python",
+                        help="Python in the ClearerVoice runtime")
+    parser.add_argument("--enhance-models", type=Path, default=VOICE_HOME / "clearvoice",
+                        help="where ClearerVoice keeps its checkpoints")
     return parser
 
 
@@ -77,6 +84,12 @@ def main():
             voices = {}
         if voices:
             provider.use_voices(voices)
+        if args.clean_references and args.voices == "actors":
+            references, alternates = clean_references([references, alternates], args.job_dir,
+                                                      args.enhance_python, args.enhance_models,
+                                                      skip=set(voices))
+            validate_references(references, review, args.job_dir)
+            validate_references(alternates, review, args.job_dir)
         matches_voice = None
         if classify is not None:
             matches_voice = voice_check(args.source_wav, review, classify, skip=set(voices))
