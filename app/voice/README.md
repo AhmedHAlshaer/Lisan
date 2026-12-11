@@ -91,9 +91,29 @@ its original audio in the export and is listed as kept English, as long as at
 least one line was voiced; with no voiced line at all the dub fails. A provider whose runtime is
 missing or cannot start is skipped, so a machine with only one runtime still dubs.
 
+## Actor voices
+
+By default (`--voices actors`) each speaker is voiced from a copy of the original
+actor. With `--source-wav`, a speaker with two or more calm, audible,
+non-overlapping turns gets one sample of up to 12 s of them, longest first, with
+0.25 s gaps between. One turn is often mostly silence, and a voice copied from one
+drifts. The joined sample's window names its first turn. A speaker with one calm
+turn keeps the reference above.
+
+A speaker with less than 3 s of calm, clean speech gets a designed voice instead
+(see below), when OmniVoice and the gender classifier are available. Every other
+speaker keeps their actor. The decision is saved in `designed-voices.json` like any
+designed voice, so `{}` there means every speaker copies their actor.
+
+The gender classifier also screens each take of a copied actor. A take is rejected
+as `wrong_voice` when the classifier is at least 80% sure it has the other gender's
+voice. The retry uses the speaker's alternate reference, and such a take is never
+kept as best effort. Speakers whose gender is unclear, designed voices and takes
+under 0.5 s are not screened.
+
 ## Designed voices
 
-By default (`--voices designed`) each speaker is voiced from a clean designed
+With `--voices designed` every speaker is voiced from a clean designed
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
@@ -104,8 +124,8 @@ pitch"; the speaker who talks most gets the first) and every line is spoken from
 The first voice pass of a job settles its voices once in `designed-voices.json`
 (created only if absent, never replaced; a pass that loses a race uses the winner's voices) with each pass's samples in a fresh folder under `designed-voices/`; those
 two paths are reserved. Every later pass and the fallback provider reuse that decision,
-so a speaker never changes voice mid-dub. That is why the dub server now runs
+so a speaker never changes voice mid-dub. That is why the dub server runs
 OmniVoice first: a first pass by Chatterbox, which cannot design, settles the job on
 copied actors. A speaker whose gender is unclear, a speaker beyond the nine
 descriptions per gender, a missing classifier, or a failed design keeps the copied
-actor voice. Use `--voices actors` to copy the source voices as before.
+actor voice.
