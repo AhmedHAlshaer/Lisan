@@ -10,7 +10,7 @@ from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        speaker_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
-from .conversion import ConvertToActor
+from .conversion import ConvertToActor, says_its_line
 from .generate import TakeError, generate_takes
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
@@ -33,7 +33,7 @@ def make_parser():
     parser.add_argument("--output", default="voice.json", help="manifest path relative to the job directory")
     parser.add_argument("--cache", type=Path, default=CACHE)
     parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--voices", choices=("actors", "designed"), default="actors",
+    parser.add_argument("--voices", choices=("actors", "designed"), default="designed",
                         help="actors: copy each original actor, with a designed voice for a speaker who has "
                              "too little clean speech; designed: a clean voice of each speaker's gender")
     parser.add_argument("--clean-references", action="store_true",
@@ -108,7 +108,8 @@ def main():
         if args.convert_to_actor:
             try:
                 converter = provider = ConvertToActor(provider, args.seedvc_python, args.seed_vc,
-                                                      job_path(args.job_dir, "conversion.log"))
+                                                      job_path(args.job_dir, "conversion.log"),
+                                                      keeps_words=says_its_line(transcribe))
             except (OSError, RuntimeError) as error:
                 print(f"Voice conversion unavailable ({error}); using the unconverted voices.")
         try:

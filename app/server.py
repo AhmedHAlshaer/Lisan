@@ -496,8 +496,8 @@ def main():
     parser.add_argument("--separator-model", type=Path)
     parser.add_argument("--clean-references", action="store_true",
                         help="remove music and noise from the actors' samples first (needs ClearerVoice)")
-    parser.add_argument("--convert-to-actor", action="store_true",
-                        help="convert every take's voice to its actor's (needs Seed-VC)")
+    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=True,
+                        help="convert every take's voice to its actor's; without Seed-VC the takes stay as voiced")
     parser.add_argument("--voices", choices=("actors", "designed"),
                         help="which voice speaks each line (default: the voice CLI's own)")
     args = parser.parse_args()

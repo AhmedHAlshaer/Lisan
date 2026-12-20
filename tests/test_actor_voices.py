@@ -123,10 +123,10 @@ class FallbackTests(unittest.TestCase):
         load.assert_not_called()
         self.assertEqual(json.loads((self.root / "designed-voices.json").read_text()), {})
 
-    def test_the_actors_are_the_default(self):
+    def test_designed_voices_are_the_default(self):
         args = voice_cli.make_parser().parse_args(
             [str(self.root), "review.json", "saudi", "adapted.json", "--source-wav", "dialogue.wav"])
-        self.assertEqual(args.voices, "actors")
+        self.assertEqual(args.voices, "designed")
 
 
 def take_audio(path, seconds=1.0):

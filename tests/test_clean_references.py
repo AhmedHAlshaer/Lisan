@@ -150,7 +150,7 @@ class CliTests(unittest.TestCase):
         return clean, generate.call_args.args[4]
 
     def test_asked_for_cleaning_cleans_only_the_copied_actors(self):
-        clean, used = self.run_cli("--clean-references")
+        clean, used = self.run_cli("--clean-references", "--voices", "actors")
         self.assertEqual(clean.call_args.kwargs["skip"], {"b"})
         self.assertEqual(used[0]["audioPath"], "refs/a-clean.wav")
 

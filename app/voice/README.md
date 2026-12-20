@@ -93,8 +93,9 @@ missing or cannot start is skipped, so a machine with only one runtime still dub
 
 ## Actor voices
 
-By default (`--voices actors`) each speaker is voiced from a copy of the original
-actor. With `--source-wav`, a speaker with two or more calm, audible,
+With `--voices actors` each speaker is voiced from a copy of the original
+actor. The default is `--voices designed` converted to the actor (below), which
+kept the Egyptian delivery better by ear on 2026-12-20. With `--source-wav`, a speaker with two or more calm, audible,
 non-overlapping turns gets one sample of up to 12 s of them, longest first, with
 0.25 s gaps between. One turn is often mostly silence, and a voice copied from one
 drifts. The joined sample's window names its first turn. A speaker with one calm
@@ -131,9 +132,17 @@ once by running the voice stage with `--clean-references` from a terminal.
 
 `--convert-to-actor` changes each take's voice to its actor's with Seed-VC, keeping
 the wording, timing and pronunciation the voice model gave it. Screening checks the
-converted take, and its `provider` reads, for example, `omnivoice+seed-vc`. It is
-off by default, and the server takes the same setting. A speaker without an actor
-sample is left as voiced.
+converted take, and its `provider` reads, for example, `omnivoice+seed-vc`. The voice
+CLI leaves it off unless asked; the server turns it on (`--no-convert-to-actor` turns
+it off). A speaker without an actor sample is left as voiced.
+
+Seed-VC invents sound where a take is silent, such as a burst just after the last
+word, so a converted take keeps the original's length and only sounds within 40 ms
+of the original's speech (10 ms frames within 50 dB of its loudest, with 10 ms
+fades). Seed-VC can also blur a short line, such as a one-word greeting or a name,
+past recognition. Each converted take is therefore transcribed and screened like any
+take; one that no longer says its line keeps the provider's voice, and its
+`provider` has no `+seed-vc`.
 
 Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
 (`--seedvc-python`), from a Seed-VC checkout in `$voice_home/seed-vc-src`
@@ -141,7 +150,8 @@ Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
 doesn't start within 10 minutes, the stage uses the unconverted voices. A take that
 fails to convert stays as voiced. If one take takes longer than 2 minutes, the stage
 stops Seed-VC and every later take stays as voiced, so a stuck worker can't hold up
-the dub. Seed-VC has been tested in English only, so listen before relying on it.
+the dub. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
+ear over both plain designed voices and copied actors, on two Egyptian clips.
 
 ### Comparing the approaches by ear
 
@@ -156,9 +166,9 @@ voice() {  # voice <job copy> [settings...]
   "$py" -B -m app.voice "$1" "$1/review.json" saudi "$1/adapted.json" \
     --source-wav "$1/analysis.wav" --provider omnivoice "${@:2}"
 }
-voice "$job_dir-designed" --voices designed
-voice "$job_dir-direct"
-voice "$job_dir-convert" --voices designed --convert-to-actor
+voice "$job_dir-designed"
+voice "$job_dir-direct" --voices actors
+voice "$job_dir-convert" --convert-to-actor
 ```
 
 Each run lists its takes in its `voice.json`. Listen for likeness to the actor,
@@ -167,7 +177,7 @@ least two clips.
 
 ## Designed voices
 
-With `--voices designed` every speaker is voiced from a clean designed
+With `--voices designed` (the default) every speaker is voiced from a clean designed
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is

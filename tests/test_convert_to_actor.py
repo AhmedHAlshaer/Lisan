@@ -8,9 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 from app.voice import __main__ as voice_cli
+from tools.take_selection import StopReason
 import numpy
 
-from app.voice.conversion import ConvertToActor, speech_gate
+from app.voice.conversion import ConvertToActor, says_its_line, speech_gate
 
 # A stand-in for app.voice.convert_worker: same protocol, with a way to misbehave.
 WORKER = r'''
@@ -87,6 +88,31 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(self.take(converter, "one"), 9)
         self.assertEqual(converter.name, "omnivoice+seed-vc")
         self.assertEqual(list(self.root.glob("*-actor.wav")), [])
+
+    def test_a_conversion_that_loses_the_words_keeps_the_unconverted_take(self):
+        heard = []
+
+        def keeps_words(path, line, stop):
+            heard.append((first_byte(path), line, stop))
+            return False
+        converter = self.wrap("ok", keeps_words=keeps_words)
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.take(converter, "one"), 1)
+        self.assertEqual(heard, [(9, {"speakerId": "a"}, "complete")])  # it judged the converted take
+        self.assertEqual(converter.name, "omnivoice")
+        self.assertEqual(list(self.root.glob("*-plain.wav")), [])
+
+    def test_a_conversion_that_keeps_the_words_is_kept(self):
+        converter = self.wrap("ok", keeps_words=lambda path, line, stop: True)
+        self.assertEqual(self.take(converter, "one"), 9)
+        self.assertEqual(converter.name, "omnivoice+seed-vc")
+        self.assertEqual(list(self.root.glob("*-plain.wav")), [])
+
+    def test_the_word_check_screens_the_line_as_heard(self):
+        check = says_its_line(lambda path: {"said": "أهلا يا فيصل", "blurred": "أهلا يا"}[path])
+        line = {"text": "أهلا يا فيصل"}
+        self.assertTrue(check("said", line, StopReason.COMPLETE))
+        self.assertFalse(check("blurred", line, StopReason.COMPLETE))
 
     def test_a_speaker_without_an_actor_sample_is_left_alone(self):
         converter = self.wrap("ok")
@@ -172,12 +198,13 @@ class CliTests(unittest.TestCase):
         join, wrap, _ = self.run_cli("--voices", "designed", "--convert-to-actor")
         join.assert_called_once()
         wrap.assert_called_once()
+        self.assertIsNotNone(wrap.call_args.kwargs["keeps_words"])  # every conversion is word-checked
 
     def test_the_worker_is_closed_even_when_generation_fails(self):
         class Converter:
             closed = False
 
-            def __init__(self, provider, *args):
+            def __init__(self, provider, *args, **options):
                 self.provider = provider
 
             def close(self):
@@ -189,10 +216,6 @@ class CliTests(unittest.TestCase):
         broken = mock.Mock(side_effect=RuntimeError("Seed-VC could not start"))
         _, _, printed = self.run_cli("--convert-to-actor", converter=broken)
         self.assertIn("using the unconverted voices", printed.call_args.args[0])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class SpeechGateTests(unittest.TestCase):
@@ -217,3 +240,7 @@ class SpeechGateTests(unittest.TestCase):
 
     def test_the_gate_matches_the_take_length(self):
         self.assertEqual(len(self.gate_for(0.3333, 0.1)), round(0.3333 * self.RATE) + round(0.1 * self.RATE))
+
+
+if __name__ == "__main__":
+    unittest.main()

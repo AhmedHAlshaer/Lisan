@@ -3,15 +3,19 @@
 The voice provider still chooses the wording, timing and pronunciation (for example a
 designed voice that speaks the dialect); Seed-VC then changes only the timbre to the
 actor's sample. Seed-VC runs in its own runtime, so this talks to a worker process.
-Any failure, including a worker that stops answering, keeps the unconverted take.
+Any failure, including a worker that stops answering or a converted take that no
+longer says its line, keeps the unconverted take.
 """
 
 import json
 import logging
 import queue
+import shutil
 import subprocess
 import threading
 from pathlib import Path
+
+from tools.take_selection import review_take
 
 from .cleaning import REPO, sample_rate, write_pcm16_mono
 
@@ -60,16 +64,27 @@ def write_converted_take(converted, take, rate):
     soundfile.write(str(take), samples * speech_gate(original, rate), rate, subtype="PCM_16")
 
 
+def says_its_line(transcribe):
+    """Return a check that a converted take still says its line, as screening would hear it.
+
+    Seed-VC can blur a short line (a one-word greeting, a name) past recognition; that
+    line then keeps the provider's voice instead of losing its words.
+    """
+    return lambda path, line, stop: not review_take(line["text"], transcribe(path), stop).issues
+
+
 class ConvertToActor:
     """Wrap a voice provider so every take it writes is converted to its line's actor.
 
     Screening then checks the converted take. A take whose speaker has no actor sample
-    (reference None) is left as the provider wrote it.
+    (reference None) is left as the provider wrote it. `keeps_words(path, line, stop)`, when
+    given, must accept a converted take, or the unconverted one is kept.
     """
 
     def __init__(self, provider, python, seed_vc, log_path, *, start_timeout=START_TIMEOUT,
-                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_converted_take):
+                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_converted_take, keeps_words=None):
         self.provider = provider
+        self.keeps_words = keeps_words
         self.converted = False
         self.take_timeout = take_timeout
         self.write = convert
@@ -102,13 +117,13 @@ class ConvertToActor:
         stop = self.provider.synthesize(line, reference, dialect, attempt, path, strategy=strategy)
         path = Path(path)
         self.converted = reference is not None and path.is_file() and self.running() and \
-            self.convert(path, Path(reference))
+            self.convert(path, Path(reference), line, stop)
         return stop
 
     def running(self):
         return self.worker is not None and self.worker.poll() is None
 
-    def convert(self, path, reference):
+    def convert(self, path, reference, line, stop):
         """Replace the take at `path` with its converted copy; return whether that happened."""
         converted = path.with_name(path.stem + "-actor.wav")
         try:
@@ -128,13 +143,28 @@ class ConvertToActor:
             elif "error" in answer or not converted.is_file():
                 logging.warning("Voice conversion failed for %s: %s", path.name, answer.get("error"))
             else:
-                self.write(converted, path, sample_rate(path))
-                return True
-        except Exception as error:  # A bad converted file keeps the take the provider wrote.
-            logging.warning("Voice conversion failed for %s: %s", path.name, error)
+                return self.replace_take(path, converted, line, stop)
         finally:
             converted.unlink(missing_ok=True)
         return False
+
+    def replace_take(self, path, converted, line, stop):
+        """Write the converted take over `path`, restoring the provider's take if it fails or loses words."""
+        plain = path.with_name(path.stem + "-plain.wav")
+        shutil.copyfile(path, plain)
+        try:
+            self.write(converted, path, sample_rate(path))
+            kept = self.keeps_words is None or self.keeps_words(path, line, stop)
+            if not kept:
+                logging.warning("Voice conversion lost words in %s; keeping the unconverted take.", path.name)
+        except Exception as error:  # A bad converted file keeps the take the provider wrote.
+            logging.warning("Voice conversion failed for %s: %s", path.name, error)
+            kept = False
+        if kept:
+            plain.unlink()
+        else:
+            plain.replace(path)
+        return kept
 
     def read_answers(self, stream):
         """Queue each JSON answer from the worker, skipping stray printed text."""
