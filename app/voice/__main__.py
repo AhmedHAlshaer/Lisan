@@ -12,7 +12,7 @@ from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, l
                        validate_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
 from .conversion import ConvertToActor, says_its_line
-from .generate import TakeError, generate_takes
+from .generate import TakeError, generate_takes, transcribe_once
 from .genders import classify_speakers, read_mono_pcm16
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
@@ -89,6 +89,7 @@ def main():
             provider, transcribe = local_models(args.cache, args.checkpoint, args.provider, dialect=args.dialect)
         except (ImportError, OSError, RuntimeError, ValueError):
             parser.exit(1, "Could not load the local voice model and speech recognizer. Check the voice runtime and model cache.\n")
+        transcribe = transcribe_once(transcribe)  # a converted take is checked, then screened
         genders = saved_genders(args.speaker_genders, review)
         classify = None
         if args.voices == "actors" and args.source_wav is not None and genders != {}:

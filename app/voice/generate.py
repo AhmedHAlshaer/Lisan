@@ -1,5 +1,6 @@
 """Screen local generation attempts before publishing any accepted audio."""
 
+import hashlib
 import re
 import shutil
 import wave
@@ -89,6 +90,24 @@ def decoded_pcm(path):
 def decoded_duration(path):
     count, rate = decoded_pcm(path)
     return count / rate
+
+
+def transcribe_once(transcribe):
+    """Return `transcribe`, remembering each take's transcript by the audio it holds.
+
+    A converted take is heard by the conversion's word check and then by screening; both
+    share one recognition. A take replaced with other audio, such as a conversion that
+    lost words restoring the provider's take, holds other bytes and is heard again.
+    """
+    heard = {}
+
+    def transcribed(path):
+        audio = hashlib.sha256(Path(path).read_bytes()).digest()
+        if audio not in heard:
+            heard[audio] = transcribe(path)
+        return heard[audio]
+
+    return transcribed
 
 
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,

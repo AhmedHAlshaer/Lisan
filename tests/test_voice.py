@@ -6,7 +6,7 @@ import unittest
 import wave
 from pathlib import Path
 
-from app.voice.generate import Strategy, generate_takes
+from app.voice.generate import Strategy, generate_takes, transcribe_once
 from unittest import mock
 
 from app.voice import local
@@ -99,6 +99,28 @@ def inputs():
         {"speakerId": "b", "start": 3, "end": 4, "audioPath": "b.wav"},
     ]
     return review, adapted, refs
+
+
+class TranscribeOnceTests(unittest.TestCase):
+    def test_a_take_is_heard_once_until_its_audio_is_replaced(self):
+        heard = []
+
+        def transcribe(path):
+            heard.append(Path(path).read_bytes())
+            return f"take {len(heard)}"
+        transcribed = transcribe_once(transcribe)
+        with tempfile.TemporaryDirectory() as temporary:
+            take = Path(temporary) / "take.wav"
+            audio(take)
+            self.assertEqual([transcribed(take), transcribed(take)], ["take 1", "take 1"])
+            self.assertEqual(len(heard), 1)
+            replacement = Path(temporary) / "plain.wav"
+            with wave.open(str(replacement), "wb") as stream:
+                stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                stream.writeframes(struct.pack("<hh", -200, 200) * 2000)
+            replacement.replace(take)  # as a conversion that lost words restores the plain take
+            self.assertEqual(transcribed(take), "take 2")
+            self.assertEqual(len(heard), 2, "replaced audio is heard again")
 
 
 class VoiceStageTests(unittest.TestCase):
