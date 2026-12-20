@@ -284,6 +284,27 @@ class GenderPipelineTest(unittest.TestCase):
             self.assertIn("Stop after voice design", errors.getvalue())
         return provider, json.loads((self.job_dir / "designed-voices.json").read_text())
 
+    def test_copied_actors_without_saved_genders_classify_the_source_once(self):
+        args = ["app.voice", str(self.job_dir), str(self.job_dir / "review.json"), "egyptian",
+                str(self.job_dir / "adapted.json"), "--source-wav", str(self.wav), "--voices", "actors"]
+        adapted = adapt(self.review, "egyptian", lambda _d, _c, targets: draft(targets))
+        write_manifest(self.job_dir / "adapted.json", adapted, self.review, "egyptian")
+        heard = []
+
+        def classify(samples, rate):
+            heard.append(len(samples))
+            return {"male": 0.9, "female": 0.1}
+
+        with patch("sys.argv", args), patch.object(voice_cli, "local_models", return_value=(FakeProvider(), None)), \
+                patch.object(voice_cli, "load_gender_classifier", return_value=classify), \
+                patch.object(voice_cli, "generate_takes", side_effect=ValueError("Stop before takes.")) as takes, \
+                redirect_stdout(StringIO()), patch("sys.stderr", new_callable=StringIO):
+            with self.assertRaises(SystemExit):
+                voice_cli.main()
+        # Both speakers have too little speech to copy, so both are designed and both checked.
+        self.assertEqual(len(heard), len(self.review["turns"]), "one gender pass over the source turns")
+        self.assertIsNotNone(takes.call_args.kwargs["matches_voice"])
+
     def test_voice_cli_designs_from_saved_genders_without_loading_classifier(self):
         provider, voices = self.design_from_saved_genders(GENDERS)
         self.assertEqual({speaker: voice["gender"] for speaker, voice in voices.items()}, GENDERS)

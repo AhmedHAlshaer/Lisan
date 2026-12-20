@@ -140,6 +140,7 @@ class CliTests(unittest.TestCase):
                 mock.patch.object(voice_cli, "load_gender_classifier", return_value=None), \
                 mock.patch.object(voice_cli, "designed_voices", return_value={"b": "voice"}), \
                 mock.patch.object(voice_cli, "clean_references", return_value=[cleaned, []]) as clean, \
+                mock.patch.object(voice_cli, "ConvertToActor", side_effect=OSError("no Seed-VC here")), \
                 mock.patch.object(voice_cli, "generate_takes",
                                   return_value={"takes": [], "failures": []}) as generate, \
                 mock.patch.object(voice_cli, "write_manifest"), \
@@ -158,6 +159,14 @@ class CliTests(unittest.TestCase):
         clean, used = self.run_cli()
         clean.assert_not_called()
         self.assertEqual(used[0]["audioPath"], "refs/a.wav")
+
+    def test_every_actor_sample_a_conversion_targets_is_cleaned(self):
+        for voices in ("actors", "designed"):
+            with self.subTest(voices=voices):
+                clean, used = self.run_cli("--clean-references", "--voices", voices, "--convert-to-actor")
+                self.assertEqual(set(clean.call_args.kwargs["skip"]), set(),
+                                 "a designed voice still converts to its actor's sample")
+                self.assertEqual(used[0]["audioPath"], "refs/a-clean.wav")
 
     def test_designed_voices_are_not_cleaned(self):
         clean, _ = self.run_cli("--clean-references", "--voices", "designed")

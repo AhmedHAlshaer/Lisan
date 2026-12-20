@@ -181,7 +181,7 @@ class ConversionTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def run_cli(self, *extra, converter=None):
+    def run_cli(self, *extra, converter=None, transcribe=None):
         refs = [{"speakerId": "a", "start": 0.0, "end": 1.0, "audioPath": "refs/a.wav"}]
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(voice_cli, "read_json", return_value={"turns": []}), \
@@ -189,16 +189,17 @@ class CliTests(unittest.TestCase):
                 mock.patch.object(voice_cli, "extract_reference_sets", return_value=(refs, [])), \
                 mock.patch.object(voice_cli, "join_references", return_value=(refs, {"a": 9.0})) as join, \
                 mock.patch.object(voice_cli, "validate_references", return_value={}), \
-                mock.patch.object(voice_cli, "local_models", return_value=(Provider(), None)), \
+                mock.patch.object(voice_cli, "local_models", return_value=(Provider(), transcribe)), \
                 mock.patch.object(voice_cli, "load_gender_classifier", return_value=None), \
                 mock.patch.object(voice_cli, "designed_voices", return_value={"a": "voice"}), \
                 mock.patch.object(voice_cli, "ConvertToActor", converter or mock.DEFAULT) as wrap, \
-                mock.patch.object(voice_cli, "generate_takes", side_effect=RuntimeError("generation")), \
+                mock.patch.object(voice_cli, "generate_takes", side_effect=RuntimeError("generation")) as takes, \
                 mock.patch.object(sys, "argv", ["voice", tmp, "review.json", "saudi", "adapted.json",
                                                 "--source-wav", "source.wav", *extra]), \
                 mock.patch("builtins.print") as printed:
             with self.assertRaises(RuntimeError):
                 voice_cli.main()
+        self.screened_with = takes.call_args.args[6]
         return join, wrap, printed
 
     def test_conversion_is_off_unless_asked(self):
@@ -210,6 +211,21 @@ class CliTests(unittest.TestCase):
         join.assert_called_once()
         wrap.assert_called_once()
         self.assertIsNotNone(wrap.call_args.kwargs["keeps_words"])  # every conversion is word-checked
+
+    def test_a_converted_take_is_heard_once_by_the_word_check_and_screening(self):
+        heard = []
+
+        def transcribe(path):
+            heard.append(path)
+            return "أهلا يا فيصل"
+        _, wrap, _ = self.run_cli("--convert-to-actor", transcribe=transcribe)
+        with tempfile.TemporaryDirectory() as tmp:
+            take = Path(tmp) / "take.wav"
+            write_wav(take, 9)
+            self.assertTrue(wrap.call_args.kwargs["keeps_words"](take, {"text": "أهلا يا فيصل"},
+                                                                 StopReason.COMPLETE))
+            self.assertEqual(self.screened_with(take), "أهلا يا فيصل")
+        self.assertEqual(len(heard), 1, "the converted take was transcribed twice")
 
     def test_the_worker_is_closed_even_when_generation_fails(self):
         class Converter:
