@@ -107,11 +107,19 @@ def _is_spoken_name(name, text):
     return NAME_PATTERN.fullmatch(name) is not None and name not in _NOT_NAMES and appears(name, text)
 
 
+def _without_address(name):
+    """Strip leading forms of address a model may include ("Miss Safran" -> "Safran", "Sir" -> "")."""
+    words = name.split()
+    while words and words[0].rstrip(".") in _NOT_NAMES:
+        words.pop(0)
+    return " ".join(words)
+
+
 def _spoken_spellings(name, spellings, text):
     """The model's other spellings of `name` that are spoken as names and start with its sound."""
     if not isinstance(spellings, list):
         return []
-    words = dict.fromkeys(word for word in spellings if isinstance(word, str))
+    words = dict.fromkeys(_without_address(word) for word in spellings if isinstance(word, str))
     return [word for word in words if word != name and _is_spoken_name(word, text)
             and first_sound(word) == first_sound(name)]
 
@@ -130,7 +138,8 @@ def valid_names(candidates, review):
         if not isinstance(row, dict):
             continue
         name, gender = row.get("name"), row.get("gender")
-        if not isinstance(name, str) or name in seen or not _is_spoken_name(name, text):
+        name = _without_address(name) if isinstance(name, str) else None
+        if name is None or name in seen or not _is_spoken_name(name, text):
             continue
         seen.add(name)
         found.append({"name": name, "gender": "female" if gender == "female" else "male",

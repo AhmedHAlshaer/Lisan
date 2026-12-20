@@ -119,6 +119,22 @@ class NameSpellingTests(unittest.TestCase):
                           f"Hurry up, {names['Harry']}."])
         self.assertEqual(set(required_names(source, names)), {"turn-1", "turn-6"})
 
+    def test_a_form_of_address_the_model_puts_in_a_name_or_spelling_is_stripped(self):
+        source = review("It's always a pleasure to serve you, Miss Safran. Saffron.", "Thank you, sir.",
+                        "Hi Pepper.")
+        # The real qwen3.5:4b answer for Pepper & Carrot at 81a607c (PR #126 Mac check).
+        answer = [{"name": "Sir", "gender": "male", "spellings": ["sir"]},
+                  {"name": "Miss Safran", "gender": "female", "spellings": ["Miss Safran", "Saffron"]},
+                  {"name": "Pepper", "gender": "female", "spellings": ["Pepper"]}]
+        names, shown = names_from_model(source, answer)
+        arabic = names["Safran"]
+        self.assertEqual(names, {"Safran": arabic, "Saffron": arabic, "Pepper": names["Pepper"]})
+        self.assertEqual(set(shown), {"Safran", "Pepper"})
+        self.assertEqual(texts(source, names)[0], f"It's always a pleasure to serve you, Miss {arabic}. {arabic}.")
+        self.assertEqual(valid_names([person("Tom", "male", "Mr. Tom", "Mister", "Dr Tommy")],
+                                     review("Tommy? Tom.")),
+                         [{"name": "Tom", "gender": "male", "spellings": ["Tommy"]}])
+
     def test_what_the_spelling_checks_guard_and_what_they_trust_the_model_for(self):
         source = review("Hi Frank.", "Frankly, I disagree.", "Hank? Mister Frank, frankly.")
         names, _ = names_from_model(source, [person("Frank", "male", "Fred", "frankly", "Mister", "Hank",
@@ -146,7 +162,8 @@ class NameSpellingTests(unittest.TestCase):
         self.assertEqual(required_names(source, names),
                          {"turn-1": [arabic], "turn-2": [arabic, pepper], "turn-3": [arabic]})
 
-    def test_a_name_heard_as_two_words_gets_one_arabic_name(self):
+    def test_a_name_heard_as_two_words_gets_one_arabic_name_when_the_model_groups_it(self):
+        # Proves the validation path for #128's line shape; the 4B model does not group these yet.
         source = review("Maria, Mariaevna, I just can't get it. We aren't that rich.", "Tom, Tim, come here.")
         names, _ = names_from_model(source, [person("Maria", "female", "Mariaevna"), person("Tom"),
                                              person("Tim")])
