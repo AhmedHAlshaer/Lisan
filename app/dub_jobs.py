@@ -1,5 +1,6 @@
 """Run and track local dub stages for an immutable approved transcript."""
 
+import hashlib
 import json
 import logging
 import math
@@ -22,6 +23,7 @@ from app.dialect.names import (ask_model_for_names, choose_names, english_text_h
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
+from app.voice.designed import validate_genders
 
 
 MIN_VOICE_SECONDS = 0.3
@@ -72,15 +74,64 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
+    # Keep one decision for this server session even if the disk cache cannot be written.
+    unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    def adapt(self, review, dialect):
+    def adapt(self, review, dialect, *, wav=None):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
+        genders = self.find_genders(wav, review) if wav is not None else None
         names = self.names(review)
-        if not names:
-            return adapt_with_fallback(review, dialect, translators, log=logging.info)
         # Translate from English that already carries the Arabic names; identity is unchanged.
-        return adapt_with_fallback(with_arabic_names(review, names), dialect, translators,
-                                   log=logging.info, required=required_names(review, names))
+        required = required_names(review, names) if names else None
+        if names:
+            review = with_arabic_names(review, names)
+        return adapt_with_fallback(review, dialect, translators, log=logging.info,
+                                   required=required, genders=genders)
+
+    def genders_path(self, wav, review):
+        # Text edits, name substitutions and dialect choices cannot change an audio vote.
+        # Retime or reassign a speaker and the old votes no longer apply.
+        cues = [(turn["speakerId"], turn["start"], turn["end"], turn["overlap"]) for turn in review["turns"]]
+        digest = hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+        root = self.names_dir.parent if self.names_dir is not None else wav.parent
+        return root / "speaker-genders" / f"{review['sourceId']}-{digest}.json"
+
+    def saved_genders(self, path, review):
+        if path in self.unsaved_genders:
+            return self.unsaved_genders[path]
+        try:
+            return validate_genders(read_json(path), review)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as error:
+            logging.warning("Could not read the transcript's saved speaker genders: %s", error)
+            return None
+
+    def find_genders(self, wav, review):
+        path = self.genders_path(wav, review)
+        genders = self.saved_genders(path, review)
+        if genders is not None:  # an empty result is a decision, not a cache miss
+            return genders
+        try:
+            with TemporaryDirectory(prefix="speaker-genders-") as work:
+                transcript = Path(work) / "review.json"
+                save_review(transcript, review)
+                result = self.run(self.voice_python, "voice.genders", wav, transcript, timeout=900)
+            genders = validate_genders(json.loads(result), review)
+        except (OSError, ValueError) as error:
+            logging.warning("Speaker genders could not be found; translating without them: %s", error)
+            genders = {}
+        else:
+            unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
+            if unknown:
+                logging.warning("No clear gender vote for %d reviewed speaker(s); omitting their genders.",
+                                len(unknown))
+        try:
+            save_review(path, genders)
+        except OSError as error:
+            logging.warning("Could not save speaker genders to disk: %s", error)
+            self.unsaved_genders[path] = genders
+        return genders
 
     def names(self, review):
         """Return {English name: Arabic name}, finding names once per transcript text."""
@@ -214,9 +265,15 @@ class LocalStages:
         with TemporaryDirectory(prefix="screening-", dir=job) as work:
             adaptation = Path(work) / "adapted.json"
             output = Path(work) / "voice.json"
+            gender_input = Path(work) / "speaker-genders.json"
+            genders = self.saved_genders(self.genders_path(wav, review), review)
+            if genders is None:
+                logging.warning("No saved speaker genders for this dub; copying actors where needed.")
+            save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
             self.run(python, "voice", job, job / "review.json", dialect, adaptation,
                      "--source-wav", wav, "--provider", provider,
+                     "--speaker-genders", gender_input,
                      "--output", str(output.relative_to(job)), *self.voice_options, timeout=3600)
             return manifest.read_manifest(output, review, dialect, pending, job)
 
@@ -416,9 +473,10 @@ class DubJobs:
         next_stage, error, video = "failed", None, None
         published = job.video
         review, dialect = job.review, job.dialect
+        wav = job.upload / "analysis.wav"
         try:
             if stage == "adapting":
-                adapted = validate_manifest(self.stages.adapt(review, dialect), review, dialect)
+                adapted = validate_manifest(self.stages.adapt(review, dialect, wav=wav), review, dialect)
                 with self.lock:
                     job.adapted = adapted
                     job.lost_names = [line["start"] for line in adapted["lines"] if "missing_name" in line["issues"]]
@@ -428,8 +486,7 @@ class DubJobs:
                     job.stage = "voice"
             if not self.current(job):
                 raise ValueError("The transcript changed. Approve it again before generating voices.")
-            voice = self.stages.voice(job.directory, job.upload / "analysis.wav",
-                                      review, dialect, job.adapted, invalidated=job.invalidated)
+            voice = self.stages.voice(job.directory, wav, review, dialect, job.adapted, invalidated=job.invalidated)
             job.invalidated.clear()
             accepted = {take["turnId"] for take in voice["takes"]}
             failures = {row["turnId"]: row for row in voice["failures"]}

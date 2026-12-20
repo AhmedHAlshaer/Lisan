@@ -51,7 +51,7 @@ class FixtureStages:
             self.release_voice.set()
             self.release_export.set()
 
-    def adapt(self, review, dialect):
+    def adapt(self, review, dialect, *, wav=None):
         self.calls.append(("adapt", dialect, review["turns"][0]["text"]))
         self.adapting.set()
         if not self.release.wait(5):
@@ -406,7 +406,7 @@ class KeptOriginalTest(unittest.TestCase):
 
 
 class LostNameStages(KeptOriginalStages):
-    def adapt(self, review, dialect):
+    def adapt(self, review, dialect, *, wav=None):
         return {**source_identity(review, dialect), "lines": [
             {**line_identity(turn), "text": "يلا", "issues": ["missing_name"]} for turn in review["turns"]]}
 

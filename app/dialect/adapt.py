@@ -9,6 +9,38 @@ from .names import says_name
 from .manifest import line_identity, source_identity, validate_manifest
 
 
+# A longer pause breaks the exchange; don't infer an addressee across that break.
+EXCHANGE_PAUSE_SECONDS = 3
+
+
+def exchanges(turns):
+    start = 0
+    for index in range(1, len(turns)):
+        if turns[index]["start"] - turns[index - 1]["end"] > EXCHANGE_PAUSE_SECONDS:
+            yield turns[start:index]
+            start = index
+    yield turns[start:]
+
+
+def translation_context(turns, genders):
+    for exchange in exchanges(turns):
+        # Consecutive cues from one speaker are part of the same leg of the exchange.
+        speakers = {turn["speakerId"] for turn in exchange}
+        listeners = {}
+        if len(speakers) == 2 and speakers <= genders.keys():
+            first, second = speakers
+            listeners = {first: genders[second], second: genders[first]}
+        for turn in exchange:
+            speaker = turn["speakerId"]
+            line = {"id": turn["id"], "speakerId": speaker, "text": turn["text"],
+                    "seconds": round(turn["end"] - turn["start"], 2), "characterBudget": character_budget(turn)}
+            if speaker in genders:
+                line["speakerGender"] = genders[speaker]
+            if speaker in listeners:
+                line["listenerGender"] = listeners[speaker]
+            yield line
+
+
 def character_budget(turn):
     # First-pass estimate. Generated speech duration is checked later.
     return max(8, ceil((turn["end"] - turn["start"]) * 15))
@@ -45,7 +77,7 @@ def mechanical_failure(text):
     return repeated_run(text, 4) or not any(char.isalpha() and name(char, "").startswith("ARABIC ") for char in text)
 
 
-def adapt(review, dialect, translator, *, previous=None, retry=None):
+def adapt(review, dialect, translator, *, previous=None, retry=None, genders=None):
     identity = source_identity(review, dialect)
     turns = review["turns"]
     base_lines = [line_identity(turn) for turn in turns]
@@ -60,11 +92,7 @@ def adapt(review, dialect, translator, *, previous=None, retry=None):
     if not targets or targets.difference(ids):
         raise ValueError("Choose known turn IDs to adapt.")
 
-    context = [
-        {"id": turn["id"], "speakerId": turn["speakerId"], "text": turn["text"],
-         "seconds": round(turn["end"] - turn["start"], 2), "characterBudget": character_budget(turn)}
-        for turn in turns
-    ]
+    context = list(translation_context(turns, genders or {}))
     results = translator(dialect, context, [turn_id for turn_id in ids if turn_id in targets])
     lines = []
     for index, (identity_line, turn) in enumerate(zip(base_lines, turns)):
@@ -107,7 +135,7 @@ def missing_names(line, required):
     return bool(wanted) and isinstance(line["text"], str) and not all(says_name(line["text"], name) for name in wanted)
 
 
-def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None, required=None):
+def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None, required=None, genders=None):
     """Adapt with the first model, then retry only unusable lines with each next model.
 
     `translators` is an ordered list of (name, translator). A model that cannot run is
@@ -127,8 +155,8 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
         if manifest is not None and not flagged:
             break
         try:
-            candidate = (adapt(review, dialect, translator) if manifest is None
-                         else adapt(review, dialect, translator, previous=manifest, retry=flagged))
+            candidate = adapt(review, dialect, translator, previous=manifest,
+                              retry=flagged if manifest is not None else None, genders=genders)
         except Exception as error:  # noqa: BLE001 - a model runtime may fail in many ways; try the next
             log(f"Translation model {name} was skipped: {error}")
             failure = error

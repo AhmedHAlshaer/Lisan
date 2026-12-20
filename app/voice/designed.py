@@ -31,6 +31,14 @@ VOICES_FILE = "designed-voices.json"
 VOICES_DIR = "designed-voices"
 
 
+def validate_genders(genders, review):
+    speakers = {turn["speakerId"] for turn in review["turns"]}
+    if (not isinstance(genders, dict) or not genders.keys() <= speakers
+            or any(gender not in ("male", "female") for gender in genders.values())):
+        raise ValueError("Invalid speaker genders for this transcript.")
+    return genders
+
+
 def speaker_genders(signal, rate, turns, classify):
     """Return {speakerId: "male" | "female"} from duration-weighted votes over each speaker's turns.
 

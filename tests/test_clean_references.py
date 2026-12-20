@@ -120,7 +120,7 @@ class SettingTests(unittest.TestCase):
                 mock.patch.object(LocalStages, "run", side_effect=RuntimeError("stop")) as run, \
                 mock.patch("app.dub_jobs.write_manifest"):
             with self.assertRaises(RuntimeError):
-                stages.screen(Path(tmp), Path(tmp) / "source.wav", {"turns": []}, "saudi",
+                stages.screen(Path(tmp), Path(tmp) / "source.wav", {"sourceId": "a" * 64, "turns": []}, "saudi",
                               {"lines": []}, set(), Path(sys.executable), "omnivoice")
         self.assertEqual(run.call_args.args[-1], "--clean-references")
 
