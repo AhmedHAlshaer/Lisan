@@ -23,10 +23,12 @@ ONSET_TOLERANCE = 0.12  # onset error allowed either way (about three frames at 
 END_EARLY_TOLERANCE = 0.30  # stopping early is less noticeable than running late
 END_LATE_TOLERANCE = 0.12
 PAUSE_TOLERANCE = 0.25  # matched pause error allowed either way
-# The English edges are trusted only when the loudest frame stands this far above the
-# quiet frames (this percentile of the line's frame powers); otherwise the stem is noise.
-MIN_CONTRAST_DB = 15.0
+# The English edges are trusted only when the quiet frames (this percentile of the line's
+# frame powers: noise, bleed) sit below the speech range with this margin to spare, so no
+# noise frame can pass for speech; otherwise the stem is too noisy to measure.
 NOISE_FLOOR_PERCENTILE = 10
+NOISE_MARGIN_DB = 6.0
+MIN_CONTRAST_DB = SPEECH_RANGE_DB + NOISE_MARGIN_DB
 
 NO_STEM = "no dialogue stem"
 OVERLAPS = "the line overlaps other speech"
@@ -34,6 +36,7 @@ TOO_NOISY = "the dialogue stem is too noisy to find speech edges"
 NO_EDGES = "the English speech runs past the cue edges"
 SHORT_STEM = "the dialogue stem ends before the line"
 NO_ENGLISH = "the dialogue stem is silent in the line"
+SHORT_CUE = "the cue is shorter than one detector frame"
 SILENT_TAKE = "the take has no speech"
 
 Audio = namedtuple("Audio", "samples rate")
@@ -70,8 +73,8 @@ def settings():
         "pauseSeconds": PAUSE_SECONDS, "strayPauseSeconds": STRAY_PAUSE_SECONDS,
         "onsetTolerance": ONSET_TOLERANCE, "endEarlyTolerance": END_EARLY_TOLERANCE,
         "endLateTolerance": END_LATE_TOLERANCE, "pauseTolerance": PAUSE_TOLERANCE,
-        "minContrastDb": MIN_CONTRAST_DB, "noiseFloorPercentile": NOISE_FLOOR_PERCENTILE,
-        "timeSlackSeconds": TIME_SLACK_SECONDS,
+        "noiseFloorPercentile": NOISE_FLOOR_PERCENTILE, "noiseMarginDb": NOISE_MARGIN_DB,
+        "minContrastDb": MIN_CONTRAST_DB, "timeSlackSeconds": TIME_SLACK_SECONDS,
     }
 
 
@@ -87,13 +90,20 @@ def runs_from_power(power, rate):
 
 
 def english_runs(stem, start, end):
-    """English speech runs inside the cue [start, end], in seconds from `start`; raise Abstain if unclear."""
+    """English speech runs inside the cue [start, end], in seconds from `start`; raise Abstain if unclear.
+
+    Only whole frames count: a zero-padded stub at the cue end could hide speech running past it.
+    """
     import numpy
 
     begin, finish = round(start * stem.rate), round(end * stem.rate)
+    if begin < 0:
+        raise ValueError(f"A cue cannot start before the source timeline ({start} s).")
     if finish > len(stem.samples):
         raise Abstain(SHORT_STEM)
-    power = frame_power(stem.samples[begin:finish], stem.rate, FRAME_SECONDS)
+    power = frame_power(stem.samples[begin:finish], stem.rate, FRAME_SECONDS, whole_frames_only=True)
+    if len(power) == 0:
+        raise Abstain(SHORT_CUE)
     if power.max() <= 0:
         raise Abstain(NO_ENGLISH)
     if power.max() < numpy.percentile(power, NOISE_FLOOR_PERCENTILE) * 10 ** (MIN_CONTRAST_DB / 10):

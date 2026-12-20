@@ -113,6 +113,45 @@ class MeasureTurnTests(unittest.TestCase):
         self.assertEqual(measure.measure_turn(self.CUE, [self.CUE], take, silent), {"abstain": measure.NO_ENGLISH})
         self.assertEqual(measure.measure_turn(self.CUE, [self.CUE], take, short), {"abstain": measure.SHORT_STEM})
 
+    def test_steady_noise_near_the_detection_range_abstains(self):
+        # Review of 70c271c (R3): noise ~30.5 dB under the peak frame gave edges 300-640 ms off.
+        take, wrong = self.take_with_line(0.3), []
+        for seed in range(50):
+            rng = numpy.random.default_rng(seed)
+            clean = self.stem_with_line().samples
+            stem = audio(clean + 0.4 * 10 ** (-33.5 / 20) * rng.standard_normal(len(clean)), STEM_RATE)
+            result = measure.measure_turn(self.CUE, [self.CUE], take, stem)
+            if result != {"abstain": measure.TOO_NOISY}:
+                wrong.append((seed, result.get("onsetError"), result.get("endError")))
+        self.assertEqual(wrong, [])
+
+    def test_bleed_quiet_only_at_the_cue_edges_abstains(self):
+        # Review of 70c271c (R3): music bleed 22 dB under the speech, quiet in the cue's first
+        # and last 50 ms, was reported as English speech from 0.05 s to 2.45 s.
+        rng = numpy.random.default_rng(22)
+        span = self.CUE["end"] - self.CUE["start"] - 0.1
+        bleed = 0.4 / numpy.sqrt(2) * 10 ** (-22 / 20) * rng.standard_normal(round(span * STEM_RATE))
+        stem = audio(self.stem_with_line().samples + place(6.0, STEM_RATE, (self.CUE["start"] + 0.05, bleed)),
+                     STEM_RATE)
+        result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
+        self.assertEqual(result, {"abstain": measure.TOO_NOISY})
+
+    def test_a_cue_shorter_than_one_frame_abstains(self):
+        # Review of 70c271c (R4): an empty cue window raised ValueError instead of abstaining.
+        take, stem = self.take_with_line(0.3), self.stem_with_line()
+        for cue in (turn("turn-1", 2.0, 2.00002), turn("turn-1", 2.0, 2.005)):
+            with self.subTest(end=cue["end"]):
+                self.assertEqual(measure.measure_turn(cue, [cue], take, stem), {"abstain": measure.SHORT_CUE})
+
+    def test_english_past_the_cue_end_is_seen_in_a_partial_last_frame(self):
+        # Review of 70c271c (R5): the zero-padded last 0.2 ms of the cue hid English running past its end.
+        cue = turn("turn-1", 2.0, 3.7002)
+        tail = place(0.75, STEM_RATE, (0.0, 0.4 * 10 ** (-15 / 20) * numpy.sin(
+            2 * numpy.pi * 180 * numpy.arange(round(0.75 * STEM_RATE)) / STEM_RATE)))
+        stem = audio(place(6.0, STEM_RATE, (2.3, phrase(STEM_RATE, 1.0)), (3.28, tail)), STEM_RATE)
+        result = measure.measure_turn(cue, [cue], self.take_with_line(0.3), stem)
+        self.assertEqual(result, {"abstain": measure.NO_EDGES})
+
     def test_english_cut_off_by_the_cue_edge_abstains(self):
         stem = self.stem_with_line(speech_start=-0.1)
         result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
