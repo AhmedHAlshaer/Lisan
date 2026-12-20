@@ -104,9 +104,10 @@ def main():
         if voices:
             provider.use_voices(voices)
         if args.clean_references and uses_actors:
+            # A designed voice needs no actor sample, unless conversion turns it into its actor.
             references, alternates = clean_references([references, alternates], args.job_dir,
                                                       args.enhance_python, args.enhance_models,
-                                                      skip=set(voices) if args.voices == "actors" else ())
+                                                      skip=() if args.convert_to_actor else set(voices))
             validate_references(references, review, args.job_dir)
             validate_references(alternates, review, args.job_dir)
         matches_voice = None
