@@ -5,6 +5,22 @@ range of the loudest frame's. Callers choose the frame length and range, so each
 own settings while the detection itself lives here once.
 """
 
+# Detected times are frame counts times a float frame length, so a gap of exactly 12 frames
+# can come out as 0.12000000000000001 s. Every comparison of detected times against a
+# threshold goes through `reaches` or `excess`, which allow this much slack: half a
+# millisecond, the resolution timing reports are written at, and far below one frame.
+TIME_SLACK_SECONDS = 0.0005
+
+
+def reaches(seconds, threshold):
+    """Whether `seconds` is at least `threshold`, allowing float slack."""
+    return seconds >= threshold - TIME_SLACK_SECONDS
+
+
+def excess(seconds, limit):
+    """How far `seconds` goes past `limit`, or exactly 0 when it is within it (allowing float slack)."""
+    return seconds - limit if seconds > limit + TIME_SLACK_SECONDS else 0.0
+
 
 def frame_length(rate, frame_seconds):
     """Samples per frame at `rate`, at least one."""
@@ -48,7 +64,7 @@ def speech_runs(active, frame_seconds, merge_gap_seconds):
         if speaking and start is None:
             start = index
         elif not speaking and start is not None:
-            if runs and (start - runs[-1][1]) * frame_seconds < merge_gap_seconds:
+            if runs and not reaches((start - runs[-1][1]) * frame_seconds, merge_gap_seconds):
                 runs[-1] = (runs[-1][0], index)
             else:
                 runs.append((start, index))

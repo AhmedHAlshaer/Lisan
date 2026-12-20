@@ -157,6 +157,35 @@ class CompareRunsTests(unittest.TestCase):
         self.assertFalse(far["inSync"])
         self.assertAlmostEqual(far["cost"], 0.15)
 
+    def test_exact_tolerances_and_thresholds_hold_at_every_frame(self):
+        # Review of 70c271c (R2): detector times are frame multiples, and float drift put lines at
+        # exactly +-0.12 s onset, +0.12/-0.30 s end or 0.25 s pause error out of sync, and missed
+        # pauses of exactly 0.25 s and stray pauses of exactly 0.35 s.
+        frame = frame_length(STEM_RATE, measure.FRAME_SECONDS) / STEM_RATE
+
+        def runs(*pairs, start):
+            return [((start + begin) * frame, (start + end) * frame) for begin, end in pairs]
+
+        failures = []
+        for i in range(12, 500):
+            english = runs((0, 150), start=i)
+            cases = {
+                "onset +0.12": (english, runs((12, 150), start=i), True, 0, 0),
+                "onset -0.12": (english, runs((-12, 150), start=i), True, 0, 0),
+                "end +0.12": (english, runs((0, 162), start=i), True, 0, 0),
+                "end -0.30": (english, runs((0, 120), start=i), True, 0, 0),
+                "pause 0.25": (runs((0, 50), (75, 150), start=i), runs((0, 50), (75, 150), start=i), True, 1, 0),
+                "pause error 0.25": (runs((0, 50), (75, 150), start=i), runs((0, 50), (100, 150), start=i),
+                                     True, 1, 0),
+                "stray 0.35": (english, runs((0, 40), (75, 150), start=i), False, 1, 1),
+            }
+            for name, (theirs, ours, in_sync, pauses, stray) in cases.items():
+                result = measure.compare_runs(theirs, ours)
+                found = (result["inSync"], result["arabic"]["pauses"], len(result["strayPauses"]))
+                if found != (in_sync, pauses, stray):
+                    failures.append((name, i))
+        self.assertEqual(failures, [])
+
     def test_gaps_shorter_than_a_pause_are_not_pauses(self):
         result = measure.compare_runs([(0.3, 1.0), (1.2, 2.0)], [(0.3, 2.0)])
         self.assertTrue(result["pausesMatched"])

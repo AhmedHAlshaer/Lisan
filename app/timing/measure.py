@@ -8,7 +8,8 @@ the cue start. A line that cannot be measured fairly abstains with a reason.
 
 from collections import namedtuple
 
-from app.audio.activity import active_frames, frame_length, frame_power, speech_runs
+from app.audio.activity import (TIME_SLACK_SECONDS, active_frames, excess, frame_length, frame_power, reaches,
+                                speech_runs)
 from app.voice.manifest import overlaps_other_speech
 
 # All timing constants, global for every line of every video (owner decisions 2026-12-20).
@@ -70,6 +71,7 @@ def settings():
         "onsetTolerance": ONSET_TOLERANCE, "endEarlyTolerance": END_EARLY_TOLERANCE,
         "endLateTolerance": END_LATE_TOLERANCE, "pauseTolerance": PAUSE_TOLERANCE,
         "minContrastDb": MIN_CONTRAST_DB, "noiseFloorPercentile": NOISE_FLOOR_PERCENTILE,
+        "timeSlackSeconds": TIME_SLACK_SECONDS,
     }
 
 
@@ -105,14 +107,14 @@ def english_runs(stem, start, end):
 
 def pauses(runs):
     """(start, end) of each gap between runs that is long enough to be a pause."""
-    return [(left[1], right[0]) for left, right in zip(runs, runs[1:]) if right[0] - left[1] >= PAUSE_SECONDS]
+    return [(left[1], right[0]) for left, right in zip(runs, runs[1:]) if reaches(right[0] - left[1], PAUSE_SECONDS)]
 
 
 def phrases(runs):
     """The runs joined across gaps too short to be pauses."""
     joined = [runs[0]]
     for start, end in runs[1:]:
-        if start - joined[-1][1] < PAUSE_SECONDS:
+        if not reaches(start - joined[-1][1], PAUSE_SECONDS):
             joined[-1] = (joined[-1][0], end)
         else:
             joined.append((start, end))
@@ -132,11 +134,11 @@ def compare_runs(english, arabic):
     matched = len(english_pauses) == len(arabic_pauses)
     pause_errors = [ours[1] - theirs[1] for ours, theirs in zip(arabic_pauses, english_pauses)] if matched else []
     stray = [finish - begin for begin, finish in arabic_pauses
-             if finish - begin >= STRAY_PAUSE_SECONDS
-             and any(start <= begin and finish <= stop for start, stop in phrases(english))]
-    cost = (max(0.0, abs(onset) - ONSET_TOLERANCE)
-            + max(0.0, end - END_LATE_TOLERANCE, -END_EARLY_TOLERANCE - end)
-            + sum(max(0.0, abs(error) - PAUSE_TOLERANCE) for error in pause_errors)
+             if reaches(finish - begin, STRAY_PAUSE_SECONDS)
+             and any(reaches(begin, start) and reaches(stop, finish) for start, stop in phrases(english))]
+    cost = (excess(abs(onset), ONSET_TOLERANCE)
+            + excess(end, END_LATE_TOLERANCE) + excess(-end, END_EARLY_TOLERANCE)
+            + sum(excess(abs(error), PAUSE_TOLERANCE) for error in pause_errors)
             + sum(stray))
     return {
         "onsetError": onset, "endError": end,
