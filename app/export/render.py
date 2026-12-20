@@ -8,6 +8,7 @@ from math import ceil, gcd
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
 
@@ -105,16 +106,9 @@ def speech_level(samples):
     """RMS over the frames that carry speech (within ACTIVE_RANGE_DB of the loudest), or 0."""
     import numpy as np
 
-    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
-    hop = max(1, round(LEVEL_FRAME_SECONDS * RATE))
-    frames = len(mono) // hop
-    if frames == 0:
-        return 0.0
-    power = np.mean(mono[:frames * hop].reshape(frames, hop).astype(np.float64) ** 2, axis=1)
-    if power.max() <= 0:
-        return 0.0
-    active = power >= power.max() * 10 ** (-ACTIVE_RANGE_DB / 10)
-    return float(np.sqrt(power[active].mean()))
+    power = frame_power(samples, RATE, LEVEL_FRAME_SECONDS, whole_frames_only=True)
+    active = active_frames(power, ACTIVE_RANGE_DB)
+    return float(np.sqrt(power[active].mean())) if active.any() else 0.0
 
 
 def dialogue_level(original, background, windows):
