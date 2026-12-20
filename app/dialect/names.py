@@ -2,9 +2,10 @@
 
 A local model lists the people named in the English dialogue. Each name then gets a
 real Arabic name of the same gender that starts with the same sound (Frank -> فارس),
-chosen deterministically, so the same transcript always yields the same names. The
-Arabic name is written into the English source before translation, so every
-translation model carries it over instead of translating it (Barley -> "beer").
+chosen deterministically, so the same transcript always yields the same names.
+Close spelling variants share that choice. The Arabic name is written into the
+English source before translation, so every translation model carries it over
+instead of translating it (Barley -> "beer").
 """
 
 import copy
@@ -50,6 +51,7 @@ _FALLBACK = (("سامي", "رامي", "كريم", "نبيل"), ("سارة", "ر�
 _NOT_NAMES = {"Mister", "Mr", "Mrs", "Ms", "Miss", "Sir", "Madam", "God", "Lord", "Doctor", "Dr",
               "Captain", "Boss", "Mom", "Dad", "Mum", "Okay", "Hey", "Yes", "No"}
 NAME_PATTERN = re.compile(r"^[A-Z][a-z]+(?:-[A-Z][a-z]+)?$")
+_ENGLISH_WORD = re.compile(r"\b[A-Za-z]+(?:-[A-Za-z]+)*\b")
 # Names that are also ordinary English words; capitalized at a sentence start they are words.
 _ALSO_WORDS = {"Will", "Mark", "Rose", "Bill", "May", "June", "April", "Hope", "Grace", "Joy", "Faith",
                "Pat", "Sue", "Art", "Frank", "Jack", "Jay", "Ray", "Rich", "Lily", "Iris", "Summer",
@@ -102,6 +104,10 @@ def appears(name, text):
     return bool(_occurrences(name, text))
 
 
+def _is_spoken_name(name, text):
+    return NAME_PATTERN.fullmatch(name) is not None and name not in _NOT_NAMES and appears(name, text)
+
+
 def valid_names(candidates, review):
     """Keep model-listed names that are capitalized words really spoken in the transcript."""
     text = "\n".join(turn["text"] for turn in review["turns"])
@@ -110,8 +116,7 @@ def valid_names(candidates, review):
         if not isinstance(row, dict):
             continue
         name, gender = row.get("name"), row.get("gender")
-        if (not isinstance(name, str) or not NAME_PATTERN.match(name) or name in _NOT_NAMES
-                or name in seen or not appears(name, text)):
+        if not isinstance(name, str) or name in seen or not _is_spoken_name(name, text):
             continue
         seen.add(name)
         found.append({"name": name, "gender": "female" if gender == "female" else "male"})
@@ -155,22 +160,65 @@ def arabic_name(name, gender, taken):
     return next((choice for choice in pool if choice not in taken), pool[0])
 
 
+def _edit_distance(left, right):
+    """Levenshtein distance using one row of costs per prefix of left."""
+    row = list(range(len(right) + 1))
+    for i, a in enumerate(left, 1):
+        previous, row = row, [i]
+        for j, b in enumerate(right, 1):
+            row.append(min(previous[j] + 1, row[-1] + 1, previous[j - 1] + (a != b)))
+    return row[-1]
+
+
+def _close_spelling(name, candidate):
+    # Allow at most two edits and at most 30% of the longer spelling.
+    limit = min(2, 3 * max(len(name), len(candidate)) // 10)
+    return (abs(len(name) - len(candidate)) <= limit
+            and _edit_distance(name.lower(), candidate.lower()) <= limit)
+
+
+def _spelling_variants(names, review):
+    """Attach an unlisted spelling only when exactly one known name is close."""
+    variants = {name: [] for name in names}
+    if not variants:
+        return variants
+
+    by_sound = {}
+    for name in variants:
+        by_sound.setdefault(first_sound(name), []).append(name)
+
+    spoken = set()
+    for turn in review["turns"]:
+        text = turn["text"]
+        unlisted = set(_ENGLISH_WORD.findall(text)) - variants.keys() - spoken
+        spoken.update(word for word in unlisted if _is_spoken_name(word, text))
+
+    for word in sorted(spoken):
+        matches = [name for name in by_sound.get(first_sound(word), ()) if _close_spelling(name, word)]
+        if len(matches) == 1:
+            variants[matches[0]].append(word)
+    return variants
+
+
 def with_overrides(found, overrides, review):
-    """Add reviewer-named people the lookup missed, when they are really spoken."""
+    """Add spoken reviewer names and infer variants after lookup, without changing its cache."""
     text = "\n".join(turn["text"] for turn in review["turns"])
     listed = {row["name"] for row in found}
     extra = [{"name": name, "gender": "male"} for name in (overrides or {})
              if name not in listed and NAME_PATTERN.match(name) and appears(name, text)]
-    return list(found) + extra
+    people = list(found) + extra
+    variants = _spelling_variants((row["name"] for row in people), review)
+    return [{**row, "variants": variants[row["name"]]} for row in people]
 
 
 def choose_names(found, overrides=None):
-    """Map each found English name to one Arabic name; reviewer overrides win."""
+    """Map each found name and its variants to one Arabic name; reviewer overrides win."""
     overrides = overrides or {}
     names, taken = {}, set(overrides.values())
     for row in found:
         chosen = overrides.get(row["name"]) or arabic_name(row["name"], row["gender"], taken)
         names[row["name"]] = chosen
+        names.update(dict.fromkeys(row.get("variants", ()), chosen))
         taken.add(chosen)
     return names
 
@@ -191,9 +239,9 @@ def required_names(review, names):
     """Map each turn ID to the Arabic names its translation must contain."""
     required = {}
     for turn in review["turns"]:
-        wanted = [arabic for english, arabic in names.items() if appears(english, turn["text"])]
+        wanted = dict.fromkeys(arabic for english, arabic in names.items() if appears(english, turn["text"]))
         if wanted:
-            required[turn["id"]] = wanted
+            required[turn["id"]] = list(wanted)
     return required
 
 

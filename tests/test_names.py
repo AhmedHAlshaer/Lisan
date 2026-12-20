@@ -5,7 +5,8 @@ from pathlib import Path
 from unittest import mock
 
 from app.dialect.adapt import adapt_with_fallback
-from app.dialect.names import choose_names, required_names, says_name, valid_names, with_arabic_names
+from app.dialect.names import (choose_names, english_text_hash, required_names, says_name, valid_names,
+                               with_arabic_names, with_overrides)
 from app.dub_jobs import LocalStages
 from app.review import ReviewError, apply_edit
 
@@ -85,6 +86,75 @@ class NameChoiceTests(unittest.TestCase):
     def test_names_are_inserted_literally(self):
         source = review("Hi Frank.")
         self.assertEqual(with_arabic_names(source, {"Frank": "فارس\\1"})["turns"][0]["text"], "Hi فارس\\1.")
+
+
+class NameVariantTests(unittest.TestCase):
+    def test_old_cache_localizes_both_spellings_in_every_line(self):
+        source = review("It's always a pleasure to serve you, Miss Safran. Saffron.",
+                        "Safran is here with Pepper.", "Thank you, Saffron.", "No names here.")
+        old_cache = '[{"name": "Safran", "gender": "female"}, {"name": "Pepper", "gender": "female"}]'
+        with tempfile.TemporaryDirectory() as tmp:
+            stages = LocalStages(Path("x"), "omnivoice", Path("x"), None, names_dir=Path(tmp))
+            cache = Path(tmp) / f"{source['sourceId']}-{english_text_hash(source)}.json"
+            cache.write_text(old_cache)
+            with mock.patch("app.dub_jobs.ask_model_for_names", side_effect=AssertionError("cache was not used")):
+                names = stages.names(source)
+            self.assertEqual(stages.known_names(source), names)
+            self.assertEqual(cache.read_text(), old_cache)
+
+        arabic, pepper = names["Safran"], names["Pepper"]
+        self.assertEqual(names.get("Saffron"), arabic)
+        named = with_arabic_names(source, names)
+        self.assertEqual([turn["text"] for turn in named["turns"]],
+                         [f"It's always a pleasure to serve you, Miss {arabic}. {arabic}.",
+                          f"{arabic} is here with {pepper}.", f"Thank you, {arabic}.", "No names here."])
+        self.assertEqual(required_names(source, names),
+                         {"turn-1": [arabic], "turn-2": [arabic, pepper], "turn-3": [arabic]})
+
+    def test_nearby_spellings_do_not_fold_distinct_people(self):
+        for name, variant, other, gender in (("Mark", "Marrk", "Mike", "male"),
+                                             ("Tom", "Tomm", "Tim", "male"),
+                                             ("Celia", "Ceelia", "Sally", "female")):
+            with self.subTest(name=name, other=other):
+                source = review(f"{name} met {other}.", f"See you, {variant}.")
+                found = [{"name": name, "gender": gender}]
+                names = choose_names(with_overrides(found, None, source))
+                self.assertEqual(names.get(variant), names[name])
+                self.assertNotIn(other, names)
+                found.append({"name": other, "gender": gender})
+                names = choose_names(with_overrides(found, None, source))
+                self.assertNotEqual(names[name], names[other])
+
+    def test_only_capitalized_name_uses_with_the_same_first_sound_are_variants(self):
+        source = review("Barley ordered barley. Thanks, Barrley. Hi, Carley.",
+                        "Thanks, Docter. See you, Docterr, Doctor.",
+                        "Thanks, Willl", "Will it rain?")
+        found = [{"name": name, "gender": "male"} for name in ("Barley", "Docter", "Willl")]
+        names = choose_names(with_overrides(found, None, source))
+        self.assertEqual(names.get("Barrley"), names["Barley"])
+        self.assertEqual(names.get("Docterr"), names["Docter"])
+        self.assertNotIn("barley", names)
+        self.assertNotIn("Carley", names)
+        self.assertNotIn("Doctor", names)
+        self.assertNotIn("Will", names)
+        self.assertEqual(with_arabic_names(source, names)["turns"][0]["text"],
+                         f"{names['Barley']} ordered barley. Thanks, {names['Barley']}. Hi, Carley.")
+
+    def test_ambiguous_spelling_is_left_alone(self):
+        source = review("Adrian and Adrien are here. Say hi to Adriaan.")
+        found = [{"name": name, "gender": "male"} for name in ("Adrian", "Adrien")]
+        names = choose_names(with_overrides(found, None, source))
+        self.assertNotIn("Adriaan", names)
+        # A candidate close to only one anchor is still eligible after removing a competing anchor.
+        names = choose_names(with_overrides(found[:1], None, source))
+        self.assertEqual(names.get("Adriaan"), names["Adrian"])
+
+    def test_reviewer_values_win_for_a_found_name_and_an_explicit_spelling(self):
+        source = review("Hi, Isabelle. Hello, Isabell. Bye, Isabbeelle.")
+        found = [{"name": "Isabelle", "gender": "female"}]
+        overrides = {"Isabelle": "ليلى", "Isabbeelle": "مريم"}
+        names = choose_names(with_overrides(found, overrides, source), overrides)
+        self.assertEqual(names, {"Isabelle": "ليلى", "Isabell": "ليلى", "Isabbeelle": "مريم"})
 
 
 class NameTranslationTests(unittest.TestCase):
