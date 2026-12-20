@@ -76,6 +76,15 @@ class JoinedReferenceTests(unittest.TestCase):
         self.assertEqual(len(joined), int(JOINED_SECONDS // 5))
         self.assertEqual(seconds["a"], 25.0, "all calm speech counts toward having enough")
 
+    def test_a_long_calm_turn_is_kept_over_a_shorter_joined_sample(self):
+        long_turn = JOINED_SECONDS + 3
+        turns = [turn("a", 0, long_turn), turn("a", long_turn, long_turn + 1.5),
+                 turn("a", long_turn + 1.5, long_turn + 3)]
+        _, (refs, seconds) = self.join(turns, [1000, 2000, 3000])
+        self.assertEqual((refs[0]["start"], refs[0]["end"]), (0, long_turn))
+        self.assertEqual(levels_in(self.root / refs[0]["audioPath"]), [1000], "the 15 s turn is the sample")
+        self.assertEqual(seconds["a"], long_turn + 3)
+
     def test_a_speaker_with_only_shouted_turns_has_no_clean_speech(self):
         turns = [turn("a", 0, 4, "Stop!"), turn("b", 4, 8)]
         _, (refs, seconds) = self.join(turns, [3000, 3000])

@@ -141,31 +141,34 @@ def join_references(job_dir, source_wav, review, references):
 
     A single turn can be mostly silence, and a voice copied from one drifts. A speaker
     with two or more calm, audible, non-overlapping turns gets one sample of up to
-    JOINED_SECONDS of them, longest first, with short gaps between. Its window names the
-    first joined turn, so it still points at a clean turn of that speaker. Other
-    speakers keep the reference they had. `clean_seconds` maps every speaker to the
-    calm speech found for them, so the caller can tell who has too little to copy.
+    JOINED_SECONDS of them, longest first, with short gaps between, unless their longest
+    calm turn alone holds more speech. Its window names the first joined turn, so it
+    still points at a clean turn of that speaker. Other speakers keep the reference they
+    had. `clean_seconds` maps every speaker to the calm speech found for them, so the
+    caller can tell who has too little to copy.
     """
     root = Path(job_dir).resolve(strict=True)
     clean_seconds = {turn["speakerId"]: 0.0 for turn in review["turns"]}
     chosen = {}
+    longest = {}
     with wave.open(str(source_wav), "rb") as source:
         params = source.getparams()
         rate = source.getframerate()
         for turn in rank_candidates(_readable_turns(source, review)):
             if not is_calm(turn["text"], turn["peak"]):
                 continue
-            seconds = turn["end"] - turn["start"]
+            seconds = turn_seconds([turn])
             clean_seconds[turn["speakerId"]] += seconds
+            longest.setdefault(turn["speakerId"], seconds)  # ranked longest first
             picked = chosen.setdefault(turn["speakerId"], [])
-            if sum(t["end"] - t["start"] for t in picked) + seconds <= JOINED_SECONDS:
+            if turn_seconds(picked) + seconds <= JOINED_SECONDS:
                 picked.append(turn)
     joined = {}
     folder = None
     gap = bytes(2 * round(JOIN_GAP_SECONDS * rate))
     for speaker, turns in chosen.items():
-        if len(turns) < 2:
-            continue
+        if len(turns) < 2 or turn_seconds(turns) <= longest[speaker]:
+            continue  # the reference they had holds as much calm speech
         folder = folder or Path(mkdtemp(prefix="references-joined-", dir=root))
         path = folder / f"joined-{len(joined) + 1}.wav"
         with wave.open(str(path), "wb") as output:
@@ -175,3 +178,8 @@ def join_references(job_dir, source_wav, review, references):
                            "audioPath": path.relative_to(root).as_posix()}
     result = [joined.pop(row["speakerId"], row) for row in references]
     return result + list(joined.values()), clean_seconds
+
+
+def turn_seconds(turns):
+    """Return the seconds of speech the source turns span, gaps between them not counted."""
+    return sum(turn["end"] - turn["start"] for turn in turns)
