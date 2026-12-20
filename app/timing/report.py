@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from app.export.manifest import job_file, read_json, validate_takes
+from app.voice.generate import spoken_script
 from app.voice.genders import read_mono_pcm16
 
 from . import measure
@@ -44,15 +45,15 @@ def arabic_texts(job):
 
 
 def characters_per_second(text, timing):
-    """Characters of the Arabic wording (as the voice stage counts them) per second of the take's speech."""
+    """Characters the take speaks (bracketed notes dropped, as the voice stage does) per second of its speech."""
     if text is None or "abstain" in timing:
         return None
-    return len(text.strip()) / (timing["arabic"]["end"] - timing["arabic"]["start"])
+    return len(spoken_script(text)) / (timing["arabic"]["end"] - timing["arabic"]["start"])
 
 
 def measure_job(job_dir):
     """Return the timing report of the dub in `job_dir`: identity, settings, summary and one row per take."""
-    job = Path(job_dir)
+    job = Path(job_dir).resolve()  # the stem sits beside the job folder, so "." must have a parent
     review = read_json(job / "review.json")
     voice = read_json(job / "voice.json")
     if not isinstance(voice, dict):
@@ -70,6 +71,7 @@ def measure_job(job_dir):
                      | {"charactersPerSecond": characters_per_second(texts.get(take["turnId"]), timing)})
     return rounded({
         "sourceId": voice["sourceId"], "reviewRevision": voice["reviewRevision"], "dialect": voice["dialect"],
+        "jobDir": str(job), "dialogueStem": str(stem_path) if stem is not None else None,
         "settings": measure.settings(), "summary": summarize(lines, len(voice["failures"])), "lines": lines,
     })
 
@@ -124,6 +126,8 @@ def text_report(report):
     pause, rate = summary["pauseError"], summary["charactersPerSecond"]
     return "\n".join([
         f"Timing of {report['sourceId'][:12]} ({report['dialect']}, review revision {report['reviewRevision']})",
+        *([] if report["dialogueStem"] else
+          [f"no dialogue stem at {Path(report['jobDir']).parent / STEM_NAME}: every line abstains"]),
         f"lines: {summary['lines']} voiced, {summary['measured']} measured, {summary['abstained']} abstained"
         + (f" ({reasons})" if reasons else "") + f", {summary['voiceFailures']} voice failures",
         f"in sync: {summary['inSync']} of {summary['measured']} measured"

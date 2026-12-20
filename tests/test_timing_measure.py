@@ -15,7 +15,7 @@ except ImportError:
     numpy = None
 
 if numpy is not None:
-    from app.audio.activity import speech_runs
+    from app.audio.activity import frame_length, speech_runs
     from app.timing import measure, report
 
 REPO = Path(__file__).resolve().parents[1]
@@ -251,10 +251,35 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rows["turn-3"]["abstain"], measure.OVERLAPS)
 
     def test_a_dub_without_a_dialogue_stem_abstains_on_every_line(self):
-        (self.job.parent / "dialogue.wav").unlink()
-        summary = report.measure_job(self.job)["summary"]
+        stem = (self.job.parent / "dialogue.wav").resolve()
+        stem.unlink()
+        result = report.measure_job(self.job)
+        summary = result["summary"]
         self.assertEqual((summary["measured"], summary["abstained"], summary["inSyncShare"]), (0, 3, None))
         self.assertEqual(summary["abstainReasons"], {measure.NO_STEM: 3})
+        # Review of 70c271c (R1): a missing stem is named in the report, not only in each line.
+        self.assertIsNone(result["dialogueStem"])
+        self.assertIn(f"no dialogue stem at {stem}", report.text_report(result))
+
+    def test_the_report_names_the_stem_it_measured_against(self):
+        stem = (self.job.parent / "dialogue.wav").resolve()
+        self.assertEqual(report.measure_job(self.job)["dialogueStem"], str(stem))
+
+    def test_the_cli_run_inside_the_job_folder_finds_the_stem(self):
+        # Review of 70c271c (R1): "." has no parent, so every line abstained for want of a stem.
+        subprocess.run([sys.executable, "-B", "-m", "app.timing", "."], cwd=self.job,
+                       env={"PYTHONPATH": str(REPO)}, capture_output=True, text=True, check=True)
+        summary = json.loads((self.job / report.REPORT_NAME).read_text(encoding="utf-8"))["summary"]
+        self.assertEqual((summary["measured"], summary["abstained"]), (2, 1))
+
+    def test_bracketed_notes_are_not_counted_as_spoken_characters(self):
+        # Review of 70c271c (R6): the voice stage never speaks [notes]; count characters as it does.
+        screened = json.loads((self.job / "screened.json").read_text(encoding="utf-8"))
+        for line in screened["adapted"]["lines"]:
+            line["text"] += " [يضحك]"
+        (self.job / "screened.json").write_text(json.dumps(screened, ensure_ascii=False), encoding="utf-8")
+        rate = report.measure_job(self.job)["summary"]["charactersPerSecond"]["median"]
+        self.assertAlmostEqual(rate, len("مرحبا يا صاحبي") / 0.95, delta=0.3)
 
     def test_the_cli_writes_the_report_and_leaves_the_dub_unchanged(self):
         before = {path: path.read_bytes() for path in self.job.rglob("*") if path.is_file()}
