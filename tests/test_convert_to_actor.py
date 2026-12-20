@@ -8,7 +8,9 @@ from pathlib import Path
 from unittest import mock
 
 from app.voice import __main__ as voice_cli
-from app.voice.conversion import ConvertToActor
+import numpy
+
+from app.voice.conversion import ConvertToActor, speech_gate
 
 # A stand-in for app.voice.convert_worker: same protocol, with a way to misbehave.
 WORKER = r'''
@@ -191,3 +193,27 @@ class CliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpeechGateTests(unittest.TestCase):
+    """Seed-VC invents sound in a take's silences; the gate keeps only the original's speech."""
+
+    RATE = 8000
+
+    def gate_for(self, speech_seconds, silence_seconds):
+        times = numpy.arange(round(speech_seconds * self.RATE)) / self.RATE
+        speech = 0.5 * numpy.sin(2 * numpy.pi * 200 * times)
+        return speech_gate(numpy.concatenate([speech, numpy.zeros(round(silence_seconds * self.RATE))]),
+                           self.RATE)
+
+    def test_speech_passes_and_the_silence_after_it_is_muted(self):
+        gain = self.gate_for(0.5, 0.5)
+        self.assertTrue(numpy.allclose(gain[:round(0.49 * self.RATE)], 1))
+        self.assertTrue(numpy.allclose(gain[round(0.6 * self.RATE):], 0))
+
+    def test_the_end_of_the_speech_keeps_a_margin(self):
+        gain = self.gate_for(0.5, 0.5)
+        self.assertTrue(numpy.allclose(gain[round(0.5 * self.RATE):round(0.53 * self.RATE)], 1))
+
+    def test_the_gate_matches_the_take_length(self):
+        self.assertEqual(len(self.gate_for(0.3333, 0.1)), round(0.3333 * self.RATE) + round(0.1 * self.RATE))

@@ -498,6 +498,8 @@ def main():
                         help="remove music and noise from the actors' samples first (needs ClearerVoice)")
     parser.add_argument("--convert-to-actor", action="store_true",
                         help="convert every take's voice to its actor's (needs Seed-VC)")
+    parser.add_argument("--voices", choices=("actors", "designed"),
+                        help="which voice speaks each line (default: the voice CLI's own)")
     args = parser.parse_args()
     voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
     fallback = "chatterbox" if args.voice_provider == "omnivoice" else "omnivoice"
@@ -508,7 +510,7 @@ def main():
                              args.review_dir.absolute() / "names",
                              tuple(option for option, chosen in (("--clean-references", args.clean_references),
                                                                  ("--convert-to-actor", args.convert_to_actor))
-                                   if chosen))
+                                   if chosen) + (("--voices", args.voices) if args.voices else ()))
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

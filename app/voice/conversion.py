@@ -19,6 +19,45 @@ from .cleaning import REPO, sample_rate, write_pcm16_mono
 # stopped and every later take stays unconverted, so the dub still finishes.
 START_TIMEOUT = 600
 TAKE_TIMEOUT = 120
+# Seed-VC invents sound where a take is silent, such as a burst after the last word. A
+# converted take may only sound where the original had speech: 10 ms frames within
+# SPEECH_RANGE_DB of the original's loudest, widened by GATE_PAD_SECONDS, faded over GATE_RAMP_SECONDS.
+SPEECH_RANGE_DB = 50.0
+GATE_FRAME_SECONDS = 0.01
+GATE_PAD_SECONDS = 0.04
+GATE_RAMP_SECONDS = 0.01
+
+
+def speech_gate(original, rate):
+    """Return a gain per sample of `original` (mono floats): 1 near its speech, 0 in its silences."""
+    import numpy
+
+    frame = max(1, round(GATE_FRAME_SECONDS * rate))
+    count = -(-len(original) // frame)
+    frames = numpy.pad(original, (0, count * frame - len(original))).reshape(count, frame)
+    level = 20 * numpy.log10(numpy.sqrt((frames.astype("float64") ** 2).mean(axis=1)) + 1e-9)
+    speech = level > level.max() - SPEECH_RANGE_DB
+    reach = round(GATE_PAD_SECONDS / GATE_FRAME_SECONDS)
+    widened = numpy.convolve(speech, numpy.ones(2 * reach + 1), "same") > 0
+    gain = numpy.repeat(widened.astype("float32"), frame)[:len(original)]
+    ramp = max(1, round(GATE_RAMP_SECONDS * rate))
+    # Pad with the edge values so speech at the very start or end of the take is not faded.
+    edged = numpy.pad(gain, (ramp // 2, ramp - 1 - ramp // 2), mode="edge")
+    return numpy.convolve(edged, numpy.ones(ramp, dtype="float32") / ramp, "valid")
+
+
+def write_converted_take(converted, take, rate):
+    """Replace `take` with `converted` at the take's rate and length, silent wherever the take was."""
+    import numpy
+    import soundfile
+
+    original, _ = soundfile.read(str(take), dtype="float32", always_2d=True)
+    original = original.mean(axis=1)
+    write_pcm16_mono(converted, take, rate)
+    samples, _ = soundfile.read(str(take), dtype="float32")
+    # Seed-VC's frames can end a few ms off; keep the length the take was made to fit.
+    samples = numpy.pad(samples[:len(original)], (0, max(0, len(original) - len(samples))))
+    soundfile.write(str(take), samples * speech_gate(original, rate), rate, subtype="PCM_16")
 
 
 class ConvertToActor:
@@ -29,7 +68,7 @@ class ConvertToActor:
     """
 
     def __init__(self, provider, python, seed_vc, log_path, *, start_timeout=START_TIMEOUT,
-                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_pcm16_mono):
+                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_converted_take):
         self.provider = provider
         self.converted = False
         self.take_timeout = take_timeout
