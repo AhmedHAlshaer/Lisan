@@ -17,7 +17,8 @@ MAX_ATTEMPTS = 3
 # is clearly the line, so one hard line does not stop the whole dub.
 BEST_EFFORT_SIMILARITY = 0.55
 # A recognized omission can drop a word such as a negation and reverse the meaning.
-BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "no_verified_speech", "missing_words"}
+BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "no_verified_speech", "missing_words",
+                        "wrong_voice"}
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -41,6 +42,8 @@ SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
 def retry_strategy(issues):
     if "take_exceeds_cue" in issues:
         return Strategy.FIT_CUE
+    if set(issues) == {"wrong_voice"}:
+        return Strategy.DEFAULT
     if SPEECH_ISSUES.intersection(issues):
         return Strategy.CLEAR_SPEECH
     return Strategy.STABLE_DECODE
@@ -89,12 +92,15 @@ def decoded_duration(path):
 
 
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
-                   alternate_references=()):
+                   alternate_references=(), voiced_speakers=(), matches_voice=None):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
     Every attempt passes the retry strategy as the strategy keyword.
     The transcriber receives the decoded-file path and returns Arabic text.
+    `voiced_speakers` are spoken from the provider's own designed voice, so they need no
+    reference; the provider then receives None as their reference.
+    `matches_voice(path, speakerId)` returns False for a take clearly in the wrong voice.
     """
     lines = {turn: dict(line, text=spoken_script(line["text"]))
              for turn, line in confirmed_lines(adapted, review, dialect).items()}
@@ -114,6 +120,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
             choices = refs.setdefault(speaker, [])
             if path not in choices:
                 choices.append(path)
+    for speaker in voiced_speakers:
+        refs.setdefault(speaker, [None])
 
     manifest = dict(source_identity(review, dialect), takes=[], failures=[])
     run = Path(mkdtemp(prefix="voice-", dir=root))
@@ -141,7 +149,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         overran = overran or "take_exceeds_cue" in last_issues
                         strategy = (Strategy.FIT_CUE if overran else
                                     retry_strategy(last_issues) if last_issues else Strategy.DEFAULT)
-                        if SPEECH_ISSUES.intersection(last_issues):
+                        if SPEECH_ISSUES.intersection(last_issues) or "wrong_voice" in last_issues:
                             reference_index = min(reference_index + 1, len(choices) - 1)
                         elif last_issues:
                             # A decoder or stop failure says nothing about the clip; use the primary.
@@ -161,12 +169,15 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 export_frames = (count * EXPORT_RATE + rate - 1) // rate
                                 if export_frames > available_frames:
                                     last_issues.append("take_exceeds_cue")
+                                if matches_voice is not None and not matches_voice(path, speaker):
+                                    last_issues.append("wrong_voice")
                                 if (last_issues and result.similarity >= BEST_EFFORT_SIMILARITY
                                         and not BEST_EFFORT_BLOCKERS.intersection(last_issues)
                                         and (best is None or result.similarity > best[0])):
                                     kept = Path(scratch) / f"{index}-best.wav"
                                     shutil.copyfile(path, kept)
-                                    best = (result.similarity, kept, count / rate, stop)
+                                    # The provider names how this attempt was voiced, e.g. converted or not.
+                                    best = (result.similarity, kept, count / rate, stop, provider.name)
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
@@ -182,12 +193,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         break
                     else:
                         if best is not None:
-                            _, kept, duration, stop = best
+                            _, kept, duration, stop, voiced_by = best
                             target = run / f"take-{index}.wav"
                             kept.replace(target)
                             manifest["takes"].append(dict(
                                 info, start=line["start"], end=line["end"], duration=duration,
-                                audioPath=target.relative_to(root).as_posix(), provider=provider.name,
+                                audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
                                 checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"],
                             ))
                             continue

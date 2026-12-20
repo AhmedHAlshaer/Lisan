@@ -2,7 +2,7 @@
 
 The source is the mono PCM16 analysis copy, or a dialogue stem on that same timeline.
 Speakers without a usable clean turn are omitted, so generation reports their missing
-references.
+references. `join_references` gives each actor one sample made of several clean turns.
 """
 
 import math
@@ -23,6 +23,11 @@ SILENT_BELOW_LOUDEST_DB = 25.0
 # Samples at or above this share of full scale mean the turn was shouted or clipped.
 CLIPPED_PEAK = 0.98
 _FULL_SCALE = 32768.0
+# Enough of a speaker for a stable copy; more only slows every line down.
+JOINED_SECONDS = 12.0
+JOIN_GAP_SECONDS = 0.25
+# Less calm, clean speech than this is too little to copy an actor from.
+MIN_ACTOR_SECONDS = 3.0
 
 
 def clip_levels(frames):
@@ -63,32 +68,11 @@ def extract_reference_sets(job_dir, source_wav, review, *, count):
     no clipped samples), else their longest audible one. Later sets hold retry
     alternates of at least MIN_ALTERNATE_SECONDS. Near-silent turns are never used.
     """
-    turns = [dict(line_identity(turn), text=turn.get("text", "")) for turn in review["turns"]]
-    candidates = [
-        turn for turn in turns
-        if not overlaps_other_speech(turns, turn["speakerId"], turn["start"], turn["end"])
-    ]
     root = Path(job_dir).resolve(strict=True)
     found = {}
     result = [[] for _ in range(count)]
     with wave.open(str(source_wav), "rb") as source:
-        rate = source.getframerate()
-        if source.getnchannels() != 1 or source.getsampwidth() != 2:
-            raise ValueError("Reference extraction requires the source timeline as mono PCM16 WAV.")
-        readable = []
-        for index, turn in enumerate(candidates, 1):
-            if round(turn["end"] * rate) > source.getnframes():
-                continue
-            source.setpos(round(turn["start"] * rate))
-            sample_count = round(turn["end"] * rate) - source.tell()
-            # Too short to decode: it must not set the speaker's loudness floor either.
-            if sample_count < rate * MIN_DECODED_SECONDS:
-                continue
-            frames = source.readframes(sample_count)
-            if len(frames) != sample_count * 2:
-                continue
-            rms, peak = clip_levels(frames)
-            readable.append(dict(turn, index=index, frames=frames, rms=rms, peak=peak))
+        readable = _readable_turns(source, review)
         with TemporaryDirectory(dir=root) as scratch:
             for turn in rank_candidates(readable):
                 speaker, start, end = turn["speakerId"], turn["start"], turn["end"]
@@ -123,3 +107,71 @@ def extract_reference_sets(job_dir, source_wav, review, *, count):
                 directory.rmdir()
                 raise
     return result
+
+
+def _readable_turns(source, review):
+    """Return each non-overlapping turn long enough to decode, with its frames and levels."""
+    if source.getnchannels() != 1 or source.getsampwidth() != 2:
+        raise ValueError("Reference extraction requires the source timeline as mono PCM16 WAV.")
+    rate = source.getframerate()
+    turns = [dict(line_identity(turn), text=turn.get("text", "")) for turn in review["turns"]]
+    candidates = [
+        turn for turn in turns
+        if not overlaps_other_speech(turns, turn["speakerId"], turn["start"], turn["end"])
+    ]
+    readable = []
+    for index, turn in enumerate(candidates, 1):
+        if round(turn["end"] * rate) > source.getnframes():
+            continue
+        source.setpos(round(turn["start"] * rate))
+        sample_count = round(turn["end"] * rate) - source.tell()
+        # Too short to decode: it must not set the speaker's loudness floor either.
+        if sample_count < rate * MIN_DECODED_SECONDS:
+            continue
+        frames = source.readframes(sample_count)
+        if len(frames) != sample_count * 2:
+            continue
+        rms, peak = clip_levels(frames)
+        readable.append(dict(turn, index=index, frames=frames, rms=rms, peak=peak))
+    return readable
+
+
+def join_references(job_dir, source_wav, review, references):
+    """Return (references, clean_seconds): each actor's calm turns joined into one sample.
+
+    A single turn can be mostly silence, and a voice copied from one drifts. A speaker
+    with two or more calm, audible, non-overlapping turns gets one sample of up to
+    JOINED_SECONDS of them, longest first, with short gaps between. Its window names the
+    first joined turn, so it still points at a clean turn of that speaker. Other
+    speakers keep the reference they had. `clean_seconds` maps every speaker to the
+    calm speech found for them, so the caller can tell who has too little to copy.
+    """
+    root = Path(job_dir).resolve(strict=True)
+    clean_seconds = {turn["speakerId"]: 0.0 for turn in review["turns"]}
+    chosen = {}
+    with wave.open(str(source_wav), "rb") as source:
+        params = source.getparams()
+        rate = source.getframerate()
+        for turn in rank_candidates(_readable_turns(source, review)):
+            if not is_calm(turn["text"], turn["peak"]):
+                continue
+            seconds = turn["end"] - turn["start"]
+            clean_seconds[turn["speakerId"]] += seconds
+            picked = chosen.setdefault(turn["speakerId"], [])
+            if sum(t["end"] - t["start"] for t in picked) + seconds <= JOINED_SECONDS:
+                picked.append(turn)
+    joined = {}
+    folder = None
+    gap = bytes(2 * round(JOIN_GAP_SECONDS * rate))
+    for speaker, turns in chosen.items():
+        if len(turns) < 2:
+            continue
+        folder = folder or Path(mkdtemp(prefix="references-joined-", dir=root))
+        path = folder / f"joined-{len(joined) + 1}.wav"
+        with wave.open(str(path), "wb") as output:
+            output.setparams(params)
+            output.writeframes(gap.join(turn["frames"] for turn in turns))
+        joined[speaker] = {"speakerId": speaker, "start": turns[0]["start"], "end": turns[0]["end"],
+                           "audioPath": path.relative_to(root).as_posix()}
+    result = [joined.pop(row["speakerId"], row) for row in references]
+    return result + list(joined.values()), clean_seconds

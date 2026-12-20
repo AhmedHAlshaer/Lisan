@@ -70,6 +70,8 @@ class LocalStages:
     fallback_provider: str | None = None
     # Where the names found in each transcript are kept, so every dialect uses the same ones.
     names_dir: Path | None = None
+    # Extra voice CLI settings for every dub, for example ("--clean-references",).
+    voice_options: tuple = ()
 
     def adapt(self, review, dialect):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
@@ -215,7 +217,7 @@ class LocalStages:
             write_manifest(adaptation, pending, review, dialect)
             self.run(python, "voice", job, job / "review.json", dialect, adaptation,
                      "--source-wav", wav, "--provider", provider,
-                     "--output", str(output.relative_to(job)), timeout=3600)
+                     "--output", str(output.relative_to(job)), *self.voice_options, timeout=3600)
             return manifest.read_manifest(output, review, dialect, pending, job)
 
     def dialogue_stem(self, wav):
