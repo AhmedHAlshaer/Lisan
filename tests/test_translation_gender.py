@@ -74,21 +74,47 @@ class GenderContextTest(unittest.TestCase):
     def test_adapt_without_genders_keeps_the_old_context_and_output(self):
         self.assert_context(transcript("a", "b"), None, [(None, None), (None, None)])
 
+    def test_monologue_sends_the_speaker_but_no_listener(self):
+        self.assert_context(transcript("a", "a"), GENDERS, [("male", None), ("male", None)])
+
+    def test_a_pause_of_exactly_three_seconds_keeps_the_exchange(self):
+        for pause, expected in ((3.0, [("male", "female"), ("female", "male")]),
+                                (3.01, [("male", None), ("female", None)])):
+            with self.subTest(pause=pause):
+                review = transcript("a", "b")
+                second = review["turns"][1]
+                second["start"] = review["turns"][0]["end"] + pause
+                second["end"] = second["start"] + 1
+                self.assert_context(review, GENDERS, expected)
+
+    @staticmethod
+    def instructions(model, context):
+        target = context[0]["id"]
+        with patch("app.dialect.local.request_ollama") as request:
+            request.return_value = {"done_reason": "stop", "response": json.dumps({"lines": [
+                {"id": target, "text": "جاهزة؟", "uncertain": False}
+            ]})}
+            translate("egyptian", context, [target], model=model)
+        payload = request.call_args.args[1]
+        return (payload["prompt"].split("<|ifm|im_end|>", 1)[0] if "prompt" in payload
+                else payload["messages"][0]["content"])
+
     def test_both_model_prompts_use_the_same_agreement_rule(self):
-        target = "turn-0"
-        context = [{"id": target, "speakerId": "a", "text": "Are you ready?",
+        context = [{"id": "turn-0", "speakerId": "a", "text": "Are you ready?",
                     "speakerGender": "male", "listenerGender": "female"}]
         for model in (DEFAULT_MODEL, QWEN35_MODEL):
-            with self.subTest(model=model), patch("app.dialect.local.request_ollama") as request:
-                request.return_value = {"done_reason": "stop", "response": json.dumps({"lines": [
-                    {"id": target, "text": "جاهزة؟", "uncertain": False}
-                ]})}
-                translate("egyptian", context, [target], model=model)
-                payload = request.call_args.args[1]
-                instructions = (payload["prompt"].split("<|ifm|im_end|>", 1)[0] if "prompt" in payload
-                                else payload["messages"][0]["content"])
+            with self.subTest(model=model):
+                instructions = self.instructions(model, context)
                 self.assertIn("first-person forms agree with speakerGender", instructions)
                 self.assertIn("second-person forms agree with listenerGender", instructions)
+
+    def test_prompts_without_gender_fields_have_no_agreement_rule(self):
+        context = [{"id": "turn-0", "speakerId": "a", "text": "Are you ready?"}]
+        for model in (DEFAULT_MODEL, QWEN35_MODEL):
+            with self.subTest(model=model):
+                instructions = self.instructions(model, context)
+                self.assertNotIn("speakerGender", instructions)
+                self.assertNotIn("listenerGender", instructions)
 
 
 class GenderPipelineTest(unittest.TestCase):
@@ -148,28 +174,70 @@ class GenderPipelineTest(unittest.TestCase):
                               {"turn-0"}, stages.voice_python, stages.voice_provider)
             self.assertEqual(run.call_count, 2)
 
-    def test_failed_gender_subprocess_warns_and_translation_still_runs_without_genders(self):
+    def test_failed_classification_is_not_saved_and_a_restart_classifies_again(self):
         failure = subprocess.CalledProcessError(1, ["python"], stderr="classifier failed")
+        success = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))
+        saved = self.root / "speaker-genders"
         with patch.object(LocalStages, "names", return_value={}), \
                 patch("app.dub_jobs.translate", side_effect=self.translate), \
-                patch("app.dub_jobs.subprocess.run", side_effect=failure) as run, \
+                patch("app.dub_jobs.subprocess.run", side_effect=[failure, success]) as run, \
                 self.assertLogs(level="WARNING") as logs:
-            self.adapt_job(self.stages(), "egyptian")
-            self.adapt_job(self.stages(), "palestinian")
+            stages = self.stages()
+            self.adapt_job(stages, "egyptian")
+            self.adapt_job(stages, "palestinian")
+            self.assertEqual(run.call_count, 1, "This session keeps the failure in memory.")
+            self.assertEqual(list(saved.glob("*")), [], "A failed classification must not be saved.")
+            self.adapt_job(self.stages(), "egyptian")  # a restart, e.g. after installing the classifier
+            self.assertEqual(run.call_count, 2, "A restart classifies again.")
+            self.assertEqual(len(list(saved.glob("*.json"))), 1, "A real classification is saved.")
+            self.adapt_job(self.stages(), "saudi")
+            self.assertEqual(run.call_count, 2, "The saved classification is reused.")
         self.assertIn("classifier failed", "\n".join(logs.output))
-        self.assertEqual(run.call_count, 1, "An unsuccessful classification is cached too.")
-        self.assertEqual([gender_fields(context) for context in self.contexts], [[(None, None)] * 2] * 2)
+        known = [("male", "female"), ("female", "male")]
+        self.assertEqual([gender_fields(context) for context in self.contexts],
+                         [[(None, None)] * 2] * 2 + [known] * 2)
 
-    def test_speaker_reassignment_invalidates_the_audio_vote_cache(self):
+    def test_gender_runtime_falls_back_to_the_installed_voice_runtime(self):
+        missing = self.root / "missing" / "python"
+        response = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))
+        stages = LocalStages(missing, "omnivoice", Path(sys.executable), None,
+                             fallback_python=Path(sys.executable), fallback_provider="chatterbox",
+                             names_dir=self.root / "names")
+        with patch("app.dub_jobs.subprocess.run", return_value=response) as run:
+            self.assertEqual(stages.find_genders(self.wav, self.review), GENDERS)
+        self.assertEqual(run.call_args.args[0][0], Path(sys.executable))
+
+    def test_missing_voice_runtime_names_the_real_flag(self):
+        stages = LocalStages(self.root / "missing" / "python", "omnivoice", Path(sys.executable), None,
+                             names_dir=self.root / "names")
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(stages.find_genders(self.wav, self.review), {})
+        self.assertIn("Set --voice-python to the installed local voice runtime", "\n".join(logs.output))
+
+    def test_genders_are_voted_from_the_dialogue_stem_the_voice_stage_uses(self):
+        dialogue = self.wav.with_name("dialogue.wav")
+        write_wav(dialogue, 3)
+        response = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))
+        stages = self.stages()
+        with patch("app.dub_jobs.subprocess.run", return_value=response) as run:
+            stages.find_genders(self.wav, self.review)
+        command = run.call_args.args[0]
+        self.assertIn(stages.dialogue_stem(self.wav), command)
+        self.assertNotIn(self.wav, command)
+
+    def test_speaker_reassignment_retiming_and_overlap_invalidate_the_audio_vote_cache(self):
         response = subprocess.CompletedProcess([], 0, stdout=json.dumps({"a": "male"}))
+        edits = (lambda turn: turn.update(speakerId="a"), lambda turn: turn.update(end=turn["end"] + 0.5),
+                 lambda turn: turn.update(overlap=True))
         with patch.object(LocalStages, "names", return_value={}), \
                 patch("app.dub_jobs.translate", side_effect=self.translate), \
                 patch("app.dub_jobs.subprocess.run", return_value=response) as run:
             stages = self.stages()
             self.adapt_job(stages, "egyptian")
-            self.review["turns"][1]["speakerId"] = "a"
-            self.adapt_job(stages, "egyptian")
-        self.assertEqual(run.call_count, 2)
+            for count, edit in enumerate(edits, start=2):
+                edit(self.review["turns"][1])
+                self.adapt_job(stages, "egyptian")
+                self.assertEqual(run.call_count, count)
 
     def test_gender_entry_point_votes_from_pcm_and_omits_an_unclear_speaker(self):
         from app.voice import genders
@@ -199,13 +267,13 @@ class GenderPipelineTest(unittest.TestCase):
         self.assertFalse(matches(self.wav, "a"))
         self.assertTrue(matches(self.wav, "b"))
 
-    def test_voice_cli_designs_from_saved_genders_without_loading_classifier(self):
+    def design_from_saved_genders(self, genders):
         args = ["app.voice", str(self.job_dir), str(self.job_dir / "review.json"), "egyptian",
                 str(self.job_dir / "adapted.json"), "--source-wav", str(self.wav),
                 "--speaker-genders", str(self.job_dir / "genders.json")]
         adapted = adapt(self.review, "egyptian", lambda _d, _c, targets: draft(targets))
         write_manifest(self.job_dir / "adapted.json", adapted, self.review, "egyptian")
-        save_review(self.job_dir / "genders.json", GENDERS)
+        save_review(self.job_dir / "genders.json", genders)
         provider = FakeProvider()
         with patch("sys.argv", args), patch.object(voice_cli, "local_models", return_value=(provider, None)), \
                 patch.object(voice_cli, "load_gender_classifier", side_effect=AssertionError("classified twice")), \
@@ -214,6 +282,14 @@ class GenderPipelineTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 voice_cli.main()
             self.assertIn("Stop after voice design", errors.getvalue())
-        voices = json.loads((self.job_dir / "designed-voices.json").read_text())
+        return provider, json.loads((self.job_dir / "designed-voices.json").read_text())
+
+    def test_voice_cli_designs_from_saved_genders_without_loading_classifier(self):
+        provider, voices = self.design_from_saved_genders(GENDERS)
         self.assertEqual({speaker: voice["gender"] for speaker, voice in voices.items()}, GENDERS)
         self.assertEqual([description.split(",")[0] for description, *_ in provider.designed], ["male", "female"])
+
+    def test_voice_cli_settles_no_designed_voices_from_unknown_saved_genders(self):
+        provider, voices = self.design_from_saved_genders({})
+        self.assertEqual(voices, {})
+        self.assertEqual(provider.designed, [])

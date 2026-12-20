@@ -74,7 +74,8 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
-    # Keep one decision for this server session even if the disk cache cannot be written.
+    # Speaker genders kept for this server session only: a classification the disk cache could
+    # not hold, or the empty result of a classifier that could not run (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def adapt(self, review, dialect, *, wav=None):
@@ -113,25 +114,32 @@ class LocalStages:
         if genders is not None:  # an empty result is a decision, not a cache miss
             return genders
         try:
-            with TemporaryDirectory(prefix="speaker-genders-") as work:
-                transcript = Path(work) / "review.json"
-                save_review(transcript, review)
-                result = self.run(self.voice_python, "voice.genders", wav, transcript, timeout=900)
-            genders = validate_genders(json.loads(result), review)
+            genders = self.classify_genders(wav, review)
         except (OSError, ValueError) as error:
-            logging.warning("Speaker genders could not be found; translating without them: %s", error)
-            genders = {}
-        else:
-            unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
-            if unknown:
-                logging.warning("No clear gender vote for %d reviewed speaker(s); omitting their genders.",
-                                len(unknown))
+            # Not a vote: never save it, so a restart with a working classifier votes again.
+            logging.warning("Speaker genders could not be found; translating without them "
+                            "until the server restarts: %s", error)
+            self.unsaved_genders[path] = {}
+            return {}
+        unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
+        if unknown:
+            logging.warning("No clear gender vote for %d reviewed speaker(s); omitting their genders.",
+                            len(unknown))
         try:
             save_review(path, genders)
         except OSError as error:
             logging.warning("Could not save speaker genders to disk: %s", error)
             self.unsaved_genders[path] = genders
         return genders
+
+    def classify_genders(self, wav, review):
+        """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""
+        audio = self.dialogue_stem(wav)
+        with TemporaryDirectory(prefix="speaker-genders-") as work:
+            transcript = Path(work) / "review.json"
+            save_review(transcript, review)
+            result = self.run(self.voice_runtime()[0], "voice.genders", audio, transcript, timeout=900)
+        return validate_genders(json.loads(result), review)
 
     def names(self, review):
         """Return {English name: Arabic name}, finding names once per transcript text."""
@@ -226,12 +234,19 @@ class LocalStages:
             chain.append((self.fallback_python, self.fallback_provider))
         return chain
 
+    def installed_voices(self):
+        return [(python, provider) for python, provider in self.voice_chain() if python.is_file()]
+
+    def voice_runtime(self):
+        """The first installed voice runtime, else the configured one so a run reports it missing."""
+        return (self.installed_voices() or self.voice_chain())[0]
+
     def screen_with_fallback(self, job, wav, review, dialect, adapted, turn_ids):
         """Voice `turn_ids` with each installed provider in turn, passing on only failed lines."""
-        available = [(python, provider) for python, provider in self.voice_chain() if python.is_file()]
+        available = self.installed_voices()
         if not available:
             # Report the configured runtime as before.
-            return self.screen(job, wav, review, dialect, adapted, turn_ids, *self.voice_chain()[0])
+            return self.screen(job, wav, review, dialect, adapted, turn_ids, *self.voice_runtime())
         result, pending, error = None, set(turn_ids), None
         for python, provider in available:
             try:
@@ -310,7 +325,8 @@ class LocalStages:
     @staticmethod
     def run(python, stage, *args, timeout):
         if not python.is_file():
-            raise ValueError(f"Set --{stage}-python to the installed local {stage} runtime and try again.")
+            runtime = stage.split(".")[0]  # voice.genders runs in the voice runtime, export.stem in export
+            raise ValueError(f"Set --{runtime}-python to the installed local {runtime} runtime and try again.")
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         try:
             result = subprocess.run([python, "-B", "-m", f"app.{stage}", *args],
