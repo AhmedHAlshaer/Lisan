@@ -146,11 +146,13 @@ exception.
 
 Each ticket merges alone; with timing fit off, a dub behaves exactly as today.
 
-## Open questions for the owner
+## Owner decisions (2026-12-20)
 
-1. **Tolerances.** Are ±0.12 s onset and −0.30 s / +0.12 s end the right start, or stricter?
-2. **Naturalness versus timing.** Pilot line 1: the faster take sounded more natural but timed worse; this design keeps the original. Test a separate "droning take" rule later?
-3. **Automatic rewording.** Straight into the dub with a read-only note (proposed), or ask for a glance first?
-4. **Stretch tool.** The repo has none: ffmpeg `atempo` (new Homebrew dependency), an in-process library, or a Swift helper beside `media.swift`. Ticket 3 picks by listening.
-5. **Time budget.** Is up to half again the voice time acceptable?
-6. **Test sets.** Which three clips and which new clip are calibration and holdout, where are the pilot takes, and who are the blind raters?
+The owner accepted the orchestrator's recommendation on every open question:
+
+1. **Tolerances.** Start at ±0.12 s onset and −0.30 s / +0.12 s end, then tune by ear on the calibration clips.
+2. **Naturalness versus timing.** Timing comes first, so pilot line 1 keeps the original take. A separate naturalness rule may be tested later.
+3. **Automatic rewording.** Reworded lines go straight into the dub with a visible note marking them.
+4. **Stretch tool.** ffmpeg `atempo`.
+5. **Time budget.** Timing fit may add up to +50% of the voice-stage time.
+6. **Test sets.** Morevna, Pepper & Carrot and Cosmos Laundromat calibrate the constants. Tears of Steel is the held-out clip. The owner is the blind rater.
