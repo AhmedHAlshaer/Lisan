@@ -17,8 +17,8 @@ from app.dialect.adapt import adapt_with_fallback, review_line
 from app.dialect.arat5 import MODEL_ID as ARAT5_MODEL
 from app.dialect import local as dialect_local
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
-from app.dialect.names import (ask_model_for_names, choose_names, english_text_hash, required_names,
-                               valid_names, with_arabic_names, with_overrides)
+from app.dialect.names import (ask_model_for_names, cache_name, choose_names, editable_names, english_text_hash,
+                               required_names, valid_names, with_arabic_names, with_overrides)
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
@@ -88,16 +88,15 @@ class LocalStages:
         return choose_names(with_overrides(self.found_names(review), overrides, review), overrides)
 
     def known_names(self, review):
-        """The names already found for this transcript, without asking a model."""
+        """The names already found for this transcript, one per person, without asking a model."""
         overrides = review.get("names")
         found = []
         if self.names_dir is not None:
             try:
-                cache = self.names_dir / f"{review['sourceId']}-{english_text_hash(review)}.json"
-                found = valid_names(json.loads(cache.read_text()), review)
+                found = valid_names(json.loads((self.names_dir / cache_name(review)).read_text()), review)
             except (OSError, ValueError, KeyError):
                 found = []
-        return choose_names(with_overrides(found, overrides, review), overrides)
+        return editable_names(with_overrides(found, overrides, review), overrides)
 
     def found_names(self, review):
         cache = None
@@ -105,7 +104,7 @@ class LocalStages:
         if key in _NAMES_UNAVAILABLE:
             return []
         if self.names_dir is not None:
-            cache = self.names_dir / f"{review['sourceId']}-{english_text_hash(review)}.json"
+            cache = self.names_dir / cache_name(review)
             try:
                 return valid_names(json.loads(cache.read_text()), review)
             except (OSError, ValueError):
