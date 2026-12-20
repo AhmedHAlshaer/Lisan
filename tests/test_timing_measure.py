@@ -1,0 +1,270 @@
+"""Measure each dubbed line's speech timing against the English (design: docs/design/timing-sync.md §1)."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+try:
+    import numpy
+except ImportError:
+    numpy = None
+
+if numpy is not None:
+    from app.audio.activity import speech_runs
+    from app.timing import measure, report
+
+REPO = Path(__file__).resolve().parents[1]
+STEM_RATE = 16_000
+TAKE_RATE = 24_000
+
+
+def phrase(rate, seconds, amplitude=0.4):
+    """Speech-like sound: 0.2 s syllables of a falling tone, 0.05 s apart (one run for the detector)."""
+    times = numpy.arange(round(0.2 * rate)) / rate
+    syllable = numpy.sin(2 * numpy.pi * 180 * times) * numpy.linspace(1.0, 0.3, len(times))
+    gap = numpy.zeros(round(0.05 * rate))
+    count = max(1, round(seconds / 0.25))
+    return amplitude * numpy.concatenate([numpy.concatenate([syllable, gap]) for _ in range(count)])[:-len(gap)]
+
+
+def place(length_seconds, rate, *pieces):
+    """A signal of `length_seconds` with each (start seconds, samples) piece added in."""
+    signal = numpy.zeros(round(length_seconds * rate))
+    for start, samples in pieces:
+        begin = round(start * rate)
+        signal[begin:begin + len(samples)] += samples
+    return signal
+
+
+def audio(samples, rate):
+    return measure.Audio(numpy.asarray(samples, dtype="float32"), rate)
+
+
+def turn(turn_id, start, end, speaker="speaker-1", overlap=False, text="Hello there."):
+    return {"id": turn_id, "speakerId": speaker, "start": start, "end": end, "overlap": overlap, "text": text}
+
+
+@unittest.skipIf(numpy is None, "NumPy is not installed")
+class DetectorTests(unittest.TestCase):
+    def test_gaps_under_the_merge_gap_join_one_run(self):
+        frames = numpy.array([1] * 5 + [0] * 11 + [1] * 5 + [0] * 13 + [1] * 5, dtype=bool)
+        runs = speech_runs(frames, 0.01, measure.MERGE_GAP_SECONDS)
+        self.assertEqual([(round(a, 3), round(b, 3)) for a, b in runs], [(0.0, 0.21), (0.34, 0.39)])
+
+
+@unittest.skipIf(numpy is None, "NumPy is not installed")
+class MeasureTurnTests(unittest.TestCase):
+    CUE = turn("turn-1", 2.0, 4.5)
+
+    def stem_with_line(self, speech_start=0.3, noise=0.0):
+        """A 6 s stem whose line starts `speech_start` s into the cue, over faint steady noise."""
+        rng = numpy.random.default_rng(7)
+        stem = place(6.0, STEM_RATE, (self.CUE["start"] + speech_start, phrase(STEM_RATE, 1.5)))
+        return audio(stem + noise * rng.standard_normal(len(stem)), STEM_RATE)
+
+    def take_with_line(self, speech_start):
+        return audio(place(2.6, TAKE_RATE, (speech_start, phrase(TAKE_RATE, 1.5))), TAKE_RATE)
+
+    def test_a_known_shift_is_measured_within_ten_ms(self):
+        stem = self.stem_with_line(noise=0.4 * 10 ** (-50 / 20))
+        for shift in (-0.2, -0.05, 0.0, 0.037, 0.25):
+            with self.subTest(shift=shift):
+                result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3 + shift), stem)
+                self.assertNotIn("abstain", result)
+                self.assertLessEqual(abs(result["onsetError"] - shift), 0.01)
+                self.assertLessEqual(abs(result["endError"] - shift), 0.01)
+
+    def test_a_take_on_time_is_in_sync_and_a_late_one_is_not(self):
+        stem = self.stem_with_line()
+        on_time = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
+        late = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.6), stem)
+        self.assertTrue(on_time["inSync"])
+        self.assertEqual(on_time["cost"], 0)
+        self.assertFalse(late["inSync"])
+        self.assertAlmostEqual(late["cost"], (0.3 - 0.12) + (0.3 - 0.12), delta=0.02)
+
+    def test_a_noise_only_stem_abstains(self):
+        rng = numpy.random.default_rng(3)
+        noise = audio(0.05 * rng.standard_normal(6 * STEM_RATE), STEM_RATE)
+        result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), noise)
+        self.assertEqual(result, {"abstain": measure.TOO_NOISY})
+
+    def test_no_dialogue_stem_abstains(self):
+        result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), None)
+        self.assertEqual(result, {"abstain": measure.NO_STEM})
+
+    def test_an_overlapping_line_abstains(self):
+        flagged = dict(self.CUE, overlap=True)
+        other = turn("turn-2", 4.0, 5.0, speaker="speaker-2")
+        stem, take = self.stem_with_line(), self.take_with_line(0.3)
+        self.assertEqual(measure.measure_turn(flagged, [flagged], take, stem), {"abstain": measure.OVERLAPS})
+        self.assertEqual(measure.measure_turn(self.CUE, [self.CUE, other], take, stem),
+                         {"abstain": measure.OVERLAPS})
+
+    def test_a_stem_silent_or_ending_inside_the_line_abstains(self):
+        take = self.take_with_line(0.3)
+        silent = audio(numpy.zeros(6 * STEM_RATE), STEM_RATE)
+        short = audio(self.stem_with_line().samples[:4 * STEM_RATE], STEM_RATE)
+        self.assertEqual(measure.measure_turn(self.CUE, [self.CUE], take, silent), {"abstain": measure.NO_ENGLISH})
+        self.assertEqual(measure.measure_turn(self.CUE, [self.CUE], take, short), {"abstain": measure.SHORT_STEM})
+
+    def test_english_cut_off_by_the_cue_edge_abstains(self):
+        stem = self.stem_with_line(speech_start=-0.1)
+        result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
+        self.assertEqual(result, {"abstain": measure.NO_EDGES})
+
+    def test_a_silent_take_abstains(self):
+        result = measure.measure_turn(self.CUE, [self.CUE], audio(numpy.zeros(TAKE_RATE), TAKE_RATE),
+                                      self.stem_with_line())
+        self.assertEqual(result, {"abstain": measure.SILENT_TAKE})
+
+
+@unittest.skipIf(numpy is None, "NumPy is not installed")
+class CompareRunsTests(unittest.TestCase):
+    """Errors from speech runs given in seconds from the cue start."""
+
+    def test_the_end_may_be_early_by_more_than_it_may_be_late(self):
+        english = [(0.3, 2.0)]
+        for end_error, in_sync in ((-0.25, True), (0.10, True), (0.25, False), (-0.35, False)):
+            with self.subTest(end_error=end_error):
+                result = measure.compare_runs(english, [(0.3, 2.0 + end_error)])
+                self.assertAlmostEqual(result["endError"], end_error)
+                self.assertIs(result["inSync"], in_sync)
+        self.assertAlmostEqual(measure.compare_runs(english, [(0.3, 2.25)])["cost"], 0.13)
+        self.assertAlmostEqual(measure.compare_runs(english, [(0.3, 1.65)])["cost"], 0.05)
+
+    def test_the_onset_tolerance_is_the_same_both_ways(self):
+        english = [(0.3, 2.0)]
+        for onset_error, in_sync in ((-0.11, True), (0.11, True), (-0.13, False), (0.13, False)):
+            with self.subTest(onset_error=onset_error):
+                result = measure.compare_runs(english, [(0.3 + onset_error, 2.0)])
+                self.assertAlmostEqual(result["onsetError"], onset_error)
+                self.assertIs(result["inSync"], in_sync)
+
+    def test_pauses_are_matched_in_order_when_both_sides_have_the_same_count(self):
+        english = [(0.3, 1.0), (1.5, 2.2), (2.6, 3.0)]
+        close = measure.compare_runs(english, [(0.3, 0.9), (1.6, 2.1), (2.5, 3.0)])
+        self.assertTrue(close["pausesMatched"])
+        self.assertEqual([round(error, 3) for error in close["pauseErrors"]], [0.1, -0.1])
+        self.assertTrue(close["inSync"])
+        far = measure.compare_runs(english, [(0.3, 1.0), (1.9, 2.2), (2.6, 3.0)])
+        self.assertEqual([round(error, 3) for error in far["pauseErrors"]], [0.4, 0.0])
+        self.assertFalse(far["inSync"])
+        self.assertAlmostEqual(far["cost"], 0.15)
+
+    def test_gaps_shorter_than_a_pause_are_not_pauses(self):
+        result = measure.compare_runs([(0.3, 1.0), (1.2, 2.0)], [(0.3, 2.0)])
+        self.assertTrue(result["pausesMatched"])
+        self.assertEqual(result["pauseErrors"], [])
+
+    def test_different_pause_counts_are_not_matched(self):
+        result = measure.compare_runs([(0.3, 1.0), (1.5, 2.2)], [(0.3, 2.2)])
+        self.assertFalse(result["pausesMatched"])
+        self.assertEqual(result["pauseErrors"], [])
+        self.assertTrue(result["inSync"])
+
+    def test_a_long_arabic_pause_over_continuous_english_is_stray(self):
+        english = [(0.3, 2.2)]
+        stray = measure.compare_runs(english, [(0.3, 0.9), (1.3, 2.2)])
+        self.assertEqual([round(pause, 3) for pause in stray["strayPauses"]], [0.4])
+        self.assertFalse(stray["inSync"])
+        self.assertAlmostEqual(stray["cost"], 0.4)
+        short = measure.compare_runs(english, [(0.3, 0.9), (1.2, 2.2)])
+        self.assertEqual(short["strayPauses"], [])
+        self.assertTrue(short["inSync"])
+
+    def test_an_arabic_pause_where_the_english_also_pauses_is_not_stray(self):
+        result = measure.compare_runs([(0.3, 1.0), (1.3, 2.2)], [(0.3, 0.9), (1.4, 2.2)])
+        self.assertEqual(result["strayPauses"], [])
+        self.assertEqual([round(error, 3) for error in result["pauseErrors"]], [0.1])
+
+    def test_a_short_english_gap_does_not_excuse_a_long_arabic_pause(self):
+        result = measure.compare_runs([(0.3, 1.0), (1.2, 2.2)], [(0.3, 0.9), (1.4, 2.2)])
+        self.assertEqual([round(pause, 3) for pause in result["strayPauses"]], [0.5])
+
+
+def write_wav(path, samples, rate):
+    with wave.open(str(path), "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(rate)
+        stream.writeframes((numpy.clip(samples, -1, 32767 / 32768) * 32768).astype("<i2").tobytes())
+
+
+@unittest.skipIf(numpy is None, "NumPy is not installed")
+class ReportTests(unittest.TestCase):
+    """A finished dub folder in the layout dub_jobs writes: upload/dialogue.wav, upload/<job>/..."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        upload = Path(directory.name)
+        self.job = upload / "job-1"
+        (self.job / "voice-run").mkdir(parents=True)
+        turns = [turn("turn-1", 1.0, 3.0), turn("turn-2", 3.5, 5.5),
+                 turn("turn-3", 6.0, 8.0, overlap=True), turn("turn-4", 8.5, 9.5)]
+        review = {"version": 1, "sourceId": hashlib.sha256(b"clip").hexdigest(), "revision": 2,
+                  "approved": True, "turns": turns}
+        line = phrase(STEM_RATE, 1.0)
+        write_wav(upload / "dialogue.wav",
+                  place(10.0, STEM_RATE, *((cue["start"] + 0.3, line) for cue in turns)), STEM_RATE)
+        # turn-1 on time, turn-2 late by 0.4 s, turn-3 overlaps; turn-4 failed to voice.
+        takes = []
+        for cue, delay in ((turns[0], 0.3), (turns[1], 0.7), (turns[2], 0.3)):
+            path = self.job / "voice-run" / f"{cue['id']}.wav"
+            samples = place(1.8, TAKE_RATE, (delay, phrase(TAKE_RATE, 1.0)))
+            write_wav(path, samples, TAKE_RATE)
+            takes.append({"turnId": cue["id"], "speakerId": cue["speakerId"], "start": cue["start"],
+                          "end": cue["end"], "duration": len(samples) / TAKE_RATE,
+                          "audioPath": path.relative_to(self.job).as_posix(), "provider": "omnivoice",
+                          "checks": ["decoded_pcm"]})
+        identity = {"version": 1, "sourceId": review["sourceId"], "reviewRevision": 2, "dialect": "egyptian"}
+        voice = {**identity, "takes": takes, "failures": [
+            {"turnId": "turn-4", "speakerId": "speaker-1", "attempts": 3, "reason": "Screening rejected."}]}
+        adapted = {**identity, "lines": [{"turnId": cue["id"], "text": "مرحبا يا صاحبي"} for cue in turns]}
+        for name, value in (("review.json", review), ("voice.json", voice),
+                            ("screened.json", {"adapted": adapted, "voice": voice})):
+            (self.job / name).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+    def test_a_dub_folder_is_reported_per_clip(self):
+        result = report.measure_job(self.job)
+        summary = result["summary"]
+        self.assertEqual((result["sourceId"], result["dialect"]), (hashlib.sha256(b"clip").hexdigest(), "egyptian"))
+        self.assertEqual((summary["lines"], summary["measured"], summary["abstained"], summary["voiceFailures"]),
+                         (3, 2, 1, 1))
+        self.assertEqual(summary["abstainReasons"], {measure.OVERLAPS: 1})
+        self.assertEqual(summary["inSyncShare"], 0.5)
+        self.assertAlmostEqual(summary["onsetError"]["median"], 0.2, delta=0.01)
+        self.assertAlmostEqual(summary["onsetError"]["p90"], 0.36, delta=0.01)
+        self.assertEqual(summary["strayPauses"], 0)
+        speech_seconds = 0.95  # four 0.2 s syllables 0.05 s apart
+        self.assertAlmostEqual(summary["charactersPerSecond"]["median"],
+                               len("مرحبا يا صاحبي") / speech_seconds, delta=0.3)
+        rows = {row["turnId"]: row for row in result["lines"]}
+        self.assertTrue(rows["turn-1"]["inSync"])
+        self.assertFalse(rows["turn-2"]["inSync"])
+        self.assertEqual(rows["turn-3"]["abstain"], measure.OVERLAPS)
+
+    def test_a_dub_without_a_dialogue_stem_abstains_on_every_line(self):
+        (self.job.parent / "dialogue.wav").unlink()
+        summary = report.measure_job(self.job)["summary"]
+        self.assertEqual((summary["measured"], summary["abstained"], summary["inSyncShare"]), (0, 3, None))
+        self.assertEqual(summary["abstainReasons"], {measure.NO_STEM: 3})
+
+    def test_the_cli_writes_the_report_and_leaves_the_dub_unchanged(self):
+        before = {path: path.read_bytes() for path in self.job.rglob("*") if path.is_file()}
+        printed = subprocess.run([sys.executable, "-B", "-m", "app.timing", str(self.job)], cwd=REPO,
+                                 capture_output=True, text=True, check=True).stdout
+        written = json.loads((self.job / report.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(written["summary"]["inSyncShare"], 0.5)
+        self.assertIn("in sync: 1 of 2 measured", printed)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+
+if __name__ == "__main__":
+    unittest.main()
