@@ -67,12 +67,13 @@ class ConversionTests(unittest.TestCase):
         self.actor = self.root / "actor.wav"
         write_wav(self.actor, 9)
 
-    def wrap(self, mode, **options):
+    def wrap(self, mode, convert=None, **options):
         def popen(command, **kwargs):
             return subprocess.Popen([sys.executable, "-B", str(self.root / "worker.py"), mode], **kwargs)
 
-        def convert(source, target, rate):
+        def copy(source, target, rate):
             Path(target).write_bytes(Path(source).read_bytes())
+        convert = convert or copy
         converter = ConvertToActor(Provider(), sys.executable, self.root, self.root / "conversion.log",
                                    popen=popen, convert=convert, **options)
         self.addCleanup(converter.close)
@@ -99,6 +100,16 @@ class ConversionTests(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             self.assertEqual(self.take(converter, "one"), 1)
         self.assertEqual(heard, [(9, {"speakerId": "a"}, "complete")])  # it judged the converted take
+        self.assertEqual(converter.name, "omnivoice")
+        self.assertEqual(list(self.root.glob("*-plain.wav")), [])
+
+    def test_an_unwritable_conversion_restores_the_take(self):
+        def broken(source, target, rate):
+            Path(target).write_bytes(b"partial")
+            raise ValueError("unreadable converted file")
+        converter = self.wrap("ok", convert=broken)
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.take(converter, "one"), 1)
         self.assertEqual(converter.name, "omnivoice")
         self.assertEqual(list(self.root.glob("*-plain.wav")), [])
 
@@ -237,6 +248,16 @@ class SpeechGateTests(unittest.TestCase):
     def test_the_end_of_the_speech_keeps_a_margin(self):
         gain = self.gate_for(0.5, 0.5)
         self.assertTrue(numpy.allclose(gain[round(0.5 * self.RATE):round(0.53 * self.RATE)], 1))
+
+    def test_an_all_silent_take_lets_nothing_through(self):
+        self.assertFalse(speech_gate(numpy.zeros(self.RATE), self.RATE).any())
+        self.assertEqual(len(speech_gate(numpy.zeros(0), self.RATE)), 0)
+
+    def test_a_very_short_take_keeps_its_margin_in_place(self):
+        # 50 ms: speech only in the last 10 ms, and every sample lies within the 40 ms margin.
+        take = numpy.zeros(round(0.05 * self.RATE))
+        take[round(0.04 * self.RATE):] = 0.5
+        self.assertTrue(numpy.allclose(speech_gate(take, self.RATE), 1))
 
     def test_the_gate_matches_the_take_length(self):
         self.assertEqual(len(self.gate_for(0.3333, 0.1)), round(0.3333 * self.RATE) + round(0.1 * self.RATE))

@@ -176,7 +176,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                         and (best is None or result.similarity > best[0])):
                                     kept = Path(scratch) / f"{index}-best.wav"
                                     shutil.copyfile(path, kept)
-                                    best = (result.similarity, kept, count / rate, stop)
+                                    # The provider names how this attempt was voiced, e.g. converted or not.
+                                    best = (result.similarity, kept, count / rate, stop, provider.name)
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
@@ -192,12 +193,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         break
                     else:
                         if best is not None:
-                            _, kept, duration, stop = best
+                            _, kept, duration, stop, voiced_by = best
                             target = run / f"take-{index}.wav"
                             kept.replace(target)
                             manifest["takes"].append(dict(
                                 info, start=line["start"], end=line["end"], duration=duration,
-                                audioPath=target.relative_to(root).as_posix(), provider=provider.name,
+                                audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
                                 checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"],
                             ))
                             continue

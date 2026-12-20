@@ -287,7 +287,7 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
 
     def run_line_attempts(self, outcomes):
-        """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text)."""
+        """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text[, provider name])."""
         review, adapted, refs = inputs()
         review["turns"][1]["start"] = adapted["lines"][1]["start"] = 2  # no silence to run on into
         for line in adapted["lines"][1:]:
@@ -299,7 +299,8 @@ class VoiceStageTests(unittest.TestCase):
 
             def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
                 calls.append((reference.name, strategy))
-                result, _ = outcomes[attempt - 1]
+                result, _, *named = outcomes[attempt - 1]
+                self.name = named[0] if named else "test"
                 if isinstance(result, StopReason):
                     return result
                 with wave.open(str(path), "wb") as stream:
@@ -340,6 +341,13 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
         self.assertIn("best_effort", manifest["takes"][0]["checks"])
         self.assertEqual(manifest["failures"], [])
+
+    def test_a_best_effort_take_names_the_provider_that_voiced_it(self):
+        # A later attempt can be converted (its name changes) while an earlier one is kept.
+        _, manifest = self.run_line_attempts([(1.0, "بدنا نخيم هوم", "test"), (1.0, "بدنا", "test+seed-vc"),
+                                              (1.0, "كلام تاني", "test+seed-vc")])
+        self.assertIn("best_effort", manifest["takes"][0]["checks"])
+        self.assertEqual(manifest["takes"][0]["provider"], "test")
 
     def test_a_take_missing_a_word_is_never_kept_as_best_effort(self):
         # A dropped word can be a negation that reverses the approved meaning.

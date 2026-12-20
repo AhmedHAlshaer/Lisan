@@ -15,11 +15,10 @@ CLEAN_SUFFIX = "-clean"
 CLEAN_TIMEOUT = 900
 
 
-def write_pcm16_mono(source, target, rate):
-    """Rewrite `source` (any rate or channels) as mono PCM16 at `rate` in `target`."""
+def read_mono(source, rate):
+    """Return `source` (any rate or channels) as mono float32 samples at `rate`."""
     from math import gcd
 
-    import numpy
     import soundfile
     from scipy.signal import resample_poly
 
@@ -28,7 +27,19 @@ def write_pcm16_mono(source, target, rate):
     if found != rate:
         divisor = gcd(found, rate)
         samples = resample_poly(samples, rate // divisor, found // divisor).astype("float32")
+    return samples
+
+
+def write_pcm16(samples, target, rate):
+    import numpy
+    import soundfile
+
     soundfile.write(str(target), numpy.clip(samples, -1, 1), rate, subtype="PCM_16")
+
+
+def write_pcm16_mono(source, target, rate):
+    """Rewrite `source` (any rate or channels) as mono PCM16 at `rate` in `target`."""
+    write_pcm16(read_mono(source, rate), target, rate)
 
 
 def sample_rate(path):
