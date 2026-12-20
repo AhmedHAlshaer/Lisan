@@ -1,6 +1,7 @@
 """Generate screened Arabic takes with the installed local voice runtime."""
 
 import argparse
+import logging
 import tempfile
 import wave
 from pathlib import Path
@@ -8,10 +9,11 @@ from pathlib import Path
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
-                       speaker_genders, voice_descriptions, voices_decided)
+                       validate_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
 from .conversion import ConvertToActor, says_its_line
 from .generate import TakeError, generate_takes
+from .genders import classify_speakers, read_mono_pcm16
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
 from .references import MIN_ACTOR_SECONDS, extract_reference_sets, join_references
@@ -29,6 +31,7 @@ def make_parser():
     references = parser.add_mutually_exclusive_group(required=True)
     references.add_argument("--references", type=Path, help="JSON array of v1 speaker references")
     references.add_argument("--source-wav", type=Path, help="Extract references from this source PCM16 WAV")
+    parser.add_argument("--speaker-genders", type=Path, help="Saved JSON speaker genders ({} means unknown)")
     parser.add_argument("--provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
     parser.add_argument("--output", default="voice.json", help="manifest path relative to the job directory")
     parser.add_argument("--cache", type=Path, default=CACHE)
@@ -73,7 +76,7 @@ def main():
                               if seconds < MIN_ACTOR_SECONDS}
         paths = validate_references(references, review, args.job_dir)
         alternate_paths = validate_references(alternates, review, args.job_dir)
-        inputs = [args.review, args.adapted, args.references, args.source_wav,
+        inputs = [args.review, args.adapted, args.references, args.source_wav, args.speaker_genders,
                   *paths.values(), *alternate_paths.values()]
         if any(output.resolve() == path.resolve() for path in inputs if path is not None):
             raise ValueError("Choose an output path separate from the voice inputs.")
@@ -86,11 +89,15 @@ def main():
             provider, transcribe = local_models(args.cache, args.checkpoint, args.provider, dialect=args.dialect)
         except (ImportError, OSError, RuntimeError, ValueError):
             parser.exit(1, "Could not load the local voice model and speech recognizer. Check the voice runtime and model cache.\n")
+        genders = saved_genders(args.speaker_genders, review)
         classify = None
-        if args.voices == "actors" and args.source_wav is not None:
-            classify = load_gender_classifier(args.cache)
+        if args.voices == "actors" and args.source_wav is not None and genders != {}:
+            classify = optional_classifier(args.cache)
+            if genders is None:
+                # Standalone invocations without a cache still classify once for both uses.
+                genders = source_genders(args.source_wav, review, classify)
         voices = designed_voices(args, review, provider,
-                                 only=None if args.voices == "designed" else too_little, classify=classify)
+                                 only=None if args.voices == "designed" else too_little, genders=genders)
         if not hasattr(provider, "use_voices"):
             voices = {}
         if voices:
@@ -102,8 +109,8 @@ def main():
             validate_references(references, review, args.job_dir)
             validate_references(alternates, review, args.job_dir)
         matches_voice = None
-        if classify is not None:
-            matches_voice = voice_check(args.source_wav, review, classify, skip=set(voices))
+        if classify is not None and genders:
+            matches_voice = voice_check(args.source_wav, review, classify, skip=set(voices), genders=genders)
         converter = None
         if args.convert_to_actor:
             try:
@@ -125,18 +132,35 @@ def main():
     print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention.")
 
 
-def read_mono_pcm16(path):
-    """Return (samples as floats in [-1, 1], rate) from the mono PCM16 source timeline."""
-    from array import array
+def saved_genders(path, review):
+    if path is None:
+        return None  # standalone voice CLI: no cache was supplied
+    try:
+        return validate_genders(read_json(path), review)
+    except (OSError, ValueError) as error:
+        logging.warning("Could not read saved speaker genders; using unknown genders: %s", error)
+        return {}
 
-    with wave.open(str(path), "rb") as stream:
-        if stream.getnchannels() != 1 or stream.getsampwidth() != 2:
-            raise ValueError("Voice checks need mono PCM16 WAV.")
-        samples = array("h", stream.readframes(stream.getnframes()))
-        return [value / 32768 for value in samples], stream.getframerate()
+
+def optional_classifier(cache):
+    try:
+        return load_gender_classifier(cache)
+    except Exception as error:  # an optional model must not stop voice generation
+        logging.warning("Gender classifier unavailable: %s", error)
+        return None
 
 
-def designed_voices(args, review, provider, *, only=None, classify=None):
+def source_genders(source_wav, review, classify):
+    if classify is None:
+        return {}
+    try:
+        return classify_speakers(source_wav, review, classify)
+    except Exception as error:  # allow the dub to proceed with copied actors
+        logging.warning("Speaker genders could not be found: %s", error)
+        return {}
+
+
+def designed_voices(args, review, provider, *, only=None, classify=None, genders=None):
     """Return this job's voices, settling them on the first pass.
 
     The first pass decides once for the whole job: designed voices when the provider can
@@ -152,13 +176,12 @@ def designed_voices(args, review, provider, *, only=None, classify=None):
         return settle(args.job_dir, {})
     if not hasattr(provider, "design") or args.source_wav is None:
         return settle(args.job_dir, {})
-    classify = classify or load_gender_classifier(args.cache)
-    if classify is None:
-        return settle(args.job_dir, {})
-    signal, rate = read_mono_pcm16(args.source_wav)
-    genders = speaker_genders(signal, rate, review["turns"], classify)
+    if genders is None:
+        genders = source_genders(args.source_wav, review, classify or optional_classifier(args.cache))
     if only is not None:
         genders = {speaker: gender for speaker, gender in genders.items() if speaker in only}
+    if not genders:
+        return settle(args.job_dir, {})
     (Path(args.job_dir) / VOICES_DIR).mkdir(exist_ok=True)
     # A fresh folder per design pass, so no existing sample is ever overwritten.
     folder = Path(tempfile.mkdtemp(prefix="pass-", dir=Path(args.job_dir) / VOICES_DIR))
@@ -174,15 +197,15 @@ def designed_voices(args, review, provider, *, only=None, classify=None):
     return settle(args.job_dir, saved)
 
 
-def voice_check(source_wav, review, classify, *, skip=()):
+def voice_check(source_wav, review, classify, *, skip=(), genders=None):
     """Return matches(path, speakerId): False when a take clearly has the other gender's voice.
 
     Each speaker's expected gender comes from their own turns. Speakers nobody can judge,
     speakers in `skip` (designed voices already have the right gender), takes too short
     to judge and unsure verdicts all pass.
     """
-    signal, rate = read_mono_pcm16(source_wav)
-    genders = speaker_genders(signal, rate, review["turns"], classify)
+    if genders is None:
+        genders = source_genders(source_wav, review, classify)
 
     def matches(path, speaker):
         if speaker in skip or speaker not in genders:
@@ -191,7 +214,11 @@ def voice_check(source_wav, review, classify, *, skip=()):
         if len(samples) < MIN_TURN_SECONDS * take_rate:
             return True
         other = "female" if genders[speaker] == "male" else "male"
-        return float((classify(samples, take_rate) or {}).get(other, 0.0)) < WRONG_GENDER_SHARE
+        try:
+            return float((classify(samples, take_rate) or {}).get(other, 0.0)) < WRONG_GENDER_SHARE
+        except Exception as error:  # this check is optional when the classifier cannot judge a take
+            logging.warning("Voice gender check unavailable: %s", error)
+            return True
 
     return matches
 
