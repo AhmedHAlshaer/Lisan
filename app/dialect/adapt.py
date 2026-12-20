@@ -2,11 +2,15 @@
 
 import re
 from copy import deepcopy
+from difflib import SequenceMatcher
 from math import ceil
 from unicodedata import category, name
 
 from .names import says_name
 from .manifest import line_identity, source_identity, validate_manifest
+
+# A shorter shared run is a deliberate echo ("No, no.", a name), not a borrowed line.
+MIN_BORROWED_WORDS = 3
 
 
 # A longer pause breaks the exchange; don't infer an addressee across that break.
@@ -60,9 +64,14 @@ def adapted_text(candidate, turn):
     return text, issues
 
 
-def repeated_run(text, length):
+def spoken_words(text):
+    """Words of any script, with diacritics removed."""
     unmarked = "".join(char for char in text if not category(char).startswith("M"))
-    words = re.findall(r"[^\W_]+", unmarked)
+    return re.findall(r"[^\W_]+", unmarked)
+
+
+def repeated_run(text, length):
+    words = spoken_words(text)
     return any(len(set(words[i:i + length])) == 1 for i in range(len(words) - length + 1))
 
 
@@ -129,6 +138,28 @@ def needs_fallback(line):
     return mechanical_failure(line["text"])
 
 
+def contains_most_of(text, other):
+    """True when one unbroken run of `text`'s words holds most of `other`'s words.
+
+    A line no shorter than its neighbour that repeats more than half of it, in order, has
+    taken that line's words; a run under MIN_BORROWED_WORDS is a deliberate echo.
+    """
+    mine, theirs = spoken_words(text.casefold()), spoken_words(other.casefold())
+    shared = SequenceMatcher(None, mine, theirs, autojunk=False).find_longest_match().size
+    return shared >= MIN_BORROWED_WORDS and shared * 2 > len(theirs) and len(mine) >= len(theirs)
+
+
+def borrows_neighbour(lines, turns, index):
+    """True when a line repeats its neighbouring line's translation and the English does not."""
+    text = lines[index]["text"]
+    if not isinstance(text, str):
+        return False
+    return any(isinstance(lines[other]["text"], str)
+               and contains_most_of(text, lines[other]["text"])
+               and not contains_most_of(turns[index]["text"], turns[other]["text"])
+               for other in (index - 1, index + 1) if 0 <= other < len(lines))
+
+
 def missing_names(line, required):
     """True when a line drops an Arabic character name its English source carried."""
     wanted = required.get(line["turnId"], ())
@@ -139,19 +170,22 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
     """Adapt with the first model, then retry only unusable lines with each next model.
 
     `translators` is an ordered list of (name, translator). A model that cannot run is
-    skipped. A line is unusable when it is missing, not Arabic or looping, or when it drops
-    an Arabic character name listed for it in `required` (turn ID -> names). A later model's
+    skipped. A line is unusable when it is missing, not Arabic or looping, when it drops
+    an Arabic character name listed for it in `required` (turn ID -> names), or when it holds
+    its neighbouring line's translation (see `borrows_neighbour`). A later model's
     line replaces it only when usable (or when the earlier line had no text at all). Review
     flags such as `uncertain` and `overlong` stay on every line for confirmation.
     """
     required = required or {}
 
-    def unusable(line):
-        return needs_fallback(line) or missing_names(line, required)
+    def unusable(lines, index):
+        line = lines[index]
+        return needs_fallback(line) or missing_names(line, required) or borrows_neighbour(lines, review["turns"], index)
 
     manifest, failure = None, None
     for name, translator in translators:
-        flagged = [] if manifest is None else [line["turnId"] for line in manifest["lines"] if unusable(line)]
+        flagged = [] if manifest is None else [
+            line["turnId"] for index, line in enumerate(manifest["lines"]) if unusable(manifest["lines"], index)]
         if manifest is not None and not flagged:
             break
         try:
@@ -165,18 +199,21 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
             manifest = candidate
             continue
         lines = []
-        for current, proposed in zip(manifest["lines"], candidate["lines"]):
+        for index, (current, proposed) in enumerate(zip(manifest["lines"], candidate["lines"])):
             # Usable output replaces unusable output; text replaces a missing line.
-            better = unusable(current) and proposed["text"] is not None and (
-                not unusable(proposed) or current["text"] is None)
+            better = unusable(manifest["lines"], index) and proposed["text"] is not None and (
+                not unusable(candidate["lines"], index) or current["text"] is None)
             lines.append(proposed if better else current)
         manifest = {**manifest, "lines": lines}
         log(f"Translation model {name} retried {len(flagged)} flagged line(s).")
     if manifest is None:
         raise failure or ValueError("No translation model is available.")
-    # Every model dropped a character name: keep the line but send it for review, naming the gap.
     lines = []
-    for line in manifest["lines"]:
+    for index, line in enumerate(manifest["lines"]):
+        # Every model borrowed a neighbour's words: keep the line for screening as before, and say so.
+        if borrows_neighbour(manifest["lines"], review["turns"], index):
+            log(f"Line {line['turnId']} still repeats a neighbouring line's words in every model.")
+        # Every model dropped a character name: keep the line but send it for review, naming the gap.
         if missing_names(line, required):
             log(f"Line {line['turnId']} lost the name {', '.join(required[line['turnId']])} in every model.")
             line = {**line, "issues": sorted({*line["issues"], "missing_name"})}

@@ -294,6 +294,85 @@ class TranslationFallbackTest(unittest.TestCase):
             adapt_with_fallback(REVIEW, "saudi", [("a", broken), ("b", broken)])
 
 
+class NeighbourWordsTest(unittest.TestCase):
+    """A line translates only its own words, never its neighbour's (#123)."""
+
+    def review(self, *texts):
+        return {**REVIEW, "turns": [
+            {"id": f"turn-{i}", "speakerId": f"speaker-{2 - i % 2}", "start": i - 1.0, "end": float(i),
+             "overlap": False, "text": text} for i, text in enumerate(texts, 1)]}
+
+    def run_chain(self, review, *models):
+        from app.dialect.adapt import adapt_with_fallback
+        seen, logged = [], []
+
+        def model(lines):
+            def translate(dialect, context, targets):
+                seen.append(list(targets))
+                return {turn_id: {"text": lines[turn_id], "uncertain": False} for turn_id in targets if turn_id in lines}
+            return translate
+
+        result = adapt_with_fallback(review, "egyptian", [(str(i), model(lines)) for i, lines in enumerate(models)],
+                                     log=logged.append)
+        return [line["text"] for line in result["lines"]], seen, logged
+
+    def test_line_holding_its_neighbours_translation_is_retried(self):
+        review = self.review("I would like eight", "pumpkin stars, please.")
+        texts, seen, _ = self.run_chain(
+            review,
+            {"turn-1": "عايز تمانية نجوم القرع، لو سمحت.", "turn-2": "نجوم القرع، لو سمحت."},
+            {"turn-1": "عايز تمانية"})
+        self.assertEqual(seen, [["turn-1", "turn-2"], ["turn-1"]])
+        self.assertEqual(texts, ["عايز تمانية", "نجوم القرع، لو سمحت."])
+
+    def test_line_copying_its_neighbour_is_retried(self):
+        review = self.review("Where did it go?", "Under the bench, I think.")
+        texts, seen, _ = self.run_chain(
+            review,
+            {"turn-1": "تحت الدكة، على ما أظن.", "turn-2": "تحت الدكة، على ما أظن."},
+            {"turn-1": "راح فين؟", "turn-2": "تحت الدكة، على ما أظن."})
+        self.assertEqual(seen, [["turn-1", "turn-2"], ["turn-1", "turn-2"]])
+        self.assertEqual(texts, ["راح فين؟", "تحت الدكة، على ما أظن."])
+
+    def test_short_echo_is_not_retried(self):
+        review = self.review("No way.", "No, not under the bench.")
+        texts, seen, _ = self.run_chain(review, {"turn-1": "لا، لا.", "turn-2": "لا، لا. مش تحت الدكة."},
+                                        {"turn-1": "wrong", "turn-2": "wrong"})
+        self.assertEqual(seen, [["turn-1", "turn-2"]])
+        self.assertEqual(texts, ["لا، لا.", "لا، لا. مش تحت الدكة."])
+
+    def test_quoting_less_than_half_of_a_neighbour_is_not_retried(self):
+        review = self.review("I bought fresh meat at the big market next to the house today.",
+                             "Fresh meat from the market? Where exactly in this town, man?")
+        lines = {"turn-1": "اشتريت لحمة طازة من السوق الكبير اللي جنب البيت النهارده.",
+                 "turn-2": "لحمة طازة من السوق؟ يعني فين بالظبط يا عم في البلد دي؟"}
+        texts, seen, _ = self.run_chain(review, lines, {"turn-1": "wrong", "turn-2": "wrong"})
+        self.assertEqual(seen, [["turn-1", "turn-2"]])
+        self.assertEqual(texts, list(lines.values()))
+
+    def test_echo_the_english_already_has_is_not_retried(self):
+        review = self.review("Eight pumpkin stars?", "Eight pumpkin stars, yes.")
+        texts, seen, _ = self.run_chain(review, {"turn-1": "تمن نجوم قرع؟", "turn-2": "تمن نجوم قرع، أيوه."},
+                                        {"turn-1": "wrong", "turn-2": "wrong"})
+        self.assertEqual(seen, [["turn-1", "turn-2"]])
+        self.assertEqual(texts, ["تمن نجوم قرع؟", "تمن نجوم قرع، أيوه."])
+
+    def test_clean_manifest_is_untouched(self):
+        clean = {"turn-1": "راح فين؟", "turn-2": "تحت الدكة."}
+        texts, seen, logged = self.run_chain(REVIEW, clean, {"turn-1": "wrong", "turn-2": "wrong"})
+        self.assertEqual(seen, [["turn-1", "turn-2"]])
+        self.assertEqual(texts, list(clean.values()))
+        self.assertEqual(logged, [])
+
+    def test_line_that_still_borrows_after_every_model_is_kept_and_logged(self):
+        review = self.review("I would like eight", "pumpkin stars, please.")
+        borrowed = {"turn-1": "عايز تمانية نجوم القرع، لو سمحت.", "turn-2": "نجوم القرع، لو سمحت."}
+        texts, seen, logged = self.run_chain(review, borrowed, {"turn-1": borrowed["turn-1"]})
+        self.assertEqual(seen, [["turn-1", "turn-2"], ["turn-1"]])
+        self.assertEqual(texts, list(borrowed.values()))
+        self.assertIn("Line turn-1 still repeats a neighbouring line's words in every model.", logged)
+
+
 class TruncatedTransportTest(unittest.TestCase):
     review = {
         "version": 1, "sourceId": "5" * 64, "revision": 2, "approved": True,

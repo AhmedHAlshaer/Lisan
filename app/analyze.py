@@ -45,6 +45,12 @@ SPAN_PAD = 0.1
 SPAN_EDGE = 0.3
 # A repeated run takes at least this long per word when a person says it.
 MIN_WORD_SECONDS = 0.08
+# One speaker's words join into one turn up to this long.
+MAX_TURN_SECONDS = 8
+# Characters that may follow a sentence's last punctuation mark.
+CLOSING_MARKS = '”"’\')]}'
+# A word ending this way was cut off; the next words start someone else's sentence.
+CUT_OFF_MARKS = ("-", "–", "—", "…")
 
 
 UNRELIABLE_TRANSCRIPT_EXIT = 65
@@ -408,6 +414,86 @@ def reconcile_words(words, duration):
     return reconciled
 
 
+class TimedWord(NamedTuple):
+    """One draft word with the speakers heard during it."""
+    start: float
+    end: float
+    text: str
+    speaker: str | None
+    overlap: bool
+    coverage: dict
+    cue: tuple
+    heard: bool
+    suggested: bool = False
+
+
+def ends_sentence(text):
+    return text.rstrip(CLOSING_MARKS).endswith((".", "?", "!"))
+
+
+def is_cut_off(text):
+    return text.rstrip(CLOSING_MARKS).endswith(CUT_OFF_MARKS)
+
+
+def continues_sentence(text):
+    """A word in lower case carries on the sentence before it."""
+    return text[:1].islower()
+
+
+def word_gap(earlier, later):
+    # Two words with diarized speech are as far apart as that speech; a stretched
+    # timestamp must not join lines across a music break.
+    if earlier.heard and later.heard:
+        return later.cue[0] - earlier.cue[1]
+    return later.start - earlier.end
+
+
+def sentences(words):
+    """Yield (first, stop) word ranges ended by punctuation, a cut-off word or a pause."""
+    first = 0
+    for index, word in enumerate(words):
+        following = words[index + 1] if index + 1 < len(words) else None
+        if (following is None or ends_sentence(word.text) or is_cut_off(word.text)
+                or word_gap(word, following) >= PHRASE_PAUSE):
+            yield first, index + 1
+            first = index + 1
+
+
+def sentence_speaker(sentence):
+    """Return the speaker heard most in a sentence that runs on across speakers, else None.
+
+    Only a sentence that fits one turn and changes speaker only where the next word
+    continues it in lower case counts; anything else may be a real exchange.
+    """
+    if len({word.speaker for word in sentence} - {None}) < 2:
+        return None
+    if sentence[-1].cue[1] - sentence[0].cue[0] > MAX_TURN_SECONDS:
+        return None
+    if any(earlier.speaker != later.speaker and not continues_sentence(later.text)
+           for earlier, later in zip(sentence, sentence[1:])):
+        return None
+    heard = {}
+    for word in sentence:
+        for speaker, seconds in word.coverage.items():
+            heard[speaker] = heard.get(speaker, 0) + seconds
+    first, second = sorted(heard.values(), reverse=True)[:2]
+    return max(heard, key=heard.get) if first > second else None
+
+
+def one_speaker_sentences(words):
+    """Give each sentence split across speakers with no pause to the speaker heard most in it.
+
+    Diarization can switch speaker inside a sentence; the moved words are marked suggested.
+    """
+    words = list(words)
+    for first, stop in sentences(words):
+        speaker = sentence_speaker(words[first:stop])
+        if speaker is not None:
+            words[first:stop] = [word._replace(speaker=speaker, suggested=word.speaker != speaker)
+                                 for word in words[first:stop]]
+    return words
+
+
 def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=None):
     """Align word times to speakers, then reconcile short boundary fragments."""
     timed_words = []
@@ -434,19 +520,17 @@ def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=No
         if speaker is not None and coverage[speaker] <= sum(coverage.values()) / 2:
             speaker = None
         overlap = any(min(end, right) - max(start, left) >= 0.02 for left, right in overlaps)
-        timed_words.append((start, end, text, speaker, overlap, coverage, cue, bool(heard)))
+        timed_words.append(TimedWord(start, end, text, speaker, overlap, coverage, cue, bool(heard)))
+    timed_words = one_speaker_sentences(timed_words)
 
     turns = []
-    previous_end = previous_cue_end = 0
-    previous_heard = False
-    for index, (start, end, text, speaker, overlap, coverage, cue, heard) in enumerate(timed_words):
-        suggested = False
+    for index, (start, end, text, speaker, overlap, coverage, cue, _, suggested) in enumerate(timed_words):
         if speaker is None and not overlap and recover_speaker is None:
             candidates = set()
             for neighbor in (index - 1, index + 1):
                 if not 0 <= neighbor < len(timed_words):
                     continue
-                left, right, neighbor_text, label, neighbor_overlap, _, _, _ = timed_words[neighbor]
+                left, right, neighbor_text, label, neighbor_overlap, *_ = timed_words[neighbor]
                 if label is None or neighbor_overlap or coverage.keys() - {label}:
                     continue
                 if neighbor < index:
@@ -456,8 +540,8 @@ def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=No
                     gap = left - end
                     first, second = text, neighbor_text
                 if (abs(gap) <= (0.12 if coverage else 0.04)
-                        and not first.rstrip('”"’\')]}').endswith((".", "?", "!"))
-                        and second[0].islower()):
+                        and not ends_sentence(first)
+                        and continues_sentence(second)):
                     candidates.add(label)
             if len(candidates) == 1:
                 speaker = candidates.pop()
@@ -466,11 +550,9 @@ def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=No
             speaker = recover_speaker(start, end)
             suggested = speaker is not None
         previous = turns[-1] if turns else None
-        # Two words with diarized speech are as far apart as that speech; a stretched
-        # timestamp must not join lines across a music break.
-        gap = cue[0] - previous_cue_end if heard and previous_heard else start - previous_end
         if (previous and previous["speakerId"] == speaker
-                and gap <= 0.65 and cue[1] - previous["start"] <= 8):
+                and word_gap(timed_words[index - 1], timed_words[index]) <= 0.65
+                and cue[1] - previous["start"] <= MAX_TURN_SECONDS):
             previous["text"] += " " + text
             previous["end"] = min(duration, max(previous["end"], cue[1]))
             previous["speakerSuggested"] |= suggested
@@ -491,7 +573,6 @@ def make_draft(words, speakers, spans, overlaps, duration, *, recover_speaker=No
                 "text": text, "speakerId": speaker, "overlap": overlap,
                 "speakerSuggested": suggested,
             })
-        previous_end, previous_cue_end, previous_heard = end, cue[1], heard
     return {"version": 1, "speakers": speakers, "turns": turns}
 
 
