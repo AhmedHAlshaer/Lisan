@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from enum import Enum
 
 _ARABIC_VARIANTS = str.maketrans("أإآٱىؤئگة", "اااايويکه")
+_HELD_LETTER = re.compile(r"(.)\1{2,}")
 _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
 _FILLERS = {
     "ah": re.compile(r"(?:ا+ه+|a+h+)"),
@@ -62,7 +63,56 @@ def _filler_kind(word: str) -> str | None:
     return next((kind for kind, pattern in _FILLERS.items() if pattern.fullmatch(word)), None)
 
 
+def _word_matches(expected: str, spoken: str) -> bool:
+    if expected == spoken:
+        return True
+    if len(expected) <= 3:
+        return False
+    # ASR may spell a held sound with many copies of one letter. Keep the
+    # unmodified text for the line similarity and repetition checks.
+    return max(_similarity(expected, spoken),
+               _similarity(expected, _HELD_LETTER.sub(r"\1", spoken))) >= 0.75
+
+
+def _joined_end(word: str, tokens: list[str], start: int) -> int | None:
+    """Return the end of an exact spelling across token boundaries."""
+    offset = 0
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if not word.startswith(token, offset):
+            return None
+        offset += len(token)
+        if offset == len(word):
+            return index + 1
+    return None
+
+
+def _all_words_covered(expected: list[str], spoken: list[str]) -> bool:
+    # Each state is a pair of consumed prefixes. Explore alternatives so a
+    # fuzzy match cannot steal a token needed by a better later alignment.
+    reachable = [set() for _ in range(len(expected) + 1)]
+    reachable[0].add(0)
+    for i, word in enumerate(expected):
+        for j, heard in enumerate(spoken):
+            if j not in reachable[i]:
+                continue
+            reachable[i].add(j + 1)  # Ignore insertions here; other gates check them.
+            if _word_matches(word, heard):
+                reachable[i + 1].add(j + 1)
+            # Fuzzy matching applies only to individual words: a fuzzy group
+            # match could cover up an entire omitted short word.
+            split = _joined_end(word, spoken, j)
+            if split is not None:
+                reachable[i + 1].add(split)
+            joined = _joined_end(heard, expected, i)
+            if joined is not None:
+                reachable[joined].add(j + 1)
+    return bool(reachable[-1])
+
+
 def _word_ending_confirmed(ending: str, heard: str) -> bool:
+    if ending[-1] != heard[-1]:
+        return False
     lower = max(1, len(ending) - 1)
     upper = min(len(heard), len(ending) + 1)
     threshold = 0.75 if len(ending) <= 3 else 0.66
@@ -119,9 +169,7 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     similarity = _similarity(target, heard)
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
-    # Exact word deletion can keep the character score high on a long line.
-    remaining = iter(words)
-    if len(spoken) < len(words) and all(word in remaining for word in spoken):
+    if not _all_words_covered(words, spoken):
         issues.append("missing_words")
     if similarity < 0.74:
         issues.append("transcript_mismatch")
