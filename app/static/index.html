@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Language Converter</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/dub.css">
   <script src="/upload.js" defer></script>
@@ -12,108 +13,229 @@
   <script src="/quick.js" defer></script>
 </head>
 <body>
-  <header class="masthead">
-    <div class="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Language Converter</div>
-      <span class="local"><i aria-hidden="true"></i>Local processing</span>
+  <header class="top">
+    <div class="top-inner">
+      <button type="button" class="brand" id="brand-home">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span>Language Converter</span>
+      </button>
+      <div class="top-right">
+        <span class="pill"><span class="dot" aria-hidden="true"></span>Runs on this Mac</span>
+      </div>
     </div>
   </header>
-  <main>
-    <h1>Upload an <em>English video</em></h1>
-    <p class="intro">Choose a clip, pick a dialect and press Dub it.</p>
-    <div class="workspace">
-      <section class="card upload" aria-labelledby="source-title">
-        <h2 id="source-title">Source video</h2>
-        <div class="drop-area" id="drop-area">
-          <span class="file-symbol" aria-hidden="true">↑</span>
-          <p>Drop your video here</p>
-          <input type="file" id="video-file" accept=".mp4,video/mp4">
-          <label class="file-choice" for="video-file">Choose MP4</label>
-          <small>30–60 seconds · Up to 150 MB</small>
-        </div>
-        <p id="selected-file" class="selected-file" hidden></p>
-        <button id="upload-button" type="button" disabled>Prepare video</button>
-        <p class="message" id="upload-status" role="status">Your video stays on this Mac.</p>
-      </section>
-      <section class="card preview" aria-labelledby="preview-title">
-        <div class="preview-heading">
-          <h2 id="preview-title">Original preview</h2>
-          <span id="duration" class="duration" hidden></span>
-        </div>
-        <div id="quick-player" class="quick-player" role="group" aria-label="Audio language" hidden></div>
-        <div id="dub-preview-controls" class="dub-preview-controls" role="group" aria-label="Preview audio" hidden>
-          <button id="dub-english" type="button" aria-pressed="true">English</button>
-          <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
-          <a id="dub-download" download>Download MP4</a>
-        </div>
-        <div class="player">
-          <div id="empty-preview" class="empty-preview">
-            <span class="play-symbol" aria-hidden="true"></span>
-            <p>Upload a video to preview it here.</p>
+
+  <main class="wrap">
+    <!-- Screen 1: Upload -->
+    <section class="screen-view s1" id="screen-upload" aria-labelledby="upload-heading">
+      <div class="hero">
+        <div class="hero-copy">
+          <div class="label">English video &rarr; Arabic dub</div>
+          <h1 id="upload-heading">Dub any English video<br>into <em id="hero-dialect">Egyptian Arabic</em></h1>
+          <p class="lede">Every character keeps their own voice, speaks natural dialect, and the music and sound effects stay untouched.</p>
+          <div class="dialects" id="dialect-cards" role="group" aria-label="Arabic dialect"></div>
+          <div class="trust">
+            <div><span class="ic" aria-hidden="true">&#x25C9;</span>The actor&rsquo;s own voice</div>
+            <div><span class="ic" aria-hidden="true">&#x266A;</span>Music &amp; effects kept</div>
+            <div><span class="ic" aria-hidden="true">&#x2302;</span>Nothing leaves your Mac</div>
           </div>
-          <video id="preview-video" controls playsinline preload="metadata" aria-label="Original video" hidden></video>
-          <video id="dub-video" controls playsinline preload="metadata" aria-label="Arabic dub" hidden></video>
-          <video id="quick-video" controls playsinline preload="metadata" aria-label="Arabic dub from Dub it" hidden></video>
         </div>
-        <p id="dub-playback-error" class="message error" role="status" hidden></p>
-        <p id="preview-name" class="preview-name" hidden></p>
-        <p id="playback-error" class="message error" role="status" hidden></p>
-      </section>
-    </div>
-    <section class="card quick" id="quick" aria-labelledby="quick-title" hidden>
-      <h2 id="quick-title">Dub it</h2>
-      <div class="quick-actions">
-        <label for="quick-dialect">Arabic dialect</label>
-        <select id="quick-dialect">
-          <option value="all">All three</option>
-          <option value="saudi">Saudi</option>
-          <option value="palestinian">Palestinian</option>
-          <option value="egyptian">Egyptian</option>
-        </select>
-        <button id="quick-start" type="button">Dub it</button>
+
+        <div class="card drop" id="drop-area">
+          <input type="file" id="video-file" accept=".mp4,video/mp4">
+          <div class="thumb" id="upload-thumb-wrap">
+            <div class="drop-empty" id="drop-empty">
+              <span class="drop-icon" aria-hidden="true">&uarr;</span>
+              <p class="drop-prompt">Drop an English MP4 here</p>
+              <label class="ghost file-choice" for="video-file">Choose MP4</label>
+              <small>30&ndash;60 seconds &middot; up to 150 MB</small>
+            </div>
+            <video id="upload-thumb" muted playsinline preload="metadata" aria-label="Selected video frame" hidden></video>
+            <span class="badge" id="thumb-badge" hidden></span>
+            <label class="thumb-replace" id="thumb-replace" for="video-file" hidden>Change video</label>
+          </div>
+
+          <div class="file" id="file-row" hidden>
+            <div class="file-info">
+              <div class="file-name" id="selected-file"></div>
+              <small id="file-meta"></small>
+            </div>
+            <span class="ready" id="ready-badge" hidden><span aria-hidden="true">&bull;</span> Ready</span>
+            <button type="button" class="ghost retry-upload" id="upload-retry" hidden>Retry</button>
+          </div>
+
+          <button id="quick-start" type="button" class="btn" disabled>Dub it into Egyptian Arabic &rarr;</button>
+          <p class="drop-note" id="drop-note">Drop any MP4 up to 150 MB</p>
+          <p class="message" id="upload-status" role="status" hidden></p>
+        </div>
       </div>
-      <p class="message" id="quick-status" role="status"></p>
-      <ol class="quick-progress" id="quick-progress"></ol>
-      <form id="quick-names" class="quick-names" hidden>
-        <h3>Character names</h3>
-        <p class="message">English names are replaced with these Arabic names in every dialect.</p>
-        <ul id="quick-name-list"></ul>
-        <button type="submit" id="quick-names-save">Save names</button>
-        <p class="message" id="quick-names-status" role="status"></p>
-      </form>
     </section>
-    <details class="edit-tools" id="edit-tools">
+
+    <!-- Screen 2: Dubbing progress -->
+    <section class="screen-view s2" id="screen-dubbing" aria-labelledby="dubbing-title" hidden>
+      <div class="s2-grid">
+        <div>
+          <h2 id="dubbing-title">Dubbing into Egyptian Arabic</h2>
+          <p class="sub" id="dubbing-sub"></p>
+          <div class="card steps" id="dubbing-steps" role="list"></div>
+          <p class="message" id="quick-status" role="status"></p>
+          <div class="dubbing-actions" id="dubbing-error-actions" hidden>
+            <button type="button" class="btn btn-sm" id="dubbing-retry">Try again</button>
+            <button type="button" class="ghost" id="dubbing-back">Back to upload</button>
+          </div>
+        </div>
+
+        <div class="card live">
+          <div class="live-head">
+            <span class="label">Live script</span>
+            <span class="chip" id="live-lang-chip">English &rarr; <span class="ar" dir="rtl" lang="ar">مصري</span></span>
+          </div>
+          <div class="live-empty" id="live-empty">
+            Listening to the English dialogue&hellip; Lines will appear here as soon as transcription finishes.
+          </div>
+          <div class="live-rows" id="live-script" role="list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 3: Result -->
+    <section class="screen-view s3" id="screen-result" aria-labelledby="result-title" hidden>
+      <div class="s3-grid">
+        <div class="s3-main">
+          <div class="title-row">
+            <div>
+              <h2 id="result-title">Your dub is ready &middot; <em id="result-dialect">Egyptian Arabic</em></h2>
+              <div class="meta" id="result-meta"></div>
+            </div>
+            <div class="actions">
+              <button type="button" class="ghost" id="compare-toggle">&#x21C4; Compare with English</button>
+              <a class="btn btn-sm" id="result-download" download>&darr; Download MP4</a>
+            </div>
+          </div>
+
+          <div class="card player">
+            <div class="video" id="result-video-stage">
+              <video id="result-original-video" playsinline preload="metadata" aria-label="Original English video" hidden></video>
+              <video id="quick-video" playsinline preload="metadata" aria-label="Arabic dub from Dub it"></video>
+              <div class="speaking" id="video-speaking" hidden>
+                <span class="av" id="speaking-av" aria-hidden="true"></span>
+                <div>
+                  <span id="speaking-name"></span>
+                  <small id="speaking-note"></small>
+                </div>
+              </div>
+              <div class="sub-ar" id="video-subtitle" hidden></div>
+            </div>
+
+            <div class="controls">
+              <button type="button" class="play" id="player-play" aria-label="Play">&#x25B6;</button>
+              <span class="tc" id="player-current">0:00</span>
+              <div class="timeline" id="player-timeline" role="slider" tabindex="0"
+                   aria-label="Playback position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <div class="segments" id="timeline-segments" aria-hidden="true"></div>
+                <div class="track" aria-hidden="true"></div>
+                <div class="played" id="timeline-played" aria-hidden="true"></div>
+                <div class="knob" id="timeline-knob" aria-hidden="true"></div>
+              </div>
+              <span class="tc" id="player-duration">0:00</span>
+              <div class="switch" id="quick-player" role="group" aria-label="Audio language"></div>
+            </div>
+          </div>
+
+          <div class="result-notes" id="result-notes" role="status" hidden></div>
+          <p class="message error" id="result-playback-error" role="status" hidden></p>
+          <div class="result-footer">
+            <button type="button" class="ghost" id="result-redub" hidden>Dub it again</button>
+            <button type="button" class="ghost" id="result-new-video">&larr; Dub another video</button>
+          </div>
+        </div>
+
+        <div class="side">
+          <div class="card script">
+            <div class="script-head">
+              <span class="label">Script</span>
+              <span class="chip" id="script-speaker-count"></span>
+            </div>
+            <div class="rows" id="result-script" role="list"></div>
+          </div>
+
+          <div class="card stats">
+            <div class="stat"><b id="stat-lines">0 / 0</b><span>lines dubbed</span></div>
+            <div class="stat"><b id="stat-voices">0</b><span>actor voices</span></div>
+            <div class="stat"><b id="stat-runtime">0:00</b><span>runtime</span></div>
+          </div>
+
+          <div class="card names-card" id="quick-names-card" hidden>
+            <div class="names-head">
+              <span class="label">Character names</span>
+              <button type="button" class="ghost ghost-xs" id="quick-names-toggle">Edit</button>
+            </div>
+            <div class="names" id="quick-name-chips"></div>
+            <form id="quick-names" class="quick-names" hidden>
+              <p class="message">English names are replaced with these Arabic names in every dialect.</p>
+              <ul id="quick-name-list"></ul>
+              <div class="names-actions">
+                <button type="submit" class="btn btn-sm" id="quick-names-save">Save names</button>
+                <button type="button" class="ghost" id="quick-names-cancel">Done</button>
+              </div>
+              <p class="message" id="quick-names-status" role="status"></p>
+            </form>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Edit details: manual transcript review & dub studio -->
+    <details class="edit-tools" id="edit-tools" hidden>
       <summary>Edit transcript and Arabic lines</summary>
-    <section class="card transcript" id="transcript" aria-labelledby="transcript-title" hidden>
-      <div class="transcript-heading">
-        <h2 id="transcript-title">Review transcript</h2>
-        <button type="button" id="analyze-button">Analyze dialogue</button>
+      <div class="edit-stack">
+        <section class="card manual-preview" id="manual-preview" aria-labelledby="preview-title">
+          <div class="preview-heading">
+            <h2 id="preview-title">Original preview</h2>
+            <span id="duration" class="duration" hidden></span>
+          </div>
+          <div id="dub-preview-controls" class="dub-preview-controls" role="group" aria-label="Preview audio" hidden>
+            <button id="dub-english" type="button" aria-pressed="true">English</button>
+            <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
+            <a id="dub-download" class="ghost" download>Download MP4</a>
+          </div>
+          <div class="manual-player">
+            <video id="preview-video" controls playsinline preload="metadata" aria-label="Original video"></video>
+            <video id="dub-video" controls playsinline preload="metadata" aria-label="Arabic dub" hidden></video>
+          </div>
+          <p id="dub-playback-error" class="message error" role="status" hidden></p>
+          <p id="preview-name" class="preview-name" hidden></p>
+          <p id="playback-error" class="message error" role="status" hidden></p>
+        </section>
+
+        <section class="card transcript" id="transcript" aria-labelledby="transcript-title" hidden>
+          <div class="transcript-heading">
+            <h2 id="transcript-title">Review transcript</h2>
+            <button type="button" class="btn btn-sm" id="analyze-button">Analyze dialogue</button>
+          </div>
+          <p class="message" id="analysis-status" role="status">Generate draft text and speaker labels on this Mac.</p>
+          <section id="review-speakers" aria-labelledby="review-speakers-title" hidden>
+            <h3 id="review-speakers-title" tabindex="-1">Speakers</h3>
+            <ul id="speaker-list"></ul>
+          </section>
+          <ol id="dialogue-turns" class="dialogue-turns"></ol>
+          <div id="review-actions" class="review-actions" hidden>
+            <p id="approval-status" class="message" tabindex="-1"></p>
+            <button type="button" class="btn btn-sm" id="approve-button">Approve transcript</button>
+          </div>
+        </section>
+
+        <section class="card dub-studio" id="dub-studio" aria-labelledby="dub-title" hidden>
+          <h2 id="dub-title">Create an Arabic dub</h2>
+          <div class="dub-actions">
+            <label for="dub-dialect">Arabic dialect</label>
+            <select id="dub-dialect"></select>
+            <button id="dub-generate" type="button" class="btn btn-sm">Adapt dialogue</button>
+          </div>
+          <p class="message" id="dub-status" role="status" tabindex="-1"></p>
+          <ol class="dub-lines" id="dub-lines"></ol>
+        </section>
       </div>
-      <p class="message" id="analysis-status" role="status">Generate draft text and speaker labels on this Mac.</p>
-      <section id="review-speakers" aria-labelledby="review-speakers-title" hidden>
-        <h3 id="review-speakers-title" tabindex="-1">Speakers</h3>
-        <ul id="speaker-list"></ul>
-      </section>
-      <ol id="dialogue-turns" class="dialogue-turns"></ol>
-      <div id="review-actions" class="review-actions" hidden>
-        <p id="approval-status" class="message" tabindex="-1"></p>
-        <button type="button" id="approve-button">Approve transcript</button>
-      </div>
-    </section>
-    <section class="card dub-studio" id="dub-studio" aria-labelledby="dub-title" hidden>
-      <h2 id="dub-title">Create an Arabic dub</h2>
-      <div class="dub-actions">
-        <label for="dub-dialect">Arabic dialect</label>
-        <select id="dub-dialect">
-          <option value="palestinian">Palestinian Arabic</option>
-          <option value="egyptian">Egyptian Arabic</option>
-          <option value="saudi">Saudi Arabic</option>
-        </select>
-        <button id="dub-generate" type="button">Adapt dialogue</button>
-      </div>
-      <p class="message" id="dub-status" role="status" tabindex="-1"></p>
-      <ol class="dub-lines" id="dub-lines"></ol>
-    </section>
     </details>
   </main>
 </body>

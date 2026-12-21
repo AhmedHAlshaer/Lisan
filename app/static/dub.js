@@ -25,6 +25,14 @@ let dubRevision = null;
 let dubPoll = null;
 let videoTransfer = null;
 
+function populateManualDialects() {
+  dubDialect.replaceChildren(...window.LC.DIALECTS.map((dialect) => {
+    const option = new Option(dialect.fullName, dialect.id);
+    return option;
+  }));
+  dubDialect.value = window.LC.selectedDialect().id;
+}
+
 function switchDubPreview(target, sync = true) {
   const from = dubVideo.hidden ? originalVideo : dubVideo;
   if (target === from) return;
@@ -250,7 +258,6 @@ dubDialect.addEventListener("change", () => {
 });
 
 function refreshDubReview() {
-  // The review script owns saving and approval. Read its state after it updates its controls.
   const revision = dubUrl && currentDraft?.approved ? currentDraft.revision : null;
   if (revision !== dubRevision) {
     clearTimeout(dubPoll);
@@ -275,13 +282,13 @@ function refreshDubReview() {
 const dubReviewObserver = new MutationObserver(refreshDubReview);
 dubReviewObserver.observe(approvalStatus, { childList: true });
 dubReviewObserver.observe(approveButton, { attributes: true, attributeFilter: ["disabled"] });
+
 document.addEventListener("video-prepared", (event) => {
   clearTimeout(dubPoll);
   dubJobs.clear();
   dubRevision = null;
   dubStatus.textContent = "";
   dubLines.replaceChildren();
-  // The upload handler already set the new original source.
   switchDubPreview(originalVideo, false);
   videoTransfer?.controller.abort();
   videoTransfer = null;
@@ -290,3 +297,5 @@ document.addEventListener("video-prepared", (event) => {
   dubUrl = event.detail.dubUrl;
   refreshDubReview();
 });
+
+populateManualDialects();
