@@ -37,6 +37,85 @@ class ExportManifestTests(unittest.TestCase):
         (self.job / "take.wav").touch()
         self.takes = {**self.identity, "takes": [self.take], "failures": []}
 
+    @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+    def test_aac_retry_only_publishes_a_valid_candidate(self):
+        from unittest.mock import patch
+
+        # Existing mix tests never feed encoded audio back through export validation.
+        # Exercise an unnecessary retry, a lost recoverable dub, and unsafe publication.
+        info = dict(duration=1.0, videoStart=0, videoDuration=1.0,
+                    audioStart=0, audioDuration=1.0)
+        model = self.job / "fixture.onnx"
+        model.touch()
+        target = self.job / render.OUTPUT_NAME
+        for case, overshoot_db, retry_peak, bad_timeline, attempts, error in (
+            ("clean", 0, None, False, 1, ""),
+            ("recoverable", 1, None, False, 2, ""),
+            ("still loud", 1, 1.01, False, 2, "exceeds the peak limit"),
+            ("invalid timeline", 1, None, True, 2, "changed the playback timeline"),
+        ):
+            with self.subTest(case=case):
+                target.write_bytes(b"previous export")
+                peaks = []
+                decoded = None
+
+                def write(path, rate, samples):
+                    with path.open("wb") as stream:
+                        np.save(stream, samples)
+
+                def run(command, message):
+                    nonlocal decoded
+                    if command[0] == "/usr/bin/afconvert":
+                        with command[-2].open("rb") as stream:
+                            pcm = np.load(stream)
+                        peaks.append(float(np.max(np.abs(pcm))))
+                        decoded = pcm * 10 ** (overshoot_db / 20)
+                        if len(peaks) == 2 and retry_peak is not None:
+                            decoded[0, 0] = retry_peak
+                    elif command[1] == "mux":
+                        self.assertEqual(command[2], self.source)
+                        command[-1].write_bytes(str(len(peaks)).encode())
+
+                def inspect(helper, path, message):
+                    if path != self.source and bad_timeline and len(peaks) == 2:
+                        return dict(info, videoDuration=0.5)
+                    return info
+
+                def decode(path, *args, **kwargs):
+                    if path == self.source:
+                        return np.zeros((render.RATE, 2), dtype=np.float32), 1.0
+                    if path == self.job / "take.wav":
+                        return np.zeros((render.RATE // 4, 1), dtype=np.float32), 0.25
+                    return decoded, len(decoded) / render.RATE
+
+                with patch.dict("sys.modules", {
+                    "scipy.io.wavfile": type("WaveIO", (), {"write": write}),
+                    "app.export.separate": type("Separator", (), {
+                        "background": lambda original, _: original,
+                    }),
+                }), patch.multiple(
+                    render, _run=run, _inspect=inspect, _decode=decode,
+                    mix_audio=lambda *args: np.full((render.RATE, 2), 0.97, dtype=np.float32),
+                ):
+                    failure = ""
+                    try:
+                        render.export_dub(self.source, self.review, self.takes, "palestinian",
+                                          self.job, separator_model=model)
+                    except ValueError as exc:
+                        failure = str(exc)
+
+                if error:
+                    self.assertIn(error, failure)
+                    self.assertEqual(target.read_bytes(), b"previous export")
+                else:
+                    self.assertEqual(failure, "")
+                    self.assertEqual(target.read_bytes(), str(attempts).encode())
+                    self.assertLess(np.max(np.abs(decoded)), 0.995)
+                self.assertEqual(len(peaks), attempts)
+                self.assertAlmostEqual(peaks[0], 0.97)
+                if attempts == 2:
+                    self.assertLess(peaks[1], peaks[0])
+
     def test_missing_take_stops_before_any_final_export(self):
         self.takes["takes"].clear()
         with self.assertRaisesRegex(ValueError, r"turn-1.*Retry"):
