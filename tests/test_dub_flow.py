@@ -625,6 +625,26 @@ class DubItTest(unittest.TestCase):
                              [(2, 4, "speaker-1"), (4, 6, "speaker-1")])
             # Saudi kept one line, then its single automatic retry voiced it.
             self.assertEqual([call[0] for call in stages.calls].count("voice"), 3)
+            self.assertEqual(snapshot["speakers"], [{"id": "speaker-1", "name": "Speaker 1"}])
+            self.assertEqual(snapshot["dialects"][1]["script"], [
+                {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+                 "start": 2, "end": 4, "english": "Where are you?", "arabic": "وين رايح"},
+                {"turnId": "turn-2", "speakerId": "speaker-1", "speaker": "Speaker 1",
+                 "start": 4, "end": 6, "english": "Now Go.", "arabic": "وين رايح"},
+            ])
+
+    def test_dub_job_snapshot_includes_script_when_adapted(self):
+        from app.dub_jobs import DubJob
+        review = sample_review(ORIGINAL)
+        job = DubJob(Path("/tmp"), Path("/tmp"), "/media/u/dub/j", review, "egyptian", stage="done")
+        self.assertNotIn("script", job.snapshot())
+        job.adapted = {**source_identity(review, "egyptian"), "lines": [
+            {**line_identity(review["turns"][0]), "text": "رايح فين؟", "issues": []}
+        ]}
+        self.assertEqual(job.snapshot()["script"], [
+            {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 2, "end": 4, "english": "Where are you going?", "arabic": "رايح فين؟"}
+        ])
 
 
 class ClipEndSlackTest(unittest.TestCase):
