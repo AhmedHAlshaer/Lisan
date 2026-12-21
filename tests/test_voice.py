@@ -13,7 +13,7 @@ from app.voice import local
 from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
-from tools.take_selection import StopReason
+from tools.take_selection import StopReason, review_take
 
 
 class LocalModelTests(unittest.TestCase):
@@ -456,8 +456,40 @@ class VoiceStageTests(unittest.TestCase):
         line = {"start": 0, "end": 3.03, "text": "عندنا"}
         self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], 0.35 + 5 / 13)
 
+    def test_screening_finds_word_loss_even_with_spelling_changes(self):
+        # A long matching line can hide an omitted word when another word changes spelling.
+        cases = (
+            ("النهارده من دواعي سروري اني اقابلك يا انسه مها",
+             "النهارده من دواعي سرور نقابلك يا انسمها"),
+            ("ليه نقلتي شنطه مدرستي الجديده هناك",
+             "لنقلتي شنطه مدرستي الجديده هناك"),
+            ("حطيت علبه نحل صغيره جنب سور الحديقه", "حطيت علشان حل صغيره جنب سور الحديقه"),
+            ("اتصل بيا عشان لو المروحه وقفت", "اتصل بيا عشان لو الموقف"),
+            ("الكتاب الازرق فوق الرف جنب الباب", "الازرق الكتاب فوق الرف جنب الباب"),
+        )
+        for expected, heard in cases:
+            with self.subTest(expected=expected):
+                self.assertIn("missing_words", review_take(expected, heard, StopReason.COMPLETE).issues)
+
+    def test_screening_requires_the_final_letter(self):
+        # A nearly identical final word used to pass the suffix similarity gate.
+        for expected, heard in (
+            ("انا مبسوطه", "انا مبسوط"),
+            ("ده كرسي", "ده كرس"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn("ending_unconfirmed", review_take(expected, heard, StopReason.COMPLETE).issues)
+
+    def test_screening_accepts_spacing_and_nonfinal_spelling_variants(self):
+        for expected, heard in (
+            ("هاتلي الكتاب", "هات لي الكتاب"),
+            ("هات لي الكتاب", "هاتلي الكتاب"),
+            ("بص على النحله فوق الزهره", "بص على النحل فوق الزهرة"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertTrue(review_take(expected, heard, StopReason.COMPLETE).eligible)
+
     def test_screening_reads_digits_as_number_words(self):
-        from tools.take_selection import review_take
         result = review_take("أربعة، تلاتة، اتنين، واحد", "4 3 2 1", StopReason.COMPLETE)
         self.assertEqual(result.issues, ())
 
