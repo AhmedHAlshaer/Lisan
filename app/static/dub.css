@@ -167,17 +167,12 @@
   field-sizing: content;
   resize: vertical;
   padding: 9px 11px;
-  border: 1px solid var(--line-2);
-  border-radius: 8px;
-  background: #14101c;
-  color: inherit;
   font-size: 14px;
   line-height: 1.5;
 }
 
 .dub-lines textarea {
   flex: 1 1 16rem;
-  font-family: "IBM Plex Sans Arabic", "Geeza Pro", sans-serif;
   font-size: 16px;
 }
 
@@ -246,9 +241,6 @@
   width: min(8em, 100%);
   min-height: 36px;
   padding: 6px 8px;
-  border: 1px solid var(--line-2);
-  border-radius: 8px;
-  background: #14101c;
   font-variant-numeric: tabular-nums;
 }
 
@@ -283,22 +275,6 @@
   margin-top: 14px;
 }
 
-.dub-preview-controls button {
-  padding: 8px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--line-2);
-  background: #1c1724;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.dub-preview-controls button[aria-pressed="true"] {
-  background: linear-gradient(160deg, #3d2444, #2a1f33);
-  border-color: #e9a7d888;
-  color: #fff;
-}
-
 .dub-lines {
   display: grid;
   gap: 14px;
@@ -325,23 +301,6 @@
   align-items: center;
   gap: 10px;
   margin-bottom: 8px;
-}
-
-.dub-lines button {
-  padding: 9px 14px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--btn);
-  color: #2a1530;
-  font-size: 13px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.dub-lines button:disabled {
-  background: #31273b;
-  color: #9b8ca6;
-  cursor: default;
 }
 
 @media (max-width: 640px) {

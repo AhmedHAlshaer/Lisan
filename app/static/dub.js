@@ -27,7 +27,9 @@ let videoTransfer = null;
 
 function populateManualDialects() {
   dubDialect.replaceChildren(...window.LC.DIALECTS.map((dialect) => {
-    const option = new Option(dialect.fullName, dialect.id);
+    const label = dialect.ready ? dialect.fullName : `${dialect.fullName} (Coming next)`;
+    const option = new Option(label, dialect.id);
+    option.disabled = !dialect.ready;
     return option;
   }));
   dubDialect.value = window.LC.selectedDialect().id;
@@ -121,6 +123,7 @@ function renderDubLines(job) {
     english.textContent = `${line.start.toFixed(2)} s · ${turn?.text ?? line.turnId}`;
     const form = document.createElement("form");
     const field = document.createElement("textarea");
+    field.className = "field ar";
     field.lang = "ar";
     field.dir = "rtl";
     field.rows = 2;
@@ -130,6 +133,7 @@ function renderDubLines(job) {
     field.value = job.draft.get(line.turnId) ?? line.text ?? "";
     const confirm = document.createElement("button");
     confirm.type = "submit";
+    confirm.className = "btn btn-sm";
     const feedback = document.createElement("p");
     feedback.className = "message";
     feedback.textContent = line.issues.map((issue) => ({
@@ -250,11 +254,19 @@ dubGenerate.addEventListener("click", () => {
   }
 });
 
-dubDialect.addEventListener("change", () => {
+function handleDialectChange() {
+  if (dubRevision === null) return;
   const job = selectedDub();
   renderDub(job);
   if (job.result && taskStages.has(job.result.stage)) pollDub(job);
   else clearTimeout(dubPoll);
+}
+
+dubDialect.addEventListener("change", handleDialectChange);
+document.addEventListener("dialect-changed", (event) => {
+  if (!event.detail?.ready) return;
+  dubDialect.value = event.detail.id;
+  handleDialectChange();
 });
 
 function refreshDubReview() {
