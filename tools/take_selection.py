@@ -2,12 +2,20 @@
 
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 
 _ARABIC_VARIANTS = str.maketrans("أإآٱىؤئگة", "اااايويکه")
 _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
+_FILLERS = {
+    "ah": re.compile(r"(?:ا+ه+|a+h+)"),
+    "oh": re.compile(r"(?:ا+(?:و+ه+|و{2,})|o+h+)"),
+    "hmm": re.compile(r"(?:ه*م{2,}|h+m+|m{2,})"),
+    "ugh": re.compile(r"(?:ا+[غخ]+|u+g+h+)"),
+    "um": re.compile(r"(?:ا+م{2,}|u+[mh]+)"),
+}
 
 
 class StopReason(str, Enum):
@@ -50,6 +58,17 @@ def _similarity(expected: str, actual: str) -> float:
     return SequenceMatcher(None, expected, actual, autojunk=False).ratio()
 
 
+def _filler_kind(word: str) -> str | None:
+    return next((kind for kind, pattern in _FILLERS.items() if pattern.fullmatch(word)), None)
+
+
+def _word_ending_confirmed(ending: str, heard: str) -> bool:
+    lower = max(1, len(ending) - 1)
+    upper = min(len(heard), len(ending) + 1)
+    threshold = 0.75 if len(ending) <= 3 else 0.66
+    return any(_similarity(ending, heard[-n:]) >= threshold for n in range(lower, upper + 1))
+
+
 def _unexpected_repeat(expected: list[str], spoken: list[str]) -> bool:
     target = "".join(expected)
     heard = "".join(spoken)
@@ -88,6 +107,13 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     if not spoken:
         return Review(0.0, (*issues, "no_verified_speech"))
 
+    expected_kinds = [_filler_kind(word) for word in words]
+    spoken_kinds = [_filler_kind(word) for word in spoken]
+    if Counter(filter(None, spoken_kinds)) - Counter(filter(None, expected_kinds)):
+        issues.append("unexpected_filler")
+    words = [kind or word for word, kind in zip(words, expected_kinds)]
+    spoken = [kind or word for word, kind in zip(spoken, spoken_kinds)]
+
     target = "".join(words)
     heard = "".join(spoken)
     similarity = _similarity(target, heard)
@@ -99,11 +125,9 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
         issues.append("missing_words")
     if similarity < 0.74:
         issues.append("transcript_mismatch")
-    # ASR may join a prefix to the last word or spell an Arabic vowel differently.
-    ending = words[-1]
-    lower = max(1, len(ending) - 1)
-    upper = min(len(heard), len(ending) + 1)
-    ending_score = max((_similarity(ending, heard[-n:]) for n in range(lower, upper + 1)), default=0.0)
-    if ending_score < (0.75 if len(ending) <= 3 else 0.66):
+    ending_kind = expected_kinds[-1]
+    ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
+                        _word_ending_confirmed(words[-1], heard))
+    if not ending_confirmed:
         issues.append("ending_unconfirmed")
     return Review(similarity, tuple(issues))

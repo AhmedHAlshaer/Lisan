@@ -42,6 +42,60 @@ class TakeSelectionTests(TestCase):
         text = "هلا هلا يا شاطر"
         self.assertTrue(review_take(text, text, StopReason.COMPLETE).eligible)
 
+    def test_unscripted_vocalization_fails_even_when_all_dialogue_is_present(self):
+        result = review_take("أهلاً يا فندم", "آآه أهلاً يا فندم", StopReason.COMPLETE)
+        self.assertIn("unexpected_filler", result.issues)
+
+    def test_scripted_reaction_is_allowed_but_extra_reaction_fails(self):
+        script = "آه، افتكرت اسمها."
+        self.assertTrue(review_take(script, "آه افتكرت اسمها", StopReason.COMPLETE).eligible)
+        result = review_take(script, "آه آه افتكرت اسمها", StopReason.COMPLETE)
+        self.assertIn("unexpected_filler", result.issues)
+
+    def test_unscripted_hum_fails_in_short_and_held_spellings(self):
+        script = "بدنا نخيم هون"
+        for heard in ("hm بدنا نخيم هون", "hmm بدنا نخيم هون",
+                      "hmmmm بدنا نخيم هون", "همم بدنا نخيم هون"):
+            with self.subTest(heard=heard):
+                self.assertIn("unexpected_filler",
+                              review_take(script, heard, StopReason.COMPLETE).issues)
+
+    def test_held_scripted_reaction_matches_its_plain_spelling(self):
+        self.assertTrue(review_take("آه؟", "آه", StopReason.COMPLETE).eligible)
+        self.assertTrue(review_take("آه؟", "آهههه", StopReason.COMPLETE).eligible)
+
+    def test_cut_off_reaction_still_reports_an_unconfirmed_ending(self):
+        self.assertIn("ending_unconfirmed",
+                      review_take("آه؟", "آ", StopReason.COMPLETE).issues)
+
+    def test_scripted_held_reaction_is_kept_and_an_unscripted_one_fails(self):
+        self.assertTrue(review_take("Ahhh!", "Ahhh!", StopReason.COMPLETE).eligible)
+        self.assertIn("unexpected_filler",
+                      review_take("خلاص", "Ahhh خلاص", StopReason.COMPLETE).issues)
+
+    def test_ordinary_arabic_words_are_not_fillers(self):
+        self.assertNotIn("unexpected_filler",
+                         review_take("هو أخوه", "هم أخوه", StopReason.COMPLETE).issues)
+
+    def test_held_oh_without_heh_is_a_filler_but_the_conjunction_is_not(self):
+        self.assertIn("unexpected_filler", review_take(
+            "بدنا نخيم هون", "أووو بدنا نخيم هون", StopReason.COMPLETE).issues)
+        self.assertTrue(review_take(
+            "بدنا نخيم أو نرجع", "بدنا نخيم او نرجع", StopReason.COMPLETE).eligible)
+        self.assertNotIn("unexpected_filler", review_take(
+            "بدنا نخيم ونرجع", "بدنا نخيم أو نرجع", StopReason.COMPLETE).issues)
+
+    def test_scripted_hum_matches_with_or_without_heh(self):
+        result = review_take("همم؟", "ممم", StopReason.COMPLETE)
+        self.assertTrue(result.eligible, result.issues)
+        self.assertEqual(result.similarity, 1.0)
+
+    def test_unrelated_final_word_cannot_confirm_a_scripted_reaction(self):
+        for heard in ("ياه", "آه ياه"):
+            with self.subTest(heard=heard):
+                self.assertIn("ending_unconfirmed", review_take(
+                    "آهههه؟", heard, StopReason.COMPLETE).issues)
+
     def test_explicit_end_on_last_token_counts_as_complete(self):
         self.assertEqual(generation_stop(token_count=100, token_limit=100, eos=True),
                          StopReason.COMPLETE)
