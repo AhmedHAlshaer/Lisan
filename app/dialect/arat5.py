@@ -26,6 +26,8 @@ def translate_arat5(dialect, context, targets):
         MODEL_DIR, local_files_only=True, dtype=torch.float32, weights_only=True,
     ).eval()
     # This checkpoint ships a distinct output head. Forcing a tie corrupts generation.
+    # Its fixed task prefix translates each source line in isolation, not a scene with
+    # speaker/listener metadata. Keep it as an unconfirmed, context-free fallback.
     source = {turn["id"]: turn["text"] for turn in context}
     prompts = [f"translate English to {dialect.title()} Arabic: {source[turn_id]}" for turn_id in targets]
     lines = {}

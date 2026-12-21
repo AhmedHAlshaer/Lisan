@@ -92,9 +92,93 @@ its original audio in the export and is listed as kept English, as long as at
 least one line was voiced; with no voiced line at all the dub fails. A provider whose runtime is
 missing or cannot start is skipped, so a machine with only one runtime still dubs.
 
+## Actor voices
+
+With `--voices actors` each speaker is voiced from a copy of the original
+actor. The default is `--voices designed` converted to the actor (below), which
+kept the Egyptian delivery better by ear on 2026-12-20. With `--source-wav`, a speaker with two or more calm, audible,
+non-overlapping turns gets one sample of up to 12 s of them, longest first, with
+0.25 s gaps between. One turn is often mostly silence, and a voice copied from one
+drifts. The joined sample's window names its first turn. A speaker with one calm
+turn keeps the reference above.
+
+A speaker with less than 3 s of calm, clean speech gets a designed voice instead
+(see below), when OmniVoice and the gender classifier are available. Every other
+speaker keeps their actor. The decision is saved in `designed-voices.json` like any
+designed voice, so `{}` there means every speaker copies their actor.
+
+The gender classifier also screens each take of a copied actor. A take is rejected
+as `wrong_voice` when the classifier is at least 80% sure it has the other gender's
+voice. The retry uses the speaker's alternate reference, and such a take is never
+kept as best effort. Speakers whose gender is unclear, designed voices and takes
+under 0.5 s are not screened.
+
+### Cleaning the actors' samples
+
+`--clean-references` removes music and noise from each copied actor's samples with
+ClearerVoice (`MossFormer2_SE_48K`) before they are used. It is off by default until
+a listening test shows it helps. The server takes the same `--clean-references`
+setting and passes it to every voice run. Designed voices are never cleaned.
+
+ClearerVoice runs in its own runtime, `$voice_home/enhance-venv` by default
+(`--enhance-python`), with its checkpoints in `$voice_home/clearvoice`
+(`--enhance-models`). Each cleaned copy is written beside its sample as
+`<name>-clean.wav` at the sample's own rate and keeps the sample's source window.
+If the runtime is missing, fails, or takes longer than 15 minutes, the stage logs a
+warning, removes any partial copies and uses the uncleaned samples, so the dub
+still finishes. The app runs the voice stage offline, so download the checkpoint
+once by running the voice stage with `--clean-references` from a terminal.
+
+### Converting takes to the actor
+
+`--convert-to-actor` changes each take's voice to its actor's with Seed-VC, keeping
+the wording, timing and pronunciation the voice model gave it. Screening checks the
+converted take, and its `provider` reads, for example, `omnivoice+seed-vc`. The voice
+CLI leaves it off unless asked; the server turns it on (`--no-convert-to-actor` turns
+it off). A speaker without an actor sample is left as voiced.
+
+Seed-VC invents sound where a take is silent, such as a burst just after the last
+word, so a converted take keeps the original's length and only sounds within 40 ms
+of the original's speech (10 ms frames within 50 dB of its loudest, with 10 ms
+fades). Seed-VC can also blur a short line, such as a one-word greeting or a name,
+past recognition. Each converted take is therefore transcribed and screened like any
+take; one that no longer says its line keeps the provider's voice, and its
+`provider` has no `+seed-vc`.
+
+Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
+(`--seedvc-python`), from a Seed-VC checkout in `$voice_home/seed-vc-src`
+(`--seed-vc`), and writes its log to `conversion.log` in the job directory. If it
+doesn't start within 10 minutes, the stage uses the unconverted voices. A take that
+fails to convert stays as voiced. If one take takes longer than 2 minutes, the stage
+stops Seed-VC and every later take stays as voiced, so a stuck worker can't hold up
+the dub. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
+ear over both plain designed voices and copied actors, on two Egyptian clips.
+
+### Comparing the approaches by ear
+
+Copying the actor directly can carry the English accent of the sample into the
+Arabic. Speaking with a designed dialect voice and converting it to the actor may
+avoid that. To compare them on one clip, copy the job directory once per approach
+(the choice of designed voices is saved per job) and run, from the repository root:
+
+```sh
+py="$voice_home/omnivoice-venv/bin/python"
+voice() {  # voice <job copy> [settings...]
+  "$py" -B -m app.voice "$1" "$1/review.json" saudi "$1/adapted.json" \
+    --source-wav "$1/analysis.wav" --provider omnivoice "${@:2}"
+}
+voice "$job_dir-designed"
+voice "$job_dir-direct" --voices actors
+voice "$job_dir-convert" --convert-to-actor
+```
+
+Each run lists its takes in its `voice.json`. Listen for likeness to the actor,
+accent, complete lines and each speaker keeping one voice, in each dialect, on at
+least two clips.
+
 ## Designed voices
 
-By default (`--voices designed`) each speaker is voiced from a clean designed
+With `--voices designed` (the default) every speaker is voiced from a clean designed
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
@@ -105,8 +189,8 @@ pitch"; the speaker who talks most gets the first) and every line is spoken from
 The first voice pass of a job settles its voices once in `designed-voices.json`
 (created only if absent, never replaced; a pass that loses a race uses the winner's voices) with each pass's samples in a fresh folder under `designed-voices/`; those
 two paths are reserved. Every later pass and the fallback provider reuse that decision,
-so a speaker never changes voice mid-dub. That is why the dub server now runs
+so a speaker never changes voice mid-dub. That is why the dub server runs
 OmniVoice first: a first pass by Chatterbox, which cannot design, settles the job on
 copied actors. A speaker whose gender is unclear, a speaker beyond the nine
 descriptions per gender, a missing classifier, or a failed design keeps the copied
-actor voice. Use `--voices actors` to copy the source voices as before.
+actor voice.

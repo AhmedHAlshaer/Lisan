@@ -536,6 +536,96 @@ class DraftTests(unittest.TestCase):
         self.assertEqual([(text, start) for start, _, _, text in result], [("Look.", 4.0), ("There!", 9.8)])
 
 
+class SplitSentenceTest(unittest.TestCase):
+    """A sentence that runs on with no pause belongs to one speaker (#123)."""
+
+    PEPPER = [("I", 10.0, 10.15), ("would", 10.15, 10.35), ("like", 10.35, 10.55), ("eight", 10.55, 10.75),
+              ("pumpkin", 10.8, 11.2), ("stars,", 11.2, 11.6), ("please.", 11.6, 12.1)]
+
+    def draft(self, pieces, gap=0.05):
+        """Speaker-2 says the first piece and speaker-1 the second, `gap` seconds later."""
+        first, second = pieces
+        words, spans, clock = [], [], 10.0
+        for speaker, piece in (("speaker-2", first), ("speaker-1", second)):
+            start = clock
+            for text, seconds in piece:
+                words.append(word(text, clock, clock + seconds))
+                clock += seconds
+            spans.append((start, clock, speaker))
+            clock += gap
+        return turns(words, spans)
+
+    def test_sentence_split_across_speakers_goes_to_the_speaker_heard_most(self):
+        cases = [
+            # The Pepper & Carrot customer: the longer second half wins the whole sentence.
+            ([("I", 0.15), ("would", 0.2), ("like", 0.2), ("eight", 0.2)],
+             [("pumpkin", 0.4), ("stars,", 0.4), ("please.", 0.5)], "speaker-1", 12.1),
+            ([("I", 0.15), ("would", 0.2), ("like", 0.2), ("eight", 0.2), ("pumpkin", 0.4), ("stars,", 0.4)],
+             [("please.", 0.3)], "speaker-2", 11.9),
+        ]
+        for first, second, owner, end in cases:
+            with self.subTest(owner=owner):
+                result = self.draft((first, second))
+                self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                                 [(owner, "I would like eight pumpkin stars, please.")])
+                self.assertEqual((result[0][0], round(result[0][1], 2)), (10.0, end))
+
+    def test_joined_sentence_keeps_the_overlap_note_and_is_marked_suggested(self):
+        draft = make_draft([word(text, start, end) for text, start, end in self.PEPPER], SPEAKERS,
+                           [(10.0, 10.75, "speaker-2"), (10.8, 12.1, "speaker-1")], [(10.2, 10.3)], 60)
+        self.assertEqual([(t["speakerId"], t["overlap"], t["speakerSuggested"]) for t in draft["turns"]],
+                         [("speaker-1", True, True)])
+
+    def test_only_the_split_sentence_changes_speaker(self):
+        words = [word("Hello.", 9.0, 9.6)] + [word(text, start, end) for text, start, end in self.PEPPER]
+        spans = [(9.0, 10.75, "speaker-2"), (10.8, 12.1, "speaker-1")]
+        self.assertEqual([(speaker, text) for _, _, speaker, text in turns(words, spans)],
+                         [("speaker-2", "Hello."), ("speaker-1", "I would like eight pumpkin stars, please.")])
+
+    def test_cut_off_interruption_stays_split(self):
+        for cut in ("would—", "would-", "would…", "would..."):
+            with self.subTest(cut=cut):
+                result = self.draft(([("I", 0.2), (cut, 0.3)], [("no,", 0.3), ("listen", 0.4), ("to", 0.2),
+                                                                 ("me.", 0.4)]))
+                self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                                 [("speaker-2", f"I {cut}"), ("speaker-1", "no, listen to me.")])
+
+    def test_reply_that_starts_its_own_sentence_stays_split(self):
+        result = self.draft(([("I", 0.2), ("would", 0.3)], [("No!", 0.4), ("Stop", 0.3), ("that.", 0.4)]))
+        self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                         [("speaker-2", "I would"), ("speaker-1", "No! Stop that.")])
+
+    def test_piece_ending_a_sentence_stays_split(self):
+        result = self.draft(([("I", 0.2), ("want", 0.2), ("eight.", 0.4)],
+                             [("pumpkin", 0.4), ("stars,", 0.4), ("please.", 0.5)]))
+        self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                         [("speaker-2", "I want eight."), ("speaker-1", "pumpkin stars, please.")])
+
+    def test_pause_between_pieces_keeps_them_split(self):
+        first = [("I", 0.25), ("would", 0.25), ("like", 0.25), ("eight", 0.25)]
+        second = [("pumpkin", 0.5), ("stars,", 0.25), ("please.", 0.5)]
+        for gap in (0.5, 0.75):
+            with self.subTest(gap=gap):
+                result = self.draft((first, second), gap=gap)
+                self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                                 [("speaker-2", "I would like eight"), ("speaker-1", "pumpkin stars, please.")])
+
+    def test_two_complete_sentences_from_two_speakers_stay_split(self):
+        first = [(text, 0.3) for text in "I went to the market this morning.".split()]
+        second = [(text, 0.3) for text in "We should cook dinner together tonight.".split()]
+        result = self.draft((first, second))
+        self.assertEqual([(speaker, text) for _, _, speaker, text in result],
+                         [("speaker-2", "I went to the market this morning."),
+                          ("speaker-1", "We should cook dinner together tonight.")])
+
+    def test_run_on_longer_than_one_turn_keeps_its_speakers(self):
+        # Without punctuation for longer than a turn may last, the transcript is no evidence of one sentence.
+        first = [(text, 0.5) for text in "so we walked down to the market and then".split()]
+        second = [(text, 0.5) for text in "we bought some bread and cheese for".split()]
+        result = self.draft((first, second))
+        self.assertEqual([speaker for _, _, speaker, _ in result], ["speaker-2", "speaker-1"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

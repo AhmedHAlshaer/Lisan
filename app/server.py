@@ -483,7 +483,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
 
-def main():
+def make_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--analysis-python", type=Path, default=VOICE_TEST_DIR / "omnivoice-venv/bin/python")
@@ -494,14 +494,27 @@ def main():
     parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
     parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--separator-model", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--clean-references", action="store_true",
+                        help="remove music and noise from the actors' samples first (needs ClearerVoice)")
+    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=True,
+                        help="convert every take's voice to its actor's; without Seed-VC the takes stay as voiced")
+    parser.add_argument("--voices", choices=("actors", "designed"),
+                        help="which voice speaks each line (default: the voice CLI's own)")
+    return parser
+
+
+def main():
+    args = make_parser().parse_args()
     voice_python = args.voice_python or VOICE_TEST_DIR / f"{args.voice_provider}-venv/bin/python"
     fallback = "chatterbox" if args.voice_provider == "omnivoice" else "omnivoice"
     fallback_python = VOICE_TEST_DIR / f"{fallback}-venv/bin/python"
     dub_stages = LocalStages(voice_python.absolute(), args.voice_provider, args.export_python.absolute(),
                              args.separator_model.absolute() if args.separator_model else None,
                              fallback_python.absolute() if fallback_python.is_file() else None, fallback,
-                             args.review_dir.absolute() / "names")
+                             args.review_dir.absolute() / "names",
+                             tuple(option for option, chosen in (("--clean-references", args.clean_references),
+                                                                 ("--convert-to-actor", args.convert_to_actor))
+                                   if chosen) + (("--voices", args.voices) if args.voices else ()))
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

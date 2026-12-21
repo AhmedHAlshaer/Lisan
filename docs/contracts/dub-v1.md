@@ -21,7 +21,8 @@ uses only confirmed lines.
 The voice job receives `references`, an array with one entry per referenced
 speaker. Each entry has `speakerId`, `start`, `end` from the original source,
 and `audioPath` for the extracted reference. Keep reference identity tied to
-the same speaker across the clip.
+the same speaker across the clip. A reference's audio may join several clean
+turns of its speaker; its window then names the first of them.
 
 The voice result includes `takes` and `failures`. Each confirmed adapted line
 must have exactly one accepted take or one failure for its `turnId`. Both

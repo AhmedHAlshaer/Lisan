@@ -6,7 +6,7 @@ import unittest
 import wave
 from pathlib import Path
 
-from app.voice.generate import Strategy, generate_takes
+from app.voice.generate import Strategy, generate_takes, transcribe_once
 from unittest import mock
 
 from app.voice import local
@@ -99,6 +99,28 @@ def inputs():
         {"speakerId": "b", "start": 3, "end": 4, "audioPath": "b.wav"},
     ]
     return review, adapted, refs
+
+
+class TranscribeOnceTests(unittest.TestCase):
+    def test_a_take_is_heard_once_until_its_audio_is_replaced(self):
+        heard = []
+
+        def transcribe(path):
+            heard.append(Path(path).read_bytes())
+            return f"take {len(heard)}"
+        transcribed = transcribe_once(transcribe)
+        with tempfile.TemporaryDirectory() as temporary:
+            take = Path(temporary) / "take.wav"
+            audio(take)
+            self.assertEqual([transcribed(take), transcribed(take)], ["take 1", "take 1"])
+            self.assertEqual(len(heard), 1)
+            replacement = Path(temporary) / "plain.wav"
+            with wave.open(str(replacement), "wb") as stream:
+                stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                stream.writeframes(struct.pack("<hh", -200, 200) * 2000)
+            replacement.replace(take)  # as a conversion that lost words restores the plain take
+            self.assertEqual(transcribed(take), "take 2")
+            self.assertEqual(len(heard), 2, "replaced audio is heard again")
 
 
 class VoiceStageTests(unittest.TestCase):
@@ -287,7 +309,7 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
 
     def run_line_attempts(self, outcomes):
-        """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text)."""
+        """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text[, provider name])."""
         review, adapted, refs = inputs()
         review["turns"][1]["start"] = adapted["lines"][1]["start"] = 2  # no silence to run on into
         for line in adapted["lines"][1:]:
@@ -299,7 +321,8 @@ class VoiceStageTests(unittest.TestCase):
 
             def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
                 calls.append((reference.name, strategy))
-                result, _ = outcomes[attempt - 1]
+                result, _, *named = outcomes[attempt - 1]
+                self.name = named[0] if named else "test"
                 if isinstance(result, StopReason):
                     return result
                 with wave.open(str(path), "wb") as stream:
@@ -340,6 +363,14 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
         self.assertIn("best_effort", manifest["takes"][0]["checks"])
         self.assertEqual(manifest["failures"], [])
+
+    def test_a_best_effort_take_names_the_provider_that_voiced_it(self):
+        # A later attempt can be converted (its name changes) while an earlier one is kept.
+        _, manifest = self.run_line_attempts([(1.0, "بدنا نخييييييييييم هون", "test"),
+                                              (1.0, "بدنا", "test+seed-vc"),
+                                              (1.0, "كلام تاني", "test+seed-vc")])
+        self.assertIn("best_effort", manifest["takes"][0]["checks"])
+        self.assertEqual(manifest["takes"][0]["provider"], "test")
 
     def test_a_take_missing_a_word_is_never_kept_as_best_effort(self):
         # A dropped word can be a negation that reverses the approved meaning.
