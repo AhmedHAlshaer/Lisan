@@ -15,20 +15,28 @@
     return STEPS.includes(step) ? step : (previous || "listening");
   }
 
+  function hasCompleteTranslation(script) {
+    return Array.isArray(script)
+      && script.length > 0
+      && script.every((line) => typeof line?.arabic === "string" && line.arabic.trim().length > 0);
+  }
+
   function failedStepIndex(snapshot, run, lastActiveStep) {
     const tracked = STEPS.includes(lastActiveStep) ? STEPS.indexOf(lastActiveStep) : 0;
     let inferred = 0;
-    if (run?.script?.length) inferred = STEPS.indexOf("voicing");
-    else if (snapshot?.script?.length) inferred = STEPS.indexOf("translating");
+    if (hasCompleteTranslation(run?.script)) inferred = STEPS.indexOf("voicing");
+    else if (run?.script?.length || snapshot?.script?.length) inferred = STEPS.indexOf("translating");
     return Math.max(tracked, inferred);
   }
 
-  function stepStates(snapshot, run, lastActiveStep) {
-    const step = effectiveStep(snapshot, run);
+  function stepStates(snapshot, run, lastActiveStep, { pollFailed = false } = {}) {
+    const rawStep = effectiveStep(snapshot, run);
+    const step = pollFailed && snapshot?.running ? "failed" : rawStep;
+    const active = nextLastActiveStep(lastActiveStep, rawStep);
     const reached = step === "done"
       ? STEPS.length
       : step === "failed"
-        ? failedStepIndex(snapshot, run, lastActiveStep)
+        ? failedStepIndex(snapshot, run, active)
         : STEPS.indexOf(step);
     const states = STEPS.map((key, index) => {
       const state = step === "failed" && index === reached
@@ -40,7 +48,12 @@
             : "wait";
       return { key, state };
     });
-    return { effectiveStep: step, reached, states };
+    return { effectiveStep: step, states };
+  }
+
+  function pollErrorMessage(status, serverError) {
+    if (status === 404) return "Prepare the video again before dubbing it.";
+    return serverError || "The dub status could not be read.";
   }
 
   function decideScreenState({
@@ -49,6 +62,7 @@
     preserveScreen = false,
     polling = false,
     pollFailed = false,
+    pollStatus = null,
   }) {
     const dialects = snapshot?.dialects || [];
     const finished = dialects.filter((run) => Boolean(run.videoUrl));
@@ -62,7 +76,7 @@
       screen = currentScreen || "upload";
     } else if (activeRun) {
       screen = "dubbing";
-    } else if (preserveScreen && currentScreen) {
+    } else if (preserveScreen && (currentScreen === "upload" || currentScreen === "result")) {
       screen = currentScreen;
     } else if (producedVideo) {
       screen = "result";
@@ -79,7 +93,7 @@
       countDubbedLines: finished.length > 0 && !snapshot?.stale,
       canGoBack: !polling,
       showErrorActions: Boolean(pollFailed) || Boolean(snapshot && !snapshot.running && !producedVideo),
-      retryAction: pollFailed && snapshot?.running ? "poll" : "start",
+      retryAction: pollFailed && snapshot?.running && pollStatus !== 404 ? "poll" : "start",
       showNamesCard: !polling && !activeRun && nameCount > 0,
     };
   }
@@ -114,6 +128,7 @@
     effectiveStep,
     nextLastActiveStep,
     failedStepIndex,
+    pollErrorMessage,
     stepStates,
     decideScreenState,
     linePresentation,

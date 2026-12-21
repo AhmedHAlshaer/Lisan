@@ -6,6 +6,7 @@ const {
   failedStepIndex,
   linePresentation,
   nextLastActiveStep,
+  pollErrorMessage,
   stepStates,
 } = require("../app/static/screen-state.js");
 
@@ -273,6 +274,113 @@ runTest("effectiveStep handles waiting, listening, and failed", () => {
   assert.equal(effectiveStep({ step: "listening" }, { step: "waiting" }), "listening");
   assert.equal(effectiveStep({ step: "failed" }, { step: "waiting" }), "failed");
   assert.equal(effectiveStep({ step: "voicing" }, { step: "voicing" }), "voicing");
+});
+
+runTest("R17: stopped run with a video leaves dubbing for result even with preserveScreen", () => {
+  const finishedWithVideo = {
+    running: false,
+    step: "done",
+    script: SAMPLE_SCRIPT,
+    dialects: [{
+      dialect: "egyptian",
+      step: "done",
+      videoUrl: "/media/u/dub/j/preview?v=1",
+      downloadUrl: "/media/u/dub/j/download?v=1",
+      script: SAMPLE_SCRIPT,
+    }],
+  };
+  const direct = decideScreenState({
+    snapshot: finishedWithVideo,
+    currentScreen: "dubbing",
+    preserveScreen: true,
+    polling: false,
+    pollFailed: false,
+  });
+  assert.equal(direct.screen, "result");
+  assert.equal(direct.producedVideo, true);
+
+  const retiredAfterEdit = {
+    running: false,
+    step: "done",
+    stale: true,
+    error: "The transcript changed since this dub. Press Dub it again.",
+    script: SAMPLE_SCRIPT,
+    dialects: [{ dialect: "egyptian", step: "done", script: SAMPLE_SCRIPT }],
+  };
+  const retired = decideScreenState({
+    snapshot: retiredAfterEdit,
+    currentScreen: "dubbing",
+    preserveScreen: true,
+    polling: false,
+    pollFailed: false,
+  });
+  assert.equal(retired.screen, "result");
+  assert.equal(retired.retired, true);
+});
+
+runTest("R18: lost connection during voicing marks Voicing failed instead of active", () => {
+  const snapshot = {
+    running: true,
+    step: "voicing",
+    script: SAMPLE_SCRIPT,
+    dialects: [{ dialect: "egyptian", step: "voicing", script: SAMPLE_SCRIPT }],
+  };
+  const steps = stepStates(snapshot, snapshot.dialects[0], "voicing", { pollFailed: true });
+  assert.deepEqual(
+    steps.states.map((s) => `${s.key}:${s.state}`),
+    ["listening:done", "translating:done", "voicing:fail", "mixing:wait"],
+  );
+  assert.equal("reached" in steps, false);
+});
+
+runTest("R19: failed run where a script line lacks Arabic shows Translating failed", () => {
+  const partialScript = [
+    { turnId: "t1", speakerId: "s1", speaker: "Pepper", start: 0, end: 2, english: "Hello.", arabic: "أهلاً." },
+    { turnId: "t2", speakerId: "s2", speaker: "Saffron", start: 2, end: 4, english: "Hi!", arabic: "" },
+  ];
+  const snapshot = {
+    running: false,
+    step: "failed",
+    script: partialScript,
+    dialects: [{
+      dialect: "egyptian",
+      step: "failed",
+      script: partialScript,
+      error: "No model produced usable Arabic for the line at 2.00 s.",
+    }],
+  };
+  assert.equal(failedStepIndex(snapshot, snapshot.dialects[0], "translating"), STEPS.indexOf("translating"));
+  const steps = stepStates(snapshot, snapshot.dialects[0], "translating");
+  assert.deepEqual(
+    steps.states.map((s) => `${s.key}:${s.state}`),
+    ["listening:done", "translating:fail", "voicing:wait", "mixing:wait"],
+  );
+});
+
+runTest("R20: 404 poll asks to prepare the video again and stops re-polling", () => {
+  assert.equal(typeof pollErrorMessage, "function");
+  assert.equal(
+    pollErrorMessage(404, "Press Dub it to start."),
+    "Prepare the video again before dubbing it.",
+  );
+  assert.equal(pollErrorMessage(500, "Server error"), "Server error");
+
+  const snapshot = {
+    running: true,
+    step: "voicing",
+    dialects: [{ dialect: "egyptian", step: "voicing", script: SAMPLE_SCRIPT }],
+  };
+  const state = decideScreenState({
+    snapshot,
+    currentScreen: "dubbing",
+    preserveScreen: false,
+    polling: false,
+    pollFailed: true,
+    pollStatus: 404,
+  });
+  assert.equal(state.retryAction, "start");
+  assert.equal(state.showErrorActions, true);
+  assert.equal(state.canGoBack, true);
 });
 
 if (!process.exitCode) {

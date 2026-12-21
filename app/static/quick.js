@@ -4,6 +4,7 @@ const {
   decideScreenState,
   linePresentation,
   nextLastActiveStep,
+  pollErrorMessage,
   stepStates,
 } = window.LCScreenState;
 const STEP_LABELS = {
@@ -86,11 +87,13 @@ let hasRun = false;
 let currentScreen = "upload";
 let polling = false;
 let pollFailed = false;
+let pollStatus = null;
 let lastSnapshot = null;
 let activeResultDialect = null;
 let playing = "english";
 let shownNames = "";
 let savedNames = {};
+let namesSavedNotice = false;
 let lastScriptKey = "";
 let lastLiveKey = "";
 let activeLineIndex = -1;
@@ -106,6 +109,7 @@ function currentScreenState(snapshot = lastSnapshot, preserveScreen = false) {
     preserveScreen,
     polling,
     pollFailed,
+    pollStatus,
   });
 }
 
@@ -274,14 +278,15 @@ function stepDetail(key, snapshot, dialect, state) {
 function renderDubbing(snapshot, screenState) {
   const run = activeRun(snapshot);
   const dialect = window.LC.findDialect(run?.dialect || window.LC.selectedDialect().id);
-  const progress = stepStates(snapshot, run, lastActiveStep);
+  const progress = stepStates(snapshot, run, lastActiveStep, { pollFailed });
   const step = progress.effectiveStep;
   lastActiveStep = nextLastActiveStep(lastActiveStep, step);
 
-  trackStepClock(step, snapshot.running && !pollFailed);
+  const active = Boolean(snapshot.running) && !pollFailed;
+  trackStepClock(step, active);
 
   dubbingTitle.textContent = `Dubbing into ${dialect.fullName}`;
-  dubbingSub.textContent = snapshot.running && !pollFailed
+  dubbingSub.textContent = active
     ? `${clipName} · Running on this Mac`
     : `${clipName} · Stopped`;
   liveLangChip.replaceChildren("English → ", window.LC.makeArabic(dialect.arabic));
@@ -316,11 +321,13 @@ function renderDubbing(snapshot, screenState) {
     return row;
   }));
 
-  renderLiveScript(snapshot);
+  renderLiveScript(snapshot, active);
 
   dubbingErrorActions.hidden = !screenState.showErrorActions;
   if (!pollFailed) {
-    const errorText = snapshot.error || run?.error || "";
+    const errorText = snapshot.stale
+      ? "The transcript changed since this dub. Press Try again."
+      : (snapshot.error || run?.error || "");
     if (screenState.showErrorActions) {
       quickMessage(errorText || "The dub could not finish. Check Edit details or try again.", true);
     } else {
@@ -329,9 +336,10 @@ function renderDubbing(snapshot, screenState) {
   }
 }
 
-function renderLiveScript(snapshot) {
+function renderLiveScript(snapshot, active = false) {
   const script = activeScript(snapshot);
-  const key = JSON.stringify(script);
+  const pendingText = active ? "Translating…" : "";
+  const key = JSON.stringify({ pendingText, script });
   if (key === lastLiveKey) return;
   lastLiveKey = key;
 
@@ -351,7 +359,7 @@ function renderLiveScript(snapshot) {
     row.append(
       makeSpeaker(badge, "div"),
       makeEnglish(line.english),
-      makeLineArabic(line, "Translating…"),
+      makeLineArabic(line, pendingText),
     );
     return row;
   }));
@@ -695,6 +703,12 @@ function renderNames(snapshot, screenState) {
   const entries = Object.entries(names);
   const key = JSON.stringify(names);
   quickNamesCard.hidden = !screenState.showNamesCard;
+  if (namesSavedNotice) {
+    quickNamesStatus.textContent = screenState.screen === "dubbing"
+      ? "Saved. Press Try again to use these names."
+      : "Saved. Press Dub it again to use these names.";
+    quickNamesStatus.classList.remove("error");
+  }
   if (key === shownNames) return;
   shownNames = key;
   savedNames = { ...names };
@@ -738,6 +752,7 @@ quickNames.addEventListener("submit", async (event) => {
     names[field.dataset.english] = field.value.trim();
   }
   const asked = generation;
+  namesSavedNotice = false;
   quickNamesStatus.textContent = "Saving…";
   quickNamesStatus.classList.remove("error");
   try {
@@ -750,17 +765,16 @@ quickNames.addEventListener("submit", async (event) => {
     if (asked !== generation) return;
     if (!response.ok) throw new Error(saved.error || "The names could not be saved.");
     shownNames = "";
+    namesSavedNotice = true;
     const updatedNames = saved.names || names;
     const updatedSnapshot = { ...(lastSnapshot || { running: false }), names: updatedNames };
     renderNames(updatedSnapshot, currentScreenState(updatedSnapshot, true));
-    quickNamesStatus.textContent = currentScreen === "dubbing"
-      ? "Saved. Press Try again to use these names."
-      : "Saved. Press Dub it again to use these names.";
     resultRedub.hidden = false;
     document.dispatchEvent(new CustomEvent("review-replaced", { detail: saved }));
     document.dispatchEvent(new CustomEvent("review-changed"));
   } catch (error) {
     if (asked !== generation) return;
+    namesSavedNotice = false;
     quickNamesStatus.textContent = error instanceof TypeError
       ? "The local server could not save the names."
       : error.message;
@@ -771,6 +785,7 @@ quickNames.addEventListener("submit", async (event) => {
 function applySnapshot(snapshot, { preserveScreen = false } = {}) {
   lastSnapshot = snapshot;
   pollFailed = false;
+  pollStatus = null;
   polling = Boolean(snapshot.running);
   const screenState = currentScreenState(snapshot, preserveScreen);
   showScreen(screenState.screen);
@@ -791,11 +806,17 @@ function applySnapshot(snapshot, { preserveScreen = false } = {}) {
 
 async function poll({ preserveScreen = false } = {}) {
   const asked = generation;
+  let status = null;
   try {
     const response = await fetch(quickUrl);
+    status = response.status;
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      if (asked !== generation) return;
+      throw new Error(pollErrorMessage(response.status, body.error));
+    }
     const snapshot = await response.json();
     if (asked !== generation) return;
-    if (!response.ok) throw new Error(snapshot.error || "The dub status could not be read.");
     applySnapshot(snapshot, { preserveScreen });
     if (snapshot.running) {
       pollTimer = setTimeout(() => poll(), 1500);
@@ -806,13 +827,19 @@ async function poll({ preserveScreen = false } = {}) {
     if (asked !== generation) return;
     polling = false;
     pollFailed = true;
+    pollStatus = status;
     const message = error instanceof TypeError
       ? "The local server stopped responding. Make sure it is running."
       : error.message;
     quickMessage(message, true);
-    dubbingErrorActions.hidden = false;
+    const screenState = currentScreenState();
+    if (lastSnapshot && currentScreen === "dubbing") {
+      renderDubbing(lastSnapshot, screenState);
+    } else if (currentScreen === "dubbing") {
+      dubbingErrorActions.hidden = !screenState.showErrorActions;
+    }
     quickStart.disabled = false;
-    if (lastSnapshot) renderNames(lastSnapshot, currentScreenState());
+    if (lastSnapshot) renderNames(lastSnapshot, screenState);
   }
 }
 
@@ -821,6 +848,7 @@ function resumePoll() {
   clearTimeout(pollTimer);
   polling = true;
   pollFailed = false;
+  pollStatus = null;
   quickStart.disabled = true;
   dubbingErrorActions.hidden = true;
   quickMessage("Checking progress…");
@@ -833,6 +861,10 @@ async function startQuickDub() {
   clearTimeout(pollTimer);
   polling = true;
   pollFailed = false;
+  pollStatus = null;
+  namesSavedNotice = false;
+  quickNamesStatus.textContent = "";
+  quickNamesStatus.classList.remove("error");
   quickStart.disabled = true;
   dubbingErrorActions.hidden = true;
   stepClock = new Map();
@@ -992,6 +1024,8 @@ document.addEventListener("video-prepared", (event) => {
   hasRun = false;
   polling = false;
   pollFailed = false;
+  pollStatus = null;
+  namesSavedNotice = false;
   clearTimeout(pollTimer);
   pauseResultVideos();
   quickVideo.removeAttribute("src");
@@ -1015,6 +1049,7 @@ document.addEventListener("video-prepared", (event) => {
   quickNamesCard.hidden = true;
   openNamesEditor(false);
   quickNamesStatus.textContent = "";
+  quickNamesStatus.classList.remove("error");
   quickStart.disabled = false;
   showScreen("upload");
 });

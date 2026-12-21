@@ -49,9 +49,9 @@ function formatSeconds(seconds) {
   return `${Math.round(seconds)} s`;
 }
 
-function makeArabic(text, tag = "span", className = "ar") {
+function makeArabic(text, tag = "span") {
   const el = document.createElement(tag);
-  el.className = className;
+  el.className = "ar";
   el.dir = "rtl";
   el.lang = "ar";
   el.textContent = text;
