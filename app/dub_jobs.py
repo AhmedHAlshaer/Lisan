@@ -343,32 +343,24 @@ class LocalStages:
 def script_lines(review, adapted=None):
     """Build read-only script rows pairing reviewed English dialogue with Arabic lines when adapted."""
     speakers = {speaker["id"]: speaker["name"] for speaker in review.get("speakers", [])}
-    turns = review.get("turns", [])
-    if adapted is None:
-        return [
-            {
-                "turnId": turn["id"],
-                "speakerId": turn["speakerId"],
-                "speaker": speakers.get(turn["speakerId"], ""),
-                "start": turn["start"],
-                "end": turn["end"],
-                "english": turn["text"],
-            }
-            for turn in turns
-        ]
-    by_id = {turn["id"]: turn for turn in turns}
-    return [
-        {
-            "turnId": line["turnId"],
-            "speakerId": line["speakerId"],
-            "speaker": speakers.get(line["speakerId"], ""),
-            "start": line["start"],
-            "end": line["end"],
-            "english": by_id[line["turnId"]]["text"] if line["turnId"] in by_id else "",
-            "arabic": line.get("text") or "",
+    arabic_by_turn = (
+        {line["turnId"]: line.get("text") or "" for line in adapted.get("lines", [])}
+        if adapted is not None else None
+    )
+    rows = []
+    for turn in review.get("turns", []):
+        row = {
+            "turnId": turn["id"],
+            "speakerId": turn["speakerId"],
+            "speaker": speakers.get(turn["speakerId"], ""),
+            "start": turn["start"],
+            "end": turn["end"],
+            "english": turn["text"],
         }
-        for line in adapted.get("lines", [])
-    ]
+        if arabic_by_turn is not None:
+            row["arabic"] = arabic_by_turn.get(turn["id"], "")
+        rows.append(row)
+    return rows
 
 
 @dataclass
