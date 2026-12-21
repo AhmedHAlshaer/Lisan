@@ -17,6 +17,7 @@ CUE_PEAK_TARGET = 0.97
 HOT_SOURCE_TARGET = 10 ** (-2 / 20)
 MIN_CUE_GAIN = 10 ** (-1.5 / 20)
 AAC_TAIL_FRAMES = 4096
+AAC_RETRY_PEAK_TARGET = 0.97
 # Each take is brought to the original dialogue's speaking level. Turning a hot take down is
 # safe; turning a quiet one up also raises its noise, so boosts are limited more tightly.
 MAX_LEVEL_BOOST = 10 ** (12 / 20)
@@ -94,11 +95,20 @@ def fit_take(samples, room, turn_id, *, is_last):
     return samples[:room]
 
 
+class _PeakOvershoot(ValueError):
+    def __init__(self, message, peak):
+        super().__init__(message)
+        self.peak = peak
+
+
 def _check_peak(samples, message):
     import numpy as np
 
-    if not np.isfinite(samples).all() or np.max(np.abs(samples)) >= PEAK_LIMIT:
+    if not np.isfinite(samples).all():
         raise ValueError(message)
+    peak = float(np.max(np.abs(samples)))
+    if peak >= PEAK_LIMIT:
+        raise _PeakOvershoot(message, peak)
 
 
 def speech_level(samples):
@@ -288,27 +298,39 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         speaking = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
         mixed = mix_audio(original, bed, level_takes(dialogue, speaking), kept)
 
-        wav, aac, candidate = (work / name for name in ("mix.wav", "mix.m4a", OUTPUT_NAME))
         import numpy as np
 
         # Give the muxer room for Apple's AAC priming edit without trimming the
         # end of the soundtrack. The MP4 edit list limits the playable range.
-        write(wav, RATE, np.pad(mixed, ((0, AAC_TAIL_FRAMES), (0, 0))))
-        _run(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac ", "-b", "256000", wav, aac],
-             "The mixed soundtrack could not be encoded as AAC.")
-        export_error = "The dubbed MP4 could not be played. Use an MP4 with browser-compatible video."
-        _run([helper, "mux", source, aac, candidate], export_error)
-        result = _inspect(helper, candidate, export_error)
-        if (result["duration"] + DURATION_TOLERANCE < takes[-1]["end"]
-                or any(abs(result[key] - info[key]) > DURATION_TOLERANCE
-                for key in ("duration", "videoStart", "videoDuration"))
-                or abs(result["audioStart"]) > DURATION_TOLERANCE
-                or abs(result["audioDuration"] - info["duration"]) > DURATION_TOLERANCE):
-            raise ValueError("Export changed the playback timeline. Retry with a conventional MP4.")
-        encoded, duration = _decode(candidate, work / "decoded.wav", export_error, soundtrack=True)
-        if (duration < result["audioDuration"] - DURATION_TOLERANCE
-                or duration > info["duration"] + AAC_TAIL_FRAMES / RATE + DURATION_TOLERANCE):
-            raise ValueError("The decoded dub audio duration does not match the original video.")
-        _check_peak(encoded, "The encoded audio exceeds the peak limit. Lower the take levels or choose a quieter source.")
+        padded_mix = np.pad(mixed, ((0, AAC_TAIL_FRAMES), (0, 0)))
+        gain = 1.0
+        for attempt in range(2):
+            attempt_dir = work / str(attempt)
+            attempt_dir.mkdir()
+            wav, aac, candidate = (attempt_dir / name for name in ("mix.wav", "mix.m4a", OUTPUT_NAME))
+            write(wav, RATE, padded_mix if attempt == 0 else padded_mix * gain)
+            _run(["/usr/bin/afconvert", "-f", "m4af", "-d", "aac ", "-b", "256000", wav, aac],
+                 "The mixed soundtrack could not be encoded as AAC.")
+            export_error = "The dubbed MP4 could not be played. Use an MP4 with browser-compatible video."
+            _run([helper, "mux", source, aac, candidate], export_error)
+            result = _inspect(helper, candidate, export_error)
+            if (result["duration"] + DURATION_TOLERANCE < takes[-1]["end"]
+                    or any(abs(result[key] - info[key]) > DURATION_TOLERANCE
+                    for key in ("duration", "videoStart", "videoDuration"))
+                    or abs(result["audioStart"]) > DURATION_TOLERANCE
+                    or abs(result["audioDuration"] - info["duration"]) > DURATION_TOLERANCE):
+                raise ValueError("Export changed the playback timeline. Retry with a conventional MP4.")
+            encoded, duration = _decode(candidate, work / "decoded.wav", export_error, soundtrack=True)
+            if (duration < result["audioDuration"] - DURATION_TOLERANCE
+                    or duration > info["duration"] + AAC_TAIL_FRAMES / RATE + DURATION_TOLERANCE):
+                raise ValueError("The decoded dub audio duration does not match the original video.")
+            try:
+                _check_peak(encoded, "The encoded audio exceeds the peak limit. Lower the take levels or choose a quieter source.")
+            except _PeakOvershoot as error:
+                if attempt:
+                    raise
+                gain = AAC_RETRY_PEAK_TARGET / error.peak
+            else:
+                break
         candidate.replace(target)
     return {**source_identity(review, dialect), "videoPath": OUTPUT_NAME, "duration": result["duration"]}

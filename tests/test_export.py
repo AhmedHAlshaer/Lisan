@@ -41,8 +41,6 @@ class ExportManifestTests(unittest.TestCase):
     def test_aac_retry_only_publishes_a_valid_candidate(self):
         from unittest.mock import patch
 
-        # Existing mix tests never feed encoded audio back through export validation.
-        # Exercise an unnecessary retry, a lost recoverable dub, and unsafe publication.
         info = dict(duration=1.0, videoStart=0, videoDuration=1.0,
                     audioStart=0, audioDuration=1.0)
         model = self.job / "fixture.onnx"
