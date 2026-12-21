@@ -1,15 +1,19 @@
 """Checks for the offline web UI assets and bundled fonts."""
 
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
 
-from app.server import FONT_FILES, IntakeServer
+from app.server import FONT_FILES, STATIC_FILES, IntakeServer
 
-STATIC_DIR = Path(__file__).resolve().parents[1] / "app" / "static"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STATIC_DIR = REPO_ROOT / "app" / "static"
+SCREEN_STATE_TEST = REPO_ROOT / "tests" / "test_screen_state.js"
 WEB_ASSET_SUFFIXES = {".html", ".css", ".js", ".svg"}
 URL_PATTERN = re.compile(r"https?://", re.IGNORECASE)
 FONT_URL_PATTERN = re.compile(r'url\(["\']?(/fonts/[^)"\']+)["\']?\)')
@@ -33,6 +37,11 @@ class StaticUiAssetsTest(unittest.TestCase):
         self.assertEqual(referenced, set(FONT_FILES))
 
         fonts_dir = STATIC_DIR / "fonts"
+        self.assertEqual(
+            {path.name for path in fonts_dir.glob("*.woff2")},
+            {Path(relative).name for relative, _ in FONT_FILES.values()},
+            "Bundled woff2 files must match FONT_FILES with no unused fonts.",
+        )
         for license_name in ("Inter-OFL.txt", "InstrumentSerif-OFL.txt", "IBMPlexSansArabic-OFL.txt"):
             self.assertTrue((fonts_dir / license_name).is_file(), f"Missing {license_name}")
 
@@ -59,6 +68,21 @@ class StaticUiAssetsTest(unittest.TestCase):
                 server.shutdown()
                 thread.join()
                 server.server_close()
+
+    def test_screen_state_module_is_served_and_node_tests_pass(self):
+        self.assertIn("/screen-state.js", STATIC_FILES)
+        self.assertTrue((STATIC_DIR / "screen-state.js").is_file())
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed; skipping JS screen-state tests")
+        result = subprocess.run(
+            [node, str(SCREEN_STATE_TEST)],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

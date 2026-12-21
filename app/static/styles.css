@@ -7,13 +7,6 @@
 }
 @font-face {
   font-family: "Instrument Serif";
-  src: url("/fonts/InstrumentSerif-Regular.woff2") format("woff2");
-  font-weight: 400;
-  font-style: normal;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Instrument Serif";
   src: url("/fonts/InstrumentSerif-Italic.woff2") format("woff2");
   font-weight: 400;
   font-style: italic;
@@ -45,7 +38,6 @@
   color-scheme: dark;
   --bg: #0e0b14;
   --panel: #18131f;
-  --panel-2: #201a29;
   --line: #2f2739;
   --line-2: #3d3349;
   --text: #fbf7fb;
@@ -53,9 +45,9 @@
   --faint: #7f7389;
   --pink: #f2a3de;
   --violet: #c4a7fb;
-  --peach: #ffc9b9;
   --mint: #8fe3c4;
   --error: #ffc2bc;
+  --font-ar: "IBM Plex Sans Arabic", "Geeza Pro", sans-serif;
   --grad: linear-gradient(110deg, #ffd0cc 0%, #eeb1dc 45%, #c7adff 100%);
   --btn: linear-gradient(112deg, #dca6ff, #f6a0d0 54%, #ffc2ba);
   --s1: #f6b37a;
@@ -87,9 +79,17 @@ body {
 }
 
 .ar {
-  font-family: "IBM Plex Sans Arabic", "Geeza Pro", sans-serif;
+  font-family: var(--font-ar);
   direction: rtl;
   text-align: right;
+}
+
+.field {
+  padding: 8px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: #14101c;
+  color: inherit;
 }
 
 button, input, select, textarea {
@@ -755,6 +755,10 @@ h1 em, .s3 h2 em {
   margin-top: 16px;
 }
 
+.dubbing-names-slot .names-card {
+  margin-top: 16px;
+}
+
 .live {
   padding: 22px;
   display: grid;
@@ -878,7 +882,7 @@ h1 em, .s3 h2 em {
 .video video {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
   background: #000;
 }
@@ -1088,11 +1092,13 @@ h1 em, .s3 h2 em {
 }
 
 .rows {
+  list-style: none;
+  margin: 0;
+  padding: 0 4px 0 0;
   display: grid;
   gap: 8px;
   max-height: 468px;
   overflow-y: auto;
-  padding-right: 4px;
 }
 
 .row {
@@ -1229,11 +1235,6 @@ h1 em, .s3 h2 em {
 .quick-names input {
   flex: 1 1 9rem;
   min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: 8px;
-  background: #14101c;
-  font-family: "IBM Plex Sans Arabic", "Geeza Pro", sans-serif;
 }
 
 .names-actions {

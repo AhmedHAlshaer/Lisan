@@ -49,6 +49,15 @@ function formatSeconds(seconds) {
   return `${Math.round(seconds)} s`;
 }
 
+function makeArabic(text, tag = "span", className = "ar") {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.dir = "rtl";
+  el.lang = "ar";
+  el.textContent = text;
+  return el;
+}
+
 let activeDialectId = (LC_DIALECTS.find((item) => item.ready) || LC_DIALECTS[0]).id;
 
 window.LC = {
@@ -56,8 +65,8 @@ window.LC = {
   findDialect,
   selectedDialect: () => findDialect(activeDialectId),
   formatClock,
-  formatBytes,
   formatSeconds,
+  makeArabic,
 };
 
 const input = document.querySelector("#video-file");
@@ -85,7 +94,6 @@ const playbackError = document.querySelector("#playback-error");
 let file = null;
 let thumbObjectUrl = null;
 let busy = false;
-let uploadSeq = 0;
 
 function setUploadStatus(message, error = false) {
   uploadStatus.textContent = message;
@@ -128,12 +136,7 @@ function renderDialectCards() {
     }
     const name = document.createElement("b");
     name.textContent = dialect.name;
-    const arabic = document.createElement("span");
-    arabic.className = "ar";
-    arabic.dir = "rtl";
-    arabic.lang = "ar";
-    arabic.textContent = dialect.arabic;
-    button.append(name, arabic);
+    button.append(name, makeArabic(dialect.arabic));
     if (!dialect.ready) {
       const tag = document.createElement("span");
       tag.className = "soon-tag";
@@ -181,7 +184,6 @@ function showFileMeta(name, duration, size) {
 
 async function prepareFile(candidate) {
   if (!candidate || busy) return;
-  const seq = ++uploadSeq;
   busy = input.disabled = true;
   quickStartButton.disabled = true;
   setReadyState("preparing");
@@ -194,7 +196,6 @@ async function prepareFile(candidate) {
       body: candidate,
     });
     const result = await response.json();
-    if (seq !== uploadSeq) return;
     if (!response.ok) throw new Error(result.error || "The video could not be prepared.");
 
     const speakers = result.savedReview?.speakers?.length || 0;
@@ -215,20 +216,15 @@ async function prepareFile(candidate) {
     } else {
       setUploadStatus("");
     }
-    document.dispatchEvent(new CustomEvent("video-prepared", {
-      detail: { ...result, size: candidate.size },
-    }));
+    document.dispatchEvent(new CustomEvent("video-prepared", { detail: result }));
   } catch (error) {
-    if (seq !== uploadSeq) return;
     const message = error instanceof TypeError || error instanceof SyntaxError
       ? "The local server could not finish the upload. Make sure it is running and try again."
       : error.message;
     setReadyState("error");
     setUploadStatus(message, true);
   } finally {
-    if (seq === uploadSeq) {
-      busy = input.disabled = false;
-    }
+    busy = input.disabled = false;
   }
 }
 

@@ -42,7 +42,6 @@ FONT_FILES = {
     f"/fonts/{name}": (f"fonts/{name}", "font/woff2")
     for name in (
         "InterVariable.woff2",
-        "InstrumentSerif-Regular.woff2",
         "InstrumentSerif-Italic.woff2",
         "IBMPlexSansArabic-Regular.woff2",
         "IBMPlexSansArabic-Medium.woff2",
@@ -53,6 +52,7 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/upload.js": ("upload.js", "text/javascript; charset=utf-8"),
+    "/screen-state.js": ("screen-state.js", "text/javascript; charset=utf-8"),
     "/review.js": ("review.js", "text/javascript; charset=utf-8"),
     "/dub.js": ("dub.js", "text/javascript; charset=utf-8"),
     "/dub.css": ("dub.css", "text/css; charset=utf-8"),

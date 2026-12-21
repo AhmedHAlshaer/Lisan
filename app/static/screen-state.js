@@ -1,0 +1,127 @@
+// Pure UI state helpers shared between quick.js and Node tests.
+(function initScreenState(root) {
+  const STEPS = Object.freeze(["listening", "translating", "voicing", "mixing"]);
+
+  function effectiveStep(snapshot, run) {
+    if (!run || run.step === "waiting") {
+      if (snapshot?.step === "listening") return "listening";
+      if (snapshot?.step === "failed") return "failed";
+      return "waiting";
+    }
+    return run.step;
+  }
+
+  function nextLastActiveStep(previous, step) {
+    return STEPS.includes(step) ? step : (previous || "listening");
+  }
+
+  function failedStepIndex(snapshot, run, lastActiveStep) {
+    const tracked = STEPS.includes(lastActiveStep) ? STEPS.indexOf(lastActiveStep) : 0;
+    let inferred = 0;
+    if (run?.script?.length) inferred = STEPS.indexOf("voicing");
+    else if (snapshot?.script?.length) inferred = STEPS.indexOf("translating");
+    return Math.max(tracked, inferred);
+  }
+
+  function stepStates(snapshot, run, lastActiveStep) {
+    const step = effectiveStep(snapshot, run);
+    const reached = step === "done"
+      ? STEPS.length
+      : step === "failed"
+        ? failedStepIndex(snapshot, run, lastActiveStep)
+        : STEPS.indexOf(step);
+    const states = STEPS.map((key, index) => {
+      const state = step === "failed" && index === reached
+        ? "fail"
+        : index < reached
+          ? "done"
+          : index === reached
+            ? "now"
+            : "wait";
+      return { key, state };
+    });
+    return { effectiveStep: step, reached, states };
+  }
+
+  function decideScreenState({
+    snapshot,
+    currentScreen = "upload",
+    preserveScreen = false,
+    polling = false,
+    pollFailed = false,
+  }) {
+    const dialects = snapshot?.dialects || [];
+    const finished = dialects.filter((run) => Boolean(run.videoUrl));
+    const producedVideo = finished.length > 0
+      || Boolean(snapshot?.stale && dialects.some((run) => run.step === "done"));
+    const retired = Boolean(snapshot?.stale && producedVideo && finished.length === 0);
+    const activeRun = Boolean(snapshot?.running) && !pollFailed;
+
+    let screen;
+    if (!snapshot) {
+      screen = currentScreen || "upload";
+    } else if (activeRun) {
+      screen = "dubbing";
+    } else if (preserveScreen && currentScreen) {
+      screen = currentScreen;
+    } else if (producedVideo) {
+      screen = "result";
+    } else {
+      screen = "dubbing";
+    }
+
+    const nameCount = Object.keys(snapshot?.names || {}).length;
+    return {
+      screen,
+      producedVideo,
+      retired,
+      resultTitle: retired ? "Your dub is out of date" : "Your dub is ready",
+      countDubbedLines: finished.length > 0 && !snapshot?.stale,
+      canGoBack: !polling,
+      showErrorActions: Boolean(pollFailed) || Boolean(snapshot && !snapshot.running && !producedVideo),
+      retryAction: pollFailed && snapshot?.running ? "poll" : "start",
+      showNamesCard: !polling && !activeRun && nameCount > 0,
+    };
+  }
+
+  function linePresentation(line, { playing, dialectName, keptOriginal }) {
+    if (playing === "english") {
+      return {
+        note: "original voice, in English",
+        subtitle: line?.english || "",
+        isArabic: false,
+      };
+    }
+    const kept = Boolean(
+      line?.turnId && (keptOriginal || []).some((item) => item.turnId === line.turnId),
+    );
+    if (kept) {
+      return {
+        note: "original voice, kept in English",
+        subtitle: line?.english || "",
+        isArabic: false,
+      };
+    }
+    return {
+      note: `own voice, in ${dialectName}`,
+      subtitle: line?.arabic || "",
+      isArabic: true,
+    };
+  }
+
+  const api = Object.freeze({
+    STEPS,
+    effectiveStep,
+    nextLastActiveStep,
+    failedStepIndex,
+    stepStates,
+    decideScreenState,
+    linePresentation,
+  });
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  } else {
+    root.LCScreenState = api;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : window);

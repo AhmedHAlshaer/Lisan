@@ -1,5 +1,11 @@
 // Screens 2 & 3: Dub it progress, live script, result player, timeline, script sync, stats, and names.
-const STEPS = ["listening", "translating", "voicing", "mixing"];
+const {
+  STEPS,
+  decideScreenState,
+  linePresentation,
+  nextLastActiveStep,
+  stepStates,
+} = window.LCScreenState;
 const STEP_LABELS = {
   listening: "Listening",
   translating: "Translating",
@@ -21,10 +27,12 @@ const dubbingSteps = document.querySelector("#dubbing-steps");
 const dubbingErrorActions = document.querySelector("#dubbing-error-actions");
 const dubbingRetry = document.querySelector("#dubbing-retry");
 const dubbingBack = document.querySelector("#dubbing-back");
+const dubbingNamesSlot = document.querySelector("#dubbing-names-slot");
 const liveLangChip = document.querySelector("#live-lang-chip");
 const liveEmpty = document.querySelector("#live-empty");
 const liveScript = document.querySelector("#live-script");
 
+const resultHeadingText = document.querySelector("#result-heading-text");
 const resultDialectEl = document.querySelector("#result-dialect");
 const resultMeta = document.querySelector("#result-meta");
 const compareToggle = document.querySelector("#compare-toggle");
@@ -55,6 +63,7 @@ const statLines = document.querySelector("#stat-lines");
 const statVoices = document.querySelector("#stat-voices");
 const statRuntime = document.querySelector("#stat-runtime");
 
+const resultNamesSlot = document.querySelector("#result-names-slot");
 const quickNamesCard = document.querySelector("#quick-names-card");
 const quickNamesToggle = document.querySelector("#quick-names-toggle");
 const quickNameChips = document.querySelector("#quick-name-chips");
@@ -74,18 +83,34 @@ let clipDuration = 0;
 let pollTimer = null;
 let generation = 0;
 let hasRun = false;
+let currentScreen = "upload";
+let polling = false;
+let pollFailed = false;
 let lastSnapshot = null;
 let activeResultDialect = null;
 let playing = "english";
 let shownNames = "";
+let savedNames = {};
 let lastScriptKey = "";
 let lastLiveKey = "";
 let activeLineIndex = -1;
 let stepClock = new Map();
 let currentStepKey = null;
+let lastActiveStep = "listening";
 let draggingTimeline = false;
 
+function currentScreenState(snapshot = lastSnapshot, preserveScreen = false) {
+  return decideScreenState({
+    snapshot,
+    currentScreen,
+    preserveScreen,
+    polling,
+    pollFailed,
+  });
+}
+
 function showScreen(name) {
+  currentScreen = name;
   screenUpload.hidden = name !== "upload";
   screenDubbing.hidden = name !== "dubbing";
   screenResult.hidden = name !== "result";
@@ -134,6 +159,45 @@ function makeAvatar(badge) {
   av.setAttribute("aria-hidden", "true");
   av.textContent = badge.initial;
   return av;
+}
+
+function makeSpeaker(badge, tag = "div") {
+  const who = document.createElement(tag);
+  who.className = "who";
+  const name = document.createElement("span");
+  name.textContent = badge.name;
+  who.append(makeAvatar(badge), name);
+  return who;
+}
+
+function makeEnglish(text) {
+  const en = document.createElement("div");
+  en.className = "en";
+  en.textContent = text || "";
+  return en;
+}
+
+function makeLineArabic(line, pendingText = "") {
+  if (line.arabic) return window.LC.makeArabic(line.arabic, "div");
+  if (pendingText) {
+    const pending = document.createElement("div");
+    pending.className = "ar-pending";
+    pending.textContent = pendingText;
+    return pending;
+  }
+  return window.LC.makeArabic("", "div");
+}
+
+function scrollRowIntoContainer(container, row) {
+  const containerRect = container.getBoundingClientRect();
+  const rowRect = row.getBoundingClientRect();
+  const topDelta = rowRect.top - containerRect.top;
+  const bottomDelta = rowRect.bottom - containerRect.bottom;
+  if (topDelta < 0) {
+    container.scrollTop += topDelta;
+  } else if (bottomDelta > 0) {
+    container.scrollTop += bottomDelta;
+  }
 }
 
 function activeMedia() {
@@ -207,35 +271,22 @@ function stepDetail(key, snapshot, dialect, state) {
   return "Music and effects kept from the original";
 }
 
-function renderDubbing(snapshot) {
+function renderDubbing(snapshot, screenState) {
   const run = activeRun(snapshot);
   const dialect = window.LC.findDialect(run?.dialect || window.LC.selectedDialect().id);
-  const effectiveStep = !run || run.step === "waiting"
-    ? (snapshot.step === "listening" ? "listening" : "waiting")
-    : run.step;
+  const progress = stepStates(snapshot, run, lastActiveStep);
+  const step = progress.effectiveStep;
+  lastActiveStep = nextLastActiveStep(lastActiveStep, step);
 
-  trackStepClock(effectiveStep, snapshot.running);
+  trackStepClock(step, snapshot.running && !pollFailed);
 
   dubbingTitle.textContent = `Dubbing into ${dialect.fullName}`;
-  dubbingSub.textContent = snapshot.running
+  dubbingSub.textContent = snapshot.running && !pollFailed
     ? `${clipName} · Running on this Mac`
     : `${clipName} · Stopped`;
-  liveLangChip.innerHTML = `English &rarr; <span class="ar" dir="rtl" lang="ar">${dialect.arabic}</span>`;
+  liveLangChip.replaceChildren("English → ", window.LC.makeArabic(dialect.arabic));
 
-  const reached = effectiveStep === "done"
-    ? STEPS.length
-    : effectiveStep === "failed"
-      ? Math.max(0, STEPS.indexOf(currentStepKey || "listening"))
-      : STEPS.indexOf(effectiveStep);
-
-  dubbingSteps.replaceChildren(...STEPS.map((key, index) => {
-    const state = effectiveStep === "failed" && index === reached
-      ? "fail"
-      : index < reached
-        ? "done"
-        : index === reached
-          ? "now"
-          : "wait";
+  dubbingSteps.replaceChildren(...progress.states.map(({ key, state }, index) => {
     const row = document.createElement("div");
     row.className = `step ${state}`;
     row.setAttribute("role", "listitem");
@@ -267,16 +318,14 @@ function renderDubbing(snapshot) {
 
   renderLiveScript(snapshot);
 
-  const failed = !snapshot.running && snapshot.step !== "done";
-  dubbingErrorActions.hidden = !failed;
-  const errorText = snapshot.error || run?.error || "";
-  if (failed) {
-    quickMessage(errorText || "The dub could not finish. Check Edit details or try again.", true);
-  } else {
-    quickMessage(
-      `${STEP_LABELS[effectiveStep] || "Working"} · ${dialect.name}…`,
-      false,
-    );
+  dubbingErrorActions.hidden = !screenState.showErrorActions;
+  if (!pollFailed) {
+    const errorText = snapshot.error || run?.error || "";
+    if (screenState.showErrorActions) {
+      quickMessage(errorText || "The dub could not finish. Check Edit details or try again.", true);
+    } else {
+      quickMessage(`${STEP_LABELS[step] || "Working"} · ${dialect.name}…`, false);
+    }
   }
 }
 
@@ -299,28 +348,11 @@ function renderLiveScript(snapshot) {
     const row = document.createElement("div");
     row.className = "line";
     row.setAttribute("role", "listitem");
-
-    const who = document.createElement("div");
-    who.className = "who";
-    const name = document.createElement("span");
-    name.textContent = badge.name;
-    who.append(makeAvatar(badge), name);
-
-    const en = document.createElement("div");
-    en.className = "en";
-    en.textContent = line.english || "";
-
-    const ar = document.createElement("div");
-    if (line.arabic) {
-      ar.className = "ar";
-      ar.dir = "rtl";
-      ar.lang = "ar";
-      ar.textContent = line.arabic;
-    } else {
-      ar.className = "ar-pending";
-      ar.textContent = "Translating…";
-    }
-    row.append(who, en, ar);
+    row.append(
+      makeSpeaker(badge, "div"),
+      makeEnglish(line.english),
+      makeLineArabic(line, "Translating…"),
+    );
     return row;
   }));
 }
@@ -386,7 +418,7 @@ function switchLanguage(label, url) {
 
   markLanguageSwitch();
   if (lastSnapshot && label !== "english") {
-    renderResultDetails(lastSnapshot);
+    renderResultDetails(lastSnapshot, currentScreenState());
   }
 }
 
@@ -421,39 +453,24 @@ function renderResultScript(script, speakers) {
 
   resultScript.replaceChildren(...script.map((line, index) => {
     const badge = speakerBadge(line, order);
+    const item = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
     button.className = "row";
     button.dataset.index = String(index);
-    button.setAttribute("role", "listitem");
 
     const top = document.createElement("div");
     top.className = "row-top";
-    const who = document.createElement("span");
-    who.className = "who";
-    const name = document.createElement("span");
-    name.textContent = badge.name;
-    who.append(makeAvatar(badge), name);
-
     const timeSpan = document.createElement("span");
     timeSpan.className = "row-time";
     timeSpan.dataset.time = window.LC.formatClock(line.start);
     timeSpan.textContent = timeSpan.dataset.time;
-    top.append(who, timeSpan);
+    top.append(makeSpeaker(badge, "span"), timeSpan);
 
-    const en = document.createElement("div");
-    en.className = "en";
-    en.textContent = line.english || "";
-
-    const ar = document.createElement("div");
-    ar.className = "ar";
-    ar.dir = "rtl";
-    ar.lang = "ar";
-    ar.textContent = line.arabic || "";
-
-    button.append(top, en, ar);
+    button.append(top, makeEnglish(line.english), makeLineArabic(line));
     button.addEventListener("click", () => seekTo(line.start));
-    return button;
+    item.append(button);
+    return item;
   }));
 }
 
@@ -503,29 +520,32 @@ function syncPlayhead() {
       cur.classList.add("cur");
       const curTime = cur.querySelector(".row-time");
       if (curTime) curTime.textContent = `● ${curTime.dataset.time}`;
-      cur.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      scrollRowIntoContainer(resultScript, cur);
     }
   }
 
   if (index >= 0 && script[index]) {
     const line = script[index];
+    const run = activeRun(lastSnapshot);
     const order = speakerOrder(lastSnapshot.speakers, script);
     const badge = speakerBadge(line, order);
     const dialect = window.LC.findDialect(activeResultDialect || window.LC.selectedDialect().id);
+    const presentation = linePresentation(line, {
+      playing,
+      dialectName: dialect.name,
+      keptOriginal: run?.keptOriginal,
+    });
     speakingAv.style.background = badge.color;
     speakingAv.textContent = badge.initial;
     speakingName.textContent = badge.name;
-    speakingNote.textContent = playing === "english"
-      ? "original voice, in English"
-      : `own voice, in ${dialect.name}`;
+    speakingNote.textContent = presentation.note;
     videoSpeaking.hidden = false;
 
-    const subtitleText = playing === "english" ? (line.english || "") : (line.arabic || "");
-    if (subtitleText) {
-      videoSubtitle.textContent = subtitleText;
-      videoSubtitle.className = playing === "english" ? "sub-ar" : "sub-ar ar";
-      videoSubtitle.dir = playing === "english" ? "ltr" : "rtl";
-      videoSubtitle.lang = playing === "english" ? "en" : "ar";
+    if (presentation.subtitle) {
+      videoSubtitle.textContent = presentation.subtitle;
+      videoSubtitle.className = presentation.isArabic ? "sub-ar ar" : "sub-ar";
+      videoSubtitle.dir = presentation.isArabic ? "rtl" : "ltr";
+      videoSubtitle.lang = presentation.isArabic ? "ar" : "en";
       videoSubtitle.hidden = false;
     } else {
       videoSubtitle.hidden = true;
@@ -538,9 +558,7 @@ function syncPlayhead() {
 
 function renderResultNotes(snapshot) {
   const notes = [];
-  if (snapshot.stale && snapshot.error) {
-    notes.push({ text: snapshot.error, error: true });
-  } else if (snapshot.error) {
+  if (snapshot.error) {
     notes.push({ text: snapshot.error, error: true });
   }
   for (const run of snapshot.dialects || []) {
@@ -575,7 +593,7 @@ function renderResultNotes(snapshot) {
   resultRedub.hidden = !(snapshot.stale || notes.some((note) => note.error));
 }
 
-function renderResultDetails(snapshot) {
+function renderResultDetails(snapshot, screenState) {
   const run = activeRun(snapshot);
   const dialect = window.LC.findDialect(run?.dialect || window.LC.selectedDialect().id);
   const script = activeScript(snapshot);
@@ -584,8 +602,9 @@ function renderResultDetails(snapshot) {
   const voiceCount = order.length;
   const totalLines = script.length;
   const keptCount = run?.keptOriginal?.length || 0;
-  const dubbedLines = Math.max(0, totalLines - keptCount);
+  const dubbedLines = screenState.countDubbedLines ? Math.max(0, totalLines - keptCount) : 0;
 
+  resultHeadingText.textContent = screenState.resultTitle;
   resultDialectEl.textContent = dialect.fullName;
   const metaParts = [stripExtension(clipName)];
   if (duration > 0) metaParts.push(window.LC.formatSeconds(duration));
@@ -614,7 +633,7 @@ function renderResultDetails(snapshot) {
   syncPlayhead();
 }
 
-function renderResultPlayer(snapshot) {
+function renderResultPlayer(snapshot, screenState) {
   const finished = (snapshot.dialects || []).filter((run) => run.videoUrl);
   const buttons = [];
 
@@ -647,39 +666,45 @@ function renderResultPlayer(snapshot) {
     } else if (playing === targetRun.dialect && quickVideo.getAttribute("src") !== targetRun.videoUrl) {
       switchLanguage(targetRun.dialect, targetRun.videoUrl);
     }
-  } else if (playing !== "english") {
+  } else {
+    quickVideo.removeAttribute("src");
     switchLanguage("english", englishUrl);
   }
   markLanguageSwitch();
-  renderResultDetails(snapshot);
+  renderResultDetails(snapshot, screenState);
+}
+
+function restoreSavedNameInputs() {
+  for (const field of quickNameList.querySelectorAll("input")) {
+    field.value = savedNames[field.dataset.english] ?? "";
+  }
 }
 
 function openNamesEditor(open) {
+  if (!open) restoreSavedNameInputs();
   quickNames.hidden = !open;
   quickNamesToggle.textContent = open ? "Close" : "Edit";
   if (open) quickNameList.querySelector("input")?.focus();
 }
 
-function renderNames(snapshot) {
-  const names = snapshot.names || {};
+function renderNames(snapshot, screenState) {
+  const targetSlot = screenState.screen === "dubbing" ? dubbingNamesSlot : resultNamesSlot;
+  if (quickNamesCard.parentElement !== targetSlot) targetSlot.append(quickNamesCard);
+
+  const names = snapshot?.names || {};
   const entries = Object.entries(names);
   const key = JSON.stringify(names);
-  quickNamesCard.hidden = snapshot.running || entries.length === 0;
+  quickNamesCard.hidden = !screenState.showNamesCard;
   if (key === shownNames) return;
   shownNames = key;
+  savedNames = { ...names };
 
   quickNameChips.replaceChildren(...entries.map(([english, arabic]) => {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "chip chip-btn";
     chip.title = `Edit Arabic name for ${english}`;
-    chip.append(`${english} → `);
-    const ar = document.createElement("span");
-    ar.className = "ar";
-    ar.dir = "rtl";
-    ar.lang = "ar";
-    ar.textContent = arabic;
-    chip.append(ar);
+    chip.append(`${english} → `, window.LC.makeArabic(arabic));
     chip.addEventListener("click", () => openNamesEditor(true));
     return chip;
   }));
@@ -690,6 +715,7 @@ function renderNames(snapshot) {
     label.htmlFor = `quick-name-${index}`;
     label.textContent = english;
     const field = document.createElement("input");
+    field.className = "field ar";
     field.id = `quick-name-${index}`;
     field.dir = "rtl";
     field.lang = "ar";
@@ -724,8 +750,12 @@ quickNames.addEventListener("submit", async (event) => {
     if (asked !== generation) return;
     if (!response.ok) throw new Error(saved.error || "The names could not be saved.");
     shownNames = "";
-    renderNames({ running: false, names: saved.names || names });
-    quickNamesStatus.textContent = "Saved. Press Dub it again to use these names.";
+    const updatedNames = saved.names || names;
+    const updatedSnapshot = { ...(lastSnapshot || { running: false }), names: updatedNames };
+    renderNames(updatedSnapshot, currentScreenState(updatedSnapshot, true));
+    quickNamesStatus.textContent = currentScreen === "dubbing"
+      ? "Saved. Press Try again to use these names."
+      : "Saved. Press Dub it again to use these names.";
     resultRedub.hidden = false;
     document.dispatchEvent(new CustomEvent("review-replaced", { detail: saved }));
     document.dispatchEvent(new CustomEvent("review-changed"));
@@ -738,58 +768,76 @@ quickNames.addEventListener("submit", async (event) => {
   }
 });
 
-function applySnapshot(snapshot) {
+function applySnapshot(snapshot, { preserveScreen = false } = {}) {
   lastSnapshot = snapshot;
-  renderNames(snapshot);
-  const finished = (snapshot.dialects || []).filter((run) => run.videoUrl);
-  if (snapshot.running) {
-    showScreen("dubbing");
-    renderDubbing(snapshot);
-  } else if (finished.length > 0 || snapshot.stale) {
+  pollFailed = false;
+  polling = Boolean(snapshot.running);
+  const screenState = currentScreenState(snapshot, preserveScreen);
+  showScreen(screenState.screen);
+  renderNames(snapshot, screenState);
+
+  if (screenState.screen === "result") {
+    const finished = (snapshot.dialects || []).filter((run) => run.videoUrl);
     const first = finished[0];
-    showScreen("result");
     if (first && playing === "english" && !activeResultDialect) {
       activeResultDialect = first.dialect;
       switchLanguage(first.dialect, first.videoUrl);
     }
-    renderResultPlayer(snapshot);
-  } else {
-    showScreen("dubbing");
-    renderDubbing(snapshot);
+    renderResultPlayer(snapshot, screenState);
+  } else if (screenState.screen === "dubbing") {
+    renderDubbing(snapshot, screenState);
   }
 }
 
-async function poll() {
+async function poll({ preserveScreen = false } = {}) {
   const asked = generation;
   try {
     const response = await fetch(quickUrl);
     const snapshot = await response.json();
     if (asked !== generation) return;
     if (!response.ok) throw new Error(snapshot.error || "The dub status could not be read.");
-    applySnapshot(snapshot);
+    applySnapshot(snapshot, { preserveScreen });
     if (snapshot.running) {
-      pollTimer = setTimeout(poll, 1500);
+      pollTimer = setTimeout(() => poll(), 1500);
     } else {
       quickStart.disabled = false;
     }
   } catch (error) {
     if (asked !== generation) return;
+    polling = false;
+    pollFailed = true;
     const message = error instanceof TypeError
       ? "The local server stopped responding. Make sure it is running."
       : error.message;
     quickMessage(message, true);
     dubbingErrorActions.hidden = false;
     quickStart.disabled = false;
+    if (lastSnapshot) renderNames(lastSnapshot, currentScreenState());
   }
+}
+
+function resumePoll() {
+  if (!quickUrl) return;
+  clearTimeout(pollTimer);
+  polling = true;
+  pollFailed = false;
+  quickStart.disabled = true;
+  dubbingErrorActions.hidden = true;
+  quickMessage("Checking progress…");
+  poll();
 }
 
 async function startQuickDub() {
   if (!quickUrl) return;
   const dialect = window.LC.selectedDialect();
+  clearTimeout(pollTimer);
+  polling = true;
+  pollFailed = false;
   quickStart.disabled = true;
   dubbingErrorActions.hidden = true;
   stepClock = new Map();
   currentStepKey = null;
+  lastActiveStep = "listening";
   lastLiveKey = "";
   lastScriptKey = "";
   activeResultDialect = null;
@@ -806,13 +854,23 @@ async function startQuickDub() {
     });
     const snapshot = await response.json();
     if (asked !== generation) return;
+    if (response.status === 409 && snapshot.error?.includes("already being dubbed")) {
+      hasRun = true;
+      resumePoll();
+      return;
+    }
     if (!response.ok) throw new Error(snapshot.error || "Dub it could not start.");
     hasRun = true;
     applySnapshot(snapshot);
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(poll, 500);
+    if (snapshot.running) {
+      pollTimer = setTimeout(() => poll(), 500);
+    } else {
+      quickStart.disabled = false;
+    }
   } catch (error) {
     if (asked !== generation) return;
+    polling = false;
     const message = error instanceof TypeError
       ? "The local server could not start the dub. Make sure it is running."
       : error.message;
@@ -844,18 +902,17 @@ function scrubFromPointer(event) {
 }
 
 quickStart.addEventListener("click", startQuickDub);
-dubbingRetry.addEventListener("click", startQuickDub);
+dubbingRetry.addEventListener("click", () => {
+  if (currentScreenState().retryAction === "poll") resumePoll();
+  else startQuickDub();
+});
 resultRedub.addEventListener("click", startQuickDub);
 
-for (const backButton of [dubbingBack, resultNewVideo]) {
+for (const backButton of [dubbingBack, resultNewVideo, brandHome]) {
   backButton.addEventListener("click", () => {
-    if (!lastSnapshot?.running) showScreen("upload");
+    if (currentScreenState().canGoBack) showScreen("upload");
   });
 }
-
-brandHome.addEventListener("click", () => {
-  if (!lastSnapshot?.running) showScreen("upload");
-});
 
 compareToggle.addEventListener("click", () => {
   if (!lastSnapshot) return;
@@ -905,7 +962,7 @@ for (const videoEl of [resultOriginalVideo, quickVideo]) {
   videoEl.addEventListener("timeupdate", syncPlayhead);
   videoEl.addEventListener("seeked", syncPlayhead);
   videoEl.addEventListener("loadedmetadata", () => {
-    if (lastSnapshot && !screenResult.hidden) renderResultDetails(lastSnapshot);
+    if (lastSnapshot && !screenResult.hidden) renderResultDetails(lastSnapshot, currentScreenState());
     else syncPlayhead();
   });
   videoEl.addEventListener("play", () => {
@@ -927,12 +984,14 @@ for (const manualVideo of [manualOriginal, manualDub]) {
 }
 
 document.addEventListener("review-changed", () => {
-  if (hasRun && quickStart.disabled === false) poll();
+  if (hasRun && !polling) poll({ preserveScreen: true });
 });
 
 document.addEventListener("video-prepared", (event) => {
   generation += 1;
   hasRun = false;
+  polling = false;
+  pollFailed = false;
   clearTimeout(pollTimer);
   pauseResultVideos();
   quickVideo.removeAttribute("src");
@@ -946,13 +1005,15 @@ document.addEventListener("video-prepared", (event) => {
   activeResultDialect = null;
   playing = "english";
   shownNames = "";
+  savedNames = {};
   lastScriptKey = "";
   lastLiveKey = "";
   activeLineIndex = -1;
   stepClock = new Map();
   currentStepKey = null;
+  lastActiveStep = "listening";
   quickNamesCard.hidden = true;
-  quickNames.hidden = true;
+  openNamesEditor(false);
   quickNamesStatus.textContent = "";
   quickStart.disabled = false;
   showScreen("upload");

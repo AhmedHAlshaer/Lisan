@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/dub.css">
   <script src="/upload.js" defer></script>
+  <script src="/screen-state.js" defer></script>
   <script src="/review.js" defer></script>
   <script src="/dub.js" defer></script>
   <script src="/quick.js" defer></script>
@@ -43,7 +44,7 @@
 
         <div class="card drop" id="drop-area">
           <input type="file" id="video-file" accept=".mp4,video/mp4">
-          <div class="thumb" id="upload-thumb-wrap">
+          <div class="thumb">
             <div class="drop-empty" id="drop-empty">
               <span class="drop-icon" aria-hidden="true">&uarr;</span>
               <p class="drop-prompt">Drop an English MP4 here</p>
@@ -83,6 +84,7 @@
             <button type="button" class="btn btn-sm" id="dubbing-retry">Try again</button>
             <button type="button" class="ghost" id="dubbing-back">Back to upload</button>
           </div>
+          <div class="dubbing-names-slot" id="dubbing-names-slot"></div>
         </div>
 
         <div class="card live">
@@ -104,7 +106,7 @@
         <div class="s3-main">
           <div class="title-row">
             <div>
-              <h2 id="result-title">Your dub is ready &middot; <em id="result-dialect">Egyptian Arabic</em></h2>
+              <h2 id="result-title"><span id="result-heading-text">Your dub is ready</span> &middot; <em id="result-dialect">Egyptian Arabic</em></h2>
               <div class="meta" id="result-meta"></div>
             </div>
             <div class="actions">
@@ -156,7 +158,7 @@
               <span class="label">Script</span>
               <span class="chip" id="script-speaker-count"></span>
             </div>
-            <div class="rows" id="result-script" role="list"></div>
+            <ol class="rows" id="result-script"></ol>
           </div>
 
           <div class="card stats">
@@ -165,21 +167,23 @@
             <div class="stat"><b id="stat-runtime">0:00</b><span>runtime</span></div>
           </div>
 
-          <div class="card names-card" id="quick-names-card" hidden>
-            <div class="names-head">
-              <span class="label">Character names</span>
-              <button type="button" class="ghost ghost-xs" id="quick-names-toggle">Edit</button>
-            </div>
-            <div class="names" id="quick-name-chips"></div>
-            <form id="quick-names" class="quick-names" hidden>
-              <p class="message">English names are replaced with these Arabic names in every dialect.</p>
-              <ul id="quick-name-list"></ul>
-              <div class="names-actions">
-                <button type="submit" class="btn btn-sm" id="quick-names-save">Save names</button>
-                <button type="button" class="ghost" id="quick-names-cancel">Done</button>
+          <div id="result-names-slot">
+            <div class="card names-card" id="quick-names-card" hidden>
+              <div class="names-head">
+                <span class="label">Character names</span>
+                <button type="button" class="ghost ghost-xs" id="quick-names-toggle">Edit</button>
               </div>
-              <p class="message" id="quick-names-status" role="status"></p>
-            </form>
+              <div class="names" id="quick-name-chips"></div>
+              <form id="quick-names" class="quick-names" hidden>
+                <p class="message">English names are replaced with these Arabic names in every dialect.</p>
+                <ul id="quick-name-list"></ul>
+                <div class="names-actions">
+                  <button type="submit" class="btn btn-sm" id="quick-names-save">Save names</button>
+                  <button type="button" class="ghost" id="quick-names-cancel">Cancel</button>
+                </div>
+                <p class="message" id="quick-names-status" role="status"></p>
+              </form>
+            </div>
           </div>
         </div>
       </div>
@@ -195,8 +199,10 @@
             <span id="duration" class="duration" hidden></span>
           </div>
           <div id="dub-preview-controls" class="dub-preview-controls" role="group" aria-label="Preview audio" hidden>
-            <button id="dub-english" type="button" aria-pressed="true">English</button>
-            <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
+            <div class="switch">
+              <button id="dub-english" type="button" aria-pressed="true">English</button>
+              <button id="dub-arabic" type="button" aria-pressed="false">Arabic</button>
+            </div>
             <a id="dub-download" class="ghost" download>Download MP4</a>
           </div>
           <div class="manual-player">
