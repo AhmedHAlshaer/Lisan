@@ -9,17 +9,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from tools.take_selection import COMPLETION_CHECKS, StopReason, has_cut_ending, normalized_words, review_take
+from tools.take_selection import (
+    COMPLETION_CHECKS, CUT_ENDING, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES,
+    StopReason, has_cut_ending, normalized_words, review_take,
+)
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
 MAX_ATTEMPTS = 3
-# After every attempt fails strict screening, keep the closest take that fits and
-# is clearly the line, so one hard line does not stop the whole dub.
 BEST_EFFORT_SIMILARITY = 0.55
-# A recognized omission can drop a word such as a negation and reverse the meaning.
-BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "unexpected_filler",
-                        "no_verified_speech", "missing_words", "ending_unconfirmed", "wrong_voice", "cut_ending"}
+ENDING_RETRY_ATTEMPTS = 2
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -37,14 +36,14 @@ class Strategy(Enum):
     STABLE_DECODE = "stable_decode"
 
 
-SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
+SPEECH_ISSUES = {"transcript_mismatch", ENDING_UNCONFIRMED, "missing_words",
                  "no_verified_speech", "unexpected_repeat", "unexpected_filler", "unconfirmed_reference_speech"}
 
 
 def retry_strategy(issues):
     if "take_exceeds_cue" in issues:
         return Strategy.FIT_CUE
-    if "cut_ending" in issues:
+    if CUT_ENDING in issues:
         return Strategy.EXTEND_ENDING
     if set(issues) == {"wrong_voice"}:
         return Strategy.DEFAULT
@@ -177,8 +176,10 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                     reference_index = 0
                     overran = False
                     best = None
+                    ending_only = True
                     available_frames = cue_frames(dict(line, end=slots[line["turnId"]]))
-                    for attempts in range(1, MAX_ATTEMPTS + 1):
+                    while attempts < MAX_ATTEMPTS + (ENDING_RETRY_ATTEMPTS if ending_only else 0):
+                        attempts += 1
                         path = Path(scratch) / f"{index}-{attempts}.wav"
                         # Keep fitting the cue once a take has overrun, even if the
                         # shorter budget then stops on a token limit instead.
@@ -203,21 +204,25 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 last_issues = list(result.issues)
                                 if (stop is StopReason.FIXED_LENGTH_COMPLETE
                                         and getattr(provider, "checks_cut_ending", False) and decoded_cut_ending(path)):
-                                    last_issues.append("cut_ending")
+                                    last_issues.append(CUT_ENDING)
                                 if not fits_export_frames(count, rate, available_frames):
                                     last_issues.append("take_exceeds_cue")
                                 if matches_voice is not None and not matches_voice(path, speaker):
                                     last_issues.append("wrong_voice")
-                                if (last_issues and result.similarity >= BEST_EFFORT_SIMILARITY
-                                        and not BEST_EFFORT_BLOCKERS.intersection(last_issues)
+                                # Preserve R1: extra tries can win clean or improve an
+                                # ending-only fallback, not introduce another soft issue.
+                                if (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
+                                        and not result.changes_negation
+                                        and result.similarity >= BEST_EFFORT_SIMILARITY
+                                        and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED])
                                         and (best is None or result.similarity > best[0])):
-                                    kept = Path(scratch) / f"{index}-best.wav"
-                                    shutil.copyfile(path, kept)
-                                    # The provider names how this attempt was voiced, e.g. converted or not.
-                                    best = (result.similarity, kept, count / rate, stop, provider.name)
+                                    best = (result.similarity, path, count / rate, stop,
+                                            provider.name, last_issues)
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
+                            if attempts <= MAX_ATTEMPTS:
+                                ending_only = ending_only and last_issues == [ENDING_UNCONFIRMED]
                             issues.extend(last_issues)
                             continue
                         target = run / f"take-{index}.wav"
@@ -230,13 +235,14 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         break
                     else:
                         if best is not None:
-                            _, kept, duration, stop, voiced_by = best
+                            _, kept, duration, stop, voiced_by, soft_issues = best
                             target = run / f"take-{index}.wav"
                             kept.replace(target)
                             manifest["takes"].append(dict(
                                 info, start=line["start"], end=line["end"], duration=duration,
                                 audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
-                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"],
+                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"]
+                                + soft_issues,
                             ))
                             continue
                         action = "Check the speaker reference and approved wording, then rerun voice."

@@ -448,8 +448,8 @@ function renderTimelineSegments(script, speakers, duration) {
   }));
 }
 
-function renderResultScript(script, speakers) {
-  const key = JSON.stringify({ speakers, script });
+function renderResultScript(script, speakers, needsReview = []) {
+  const key = JSON.stringify({ speakers, script, needsReview });
   if (key === lastScriptKey) return;
   lastScriptKey = key;
   activeLineIndex = -1;
@@ -459,6 +459,7 @@ function renderResultScript(script, speakers) {
   scriptSpeakerCount.textContent = `${voiceCount} ${voiceCount === 1 ? "speaker" : "speakers"}`;
   scriptSpeakerCount.hidden = voiceCount === 0;
 
+  const flagged = new Set(needsReview.map((item) => item.turnId));
   resultScript.replaceChildren(...script.map((line, index) => {
     const badge = speakerBadge(line, order);
     const item = document.createElement("li");
@@ -476,6 +477,11 @@ function renderResultScript(script, speakers) {
     top.append(makeSpeaker(badge, "span"), timeSpan);
 
     button.append(top, makeEnglish(line.english), makeLineArabic(line));
+    if (flagged.has(line.turnId)) {
+      const note = document.createElement("small");
+      note.textContent = "Check this line";
+      button.append(note);
+    }
     button.addEventListener("click", () => seekTo(line.start));
     item.append(button);
     return item;
@@ -636,7 +642,7 @@ function renderResultDetails(snapshot, screenState) {
   statRuntime.textContent = window.LC.formatClock(duration);
 
   renderTimelineSegments(script, snapshot.speakers, duration);
-  renderResultScript(script, snapshot.speakers);
+  renderResultScript(script, snapshot.speakers, run?.needsReview);
   renderResultNotes(snapshot);
   syncPlayhead();
 }

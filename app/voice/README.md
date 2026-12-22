@@ -68,13 +68,12 @@ to 48 kHz frames and accounting for the export resampler's output length.
 An overlong take triggers a retry. OmniVoice targets the shorter of that room
 and an estimated natural length for the text (0.35 s plus 13 characters per
 second), so a one-word line is not stretched across a long cue, and budgets for
-its built-in padding. Screening reads digits 0 to 10 as Arabic number words.
+its built-in padding. Screening compares digits 0 to 99 as Arabic number words.
 
-When all attempts fail strict screening, the stage keeps the closest attempt that
-fits, has a character similarity of at least 0.55, and has a confirmed ending
-with no recognized missing words, repeats, or unscripted fillers. It records
-`best_effort` in its checks. Scripted reactions are allowed. Other rejected
-attempts are discarded whole.
+When all attempts fail strict screening, the stage keeps the closest attempt
+whose only issues are missing words, transcript mismatch, or an unconfirmed
+ending, provided it preserves all negations. It marks that take as
+`best_effort` for line review. If no such take exists, the original audio stays.
 
 `voice.json` is the v1 result. `takes` preserve the reviewed cue windows and list
 the decoded WAV duration. A take can be shorter than its cue. `failures`

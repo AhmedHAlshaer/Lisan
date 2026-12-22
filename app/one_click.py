@@ -111,6 +111,7 @@ class DialectRun:
     video_url: str | None = None
     download_url: str | None = None
     kept: list = field(default_factory=list)
+    needs_review: list = field(default_factory=list)
     # Start times of lines finished although every model dropped a character name.
     lost_names: list = field(default_factory=list)
     script: list = field(default_factory=list)
@@ -118,6 +119,8 @@ class DialectRun:
 
     def snapshot(self):
         result = {"dialect": self.dialect, "step": self.step, "keptOriginal": self.kept}
+        if self.needs_review:
+            result["needsReview"] = self.needs_review
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.script:
@@ -259,6 +262,7 @@ class QuickDubs:
             dialect_run.video_url = snapshot.get("videoUrl")
             dialect_run.download_url = snapshot.get("downloadUrl")
             dialect_run.kept = snapshot.get("keptOriginal", [])
+            dialect_run.needs_review = snapshot.get("needsReview", [])
             dialect_run.lost_names = snapshot.get("lostNames", [])
             if snapshot.get("script"):
                 dialect_run.script = snapshot["script"]
