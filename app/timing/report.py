@@ -61,12 +61,13 @@ def measure_job(job_dir):
     takes = validate_takes(voice, review, voice.get("dialect"), job)
     stem_path = job.parent / STEM_NAME
     stem = read_audio(stem_path) if stem_path.is_file() else None
+    noise_floor = measure.clip_noise_floor(stem) if stem is not None else None
     texts = arabic_texts(job)
     turns = {turn["id"]: turn for turn in review["turns"]}
     lines = []
     for take in takes:
         timing = measure.measure_turn(turns[take["turnId"]], review["turns"],
-                                      read_audio(job_file(job, take["audioPath"])), stem)
+                                      read_audio(job_file(job, take["audioPath"])), stem, noise_floor=noise_floor)
         lines.append({key: take[key] for key in ("turnId", "speakerId", "start", "end")} | timing
                      | {"charactersPerSecond": characters_per_second(texts.get(take["turnId"]), timing)})
     return rounded({

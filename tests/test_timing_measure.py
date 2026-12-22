@@ -70,6 +70,36 @@ class MeasureTurnTests(unittest.TestCase):
     def take_with_line(self, speech_start):
         return audio(place(2.6, TAKE_RATE, (speech_start, phrase(TAKE_RATE, 1.5))), TAKE_RATE)
 
+    def test_tight_cue_recovers_speech_in_both_margins(self):
+        cue = turn("turn-1", 2.4, 3.65)
+        stem = self.stem_with_line()
+        result = measure.measure_turn(cue, [cue], self.take_with_line(0), stem)
+        self.assertNotIn("abstain", result)
+        self.assertAlmostEqual(result["english"]["start"], -0.10)
+        self.assertAlmostEqual(result["english"]["end"], 1.35)
+
+    def test_margin_stops_before_neighbouring_speech(self):
+        before = turn("before", 1.0, 1.8)
+        cue = turn("turn-1", 2.0, 2.18)
+        after = turn("after", 2.5, 3.0)
+        line = phrase(STEM_RATE, 0.2)
+        stem = audio(place(6.0, STEM_RATE, (1.65, line), (1.99, line), (2.4, line)), STEM_RATE)
+        result = measure.measure_turn(cue, [after, cue, before], self.take_with_line(0), stem)
+        self.assertNotIn("abstain", result)
+        self.assertAlmostEqual(result["english"]["start"], -0.01)
+        self.assertAlmostEqual(result["english"]["end"], 0.19)
+
+    def test_short_fully_voiced_cue_in_a_quiet_clip(self):
+        cue = turn("turn-1", 2.0, 2.22)
+        tone = 0.4 * numpy.sin(2 * numpy.pi * 180 * numpy.arange(STEM_RATE // 5) / STEM_RATE)
+        stem = audio(place(6.0, STEM_RATE, (2.01, tone)), STEM_RATE)
+        # Adjacent cues leave no extra room: the clip floor, not padding, must help.
+        turns = [turn("before", 1.0, 2.0), cue, turn("after", 2.22, 3.0)]
+        result = measure.measure_turn(cue, turns, self.take_with_line(0), stem)
+        self.assertNotIn("abstain", result)
+        self.assertAlmostEqual(result["english"]["start"], 0.01)
+        self.assertAlmostEqual(result["english"]["end"], 0.21)
+
     def test_a_known_shift_is_measured_within_ten_ms(self):
         stem = self.stem_with_line(noise=0.4 * 10 ** (-50 / 20))
         for shift in (-0.2, -0.05, 0.0, 0.037, 0.25):
@@ -149,11 +179,14 @@ class MeasureTurnTests(unittest.TestCase):
         tail = place(0.75, STEM_RATE, (0.0, 0.4 * 10 ** (-15 / 20) * numpy.sin(
             2 * numpy.pi * 180 * numpy.arange(round(0.75 * STEM_RATE)) / STEM_RATE)))
         stem = audio(place(6.0, STEM_RATE, (2.3, phrase(STEM_RATE, 1.0)), (3.28, tail)), STEM_RATE)
-        result = measure.measure_turn(cue, [cue], self.take_with_line(0.3), stem)
+        # A touching next cue prevents widening on the right.
+        next_cue = turn("turn-2", cue["end"], 4.5)
+        result = measure.measure_turn(cue, [cue, next_cue], self.take_with_line(0.3), stem)
         self.assertEqual(result, {"abstain": measure.NO_EDGES})
 
-    def test_english_cut_off_by_the_cue_edge_abstains(self):
-        stem = self.stem_with_line(speech_start=-0.1)
+    def test_english_cut_off_by_the_widened_edge_abstains(self):
+        tone = 0.4 * numpy.sin(2 * numpy.pi * 180 * numpy.arange(STEM_RATE) / STEM_RATE)
+        stem = audio(place(6.0, STEM_RATE, (1.4, tone)), STEM_RATE)
         result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
         self.assertEqual(result, {"abstain": measure.NO_EDGES})
 
