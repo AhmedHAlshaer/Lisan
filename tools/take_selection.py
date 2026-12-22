@@ -162,7 +162,8 @@ def _lookalike_variant(left: str, right: str) -> str | None:
     if _is_negation_circumfix(shorter):
         if longer == "ال" + shorter:
             return "article"
-        if longer[:-1] == shorter and longer.endswith(("ه", "ي")):
+        suffix = longer[len(shorter):]
+        if longer.startswith(shorter) and (suffix in ("ه", "ي") or len(suffix) > 1):
             return "ending"
     if shorter == "مش" and longer in (shorter + "ه", shorter + "ي"):
         return "ending"
@@ -217,7 +218,8 @@ def _coverage(expected: list[str], spoken: list[str],
     edits = {(0, 0): (0, 0, 0, 0)}
     left_labels, right_labels = _negation_labels(expected), _negation_labels(spoken)
 
-    def advance(i, j, end_i, end_j, *, cost=0, intact=True, equivalent=False):
+    def advance(i, j, end_i, end_j, *, cost=0, intact=True, equivalent=False,
+                joined_ma_change=0):
         if j in reachable[i] and end_j > j:
             reachable[end_i][end_j] = (reachable[end_i].get(end_j, False)
                                        or (reachable[i][j] and intact))
@@ -236,6 +238,9 @@ def _coverage(expected: list[str], spoken: list[str],
                     prefix = 1 if parts[0] in ("و", "ف") else 0
                     if len(parts) > prefix + 1 and parts[prefix] == "ما":
                         whole_labels["ما"] += 1
+            if joined_ma_change:
+                with_ma, bare = (left, right) if joined_ma_change < 0 else (right, left)
+                with_ma["ما"] = max(bare["ما"] + 1, with_ma["ما"])
             dropped = sum((left - right).values())
             added = sum((right - left).values())
         previous = edits[i, j]
@@ -257,6 +262,14 @@ def _coverage(expected: list[str], spoken: list[str],
             if i in expected_spans and j in spoken_spans:
                 end_i, original = expected_spans[i]
                 end_j, original_heard = spoken_spans[j]
+                # Compare original words: normalization can fold the bare
+                # stem differently, and short stems may not fuzzy-match.
+                prefix = int(original[0] == original_heard[0] and original[0] in "وف")
+                left, right = original[prefix:], original_heard[prefix:]
+                if (right and left == "ما" + right) or (left and right == "ما" + left):
+                    advance(i, j, end_i, end_j, cost=1,
+                            joined_ma_change=-1 if len(left) > len(right) else 1)
+                    continue
                 lookalike = _lookalike_variant(original, original_heard)
                 if lookalike:
                     advance(i, j, end_i, end_j, cost=1, intact=lookalike == "article",
