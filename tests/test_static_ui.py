@@ -69,6 +69,30 @@ class StaticUiAssetsTest(unittest.TestCase):
                 thread.join()
                 server.server_close()
 
+    def test_speaker_move_notice_names_previous_speaker(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        script = """
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const review = fs.readFileSync("app/static/review.js", "utf8");
+const notice = vm.runInNewContext(
+  review.slice(review.indexOf("function speakerCheckNotice"), review.indexOf("function showDraft"))
+    + "speakerCheckNotice",
+  { saving: false, document: { createElement: () => ({
+    setAttribute() {}, addEventListener() {},
+    append(separator, button) { this.textContent += separator + button.textContent; },
+  }) } },
+);
+assert.equal(notice({ speakerId: "b", start: 1 }, { kind: "move", from: "a", to: "b" },
+  [{ id: "a", name: "Speaker 1" }], true).textContent, "Moved from Speaker 1 · Undo");
+"""
+        result = subprocess.run([node, "-e", script], cwd=REPO_ROOT, capture_output=True,
+                                text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_screen_state_module_is_served_and_node_tests_pass(self):
         self.assertIn("/screen-state.js", STATIC_FILES)
         self.assertTrue((STATIC_DIR / "screen-state.js").is_file())
