@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from tools.take_selection import COMPLETION_CHECKS, StopReason, normalized_words, review_take
+from tools.take_selection import COMPLETION_CHECKS, ENDING_UNCONFIRMED, StopReason, normalized_words, review_take
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
@@ -20,7 +20,7 @@ ENDING_RETRY_ATTEMPTS = 2
 BEST_EFFORT_SIMILARITY = 0.55
 # A recognized omission can drop a word such as a negation and reverse the meaning.
 BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "unexpected_filler",
-                        "no_verified_speech", "missing_words", "ending_unconfirmed", "wrong_voice"}
+                        "no_verified_speech", "missing_words", ENDING_UNCONFIRMED, "wrong_voice"}
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -37,7 +37,7 @@ class Strategy(Enum):
     STABLE_DECODE = "stable_decode"
 
 
-SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
+SPEECH_ISSUES = {"transcript_mismatch", ENDING_UNCONFIRMED, "missing_words",
                  "no_verified_speech", "unexpected_repeat", "unexpected_filler", "unconfirmed_reference_speech"}
 
 
@@ -197,11 +197,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     last_issues.append("take_exceeds_cue")
                                 if matches_voice is not None and not matches_voice(path, speaker):
                                     last_issues.append("wrong_voice")
-                                if (ending_only and last_issues == ["ending_unconfirmed"]
+                                if (ending_only and last_issues == [ENDING_UNCONFIRMED]
                                         and (best_ending is None or result.similarity > best_ending[0])):
                                     # Scratch files are unique per attempt and survive until selection.
                                     best_ending = (result.similarity, path, count / rate, stop, provider.name)
-                                if (last_issues and result.similarity >= BEST_EFFORT_SIMILARITY
+                                if (attempts <= MAX_ATTEMPTS and last_issues
+                                        and result.similarity >= BEST_EFFORT_SIMILARITY
                                         and not BEST_EFFORT_BLOCKERS.intersection(last_issues)
                                         and (best is None or result.similarity > best[0])):
                                     kept = Path(scratch) / f"{index}-best.wav"
@@ -211,7 +212,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
-                            ending_only = ending_only and last_issues == ["ending_unconfirmed"]
+                            if attempts <= MAX_ATTEMPTS:
+                                ending_only = ending_only and last_issues == [ENDING_UNCONFIRMED]
                             issues.extend(last_issues)
                             continue
                         target = run / f"take-{index}.wav"
@@ -233,7 +235,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 info, start=line["start"], end=line["end"], duration=duration,
                                 audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
                                 checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"]
-                                + (["ending_unconfirmed"] if ending_only else []),
+                                + ([ENDING_UNCONFIRMED] if ending_only else []),
                             ))
                             continue
                         action = "Check the speaker reference and approved wording, then rerun voice."

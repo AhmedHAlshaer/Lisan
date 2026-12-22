@@ -420,7 +420,7 @@ class VoiceStageTests(unittest.TestCase):
     def test_screening_accepts_short_egyptian_spelling_and_number_variants(self):
         for expected, heard in (
             ("كده", "كدا"), ("ده", "دا"), ("في البيت", "فالبيت"),
-            ("في البيت", "ف البيت"), ("علي الترابيزه", "عالترابيزه"),
+            ("في البيت", "ف البيت"), ("ب البيت", "بالبيت"), ("علي الترابيزه", "عالترابيزه"),
             ("شيء", "شي"), ("شيء", "شئ"), ("هو", "هوا"), ("هي", "هيا"),
             ("يلا", "يالا"), ("طب", "طيب"), ("ما تقلقش", "متقلقش"),
             ("خمستاشر", "15"), ("عشرين", "20"), ("عشرين", "٢٠"),
@@ -432,15 +432,16 @@ class VoiceStageTests(unittest.TestCase):
     def test_screening_detects_dropped_negation(self):
         for expected, heard in (
             ("انا مش رايح", "انا رايح"), ("لا تروح هناك", "تروح هناك"),
-            ("ما تقلقش", "تقلقش"), ("ما تقلق", "تقلق"),
+            ("ما تقلقش", "تقلقش"), ("متقلقش", "تقلقش"), ("ما تقلق", "تقلق"),
         ):
             with self.subTest(expected=expected):
                 self.assertIn("missing_words", review_take(expected, heard, StopReason.COMPLETE).issues)
 
-    def test_screening_detects_lost_feminine_endings(self):
+    def test_screening_detects_lost_heh_endings(self):
         for expected, heard in (
             ("مستمتعه جدا", "مستمتع جدا"), ("مستمتعة جدا", "مستمتع جدا"),
             ("دي المدرسه", "دي المدرس"), ("النحله", "النحل"),
+            ("معه كتاب", "مع كتاب"),
             ("بص على النحله فوق الزهره", "بص على النحل فوق الزهرة"),
         ):
             with self.subTest(expected=expected):

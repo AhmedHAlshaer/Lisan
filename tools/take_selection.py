@@ -28,6 +28,9 @@ class StopReason(str, Enum):
     UNKNOWN = "unknown"
 
 
+ENDING_UNCONFIRMED = "ending_unconfirmed"
+
+
 COMPLETION_CHECKS = {StopReason.COMPLETE: "natural_eos",
                      StopReason.FIXED_LENGTH_COMPLETE: "fixed_length_decode_complete"}
 
@@ -48,11 +51,66 @@ def generation_stop(*, token_count: int, token_limit: int, eos: bool,
 _NUMBER_WORDS = ("صفر", "واحد", "اتنين", "تلاته", "اربعه", "خمسه", "سته", "سبعه", "تمانيه", "تسعه", "عشره")
 
 
+def _number_words(word: str) -> list[str]:
+    if not word.isdecimal():
+        return [word]
+    digits = "".join(str(unicodedata.decimal(c)) for c in word).lstrip("0") or "0"
+    if len(digits) > 2:
+        return [digits]
+    number = int(digits)
+    if number <= 10:
+        return [_NUMBER_WORDS[number]]
+    tens, units = divmod(number, 10)
+    if tens == 1:
+        if units in (1, 2):
+            return ["حداشر" if units == 1 else "اتناشر"]
+        stem = "تمن" if units == 8 else _NUMBER_WORDS[units].removesuffix("ه")
+        return [stem + "تاشر"]
+    stem = {2: "عشر", 3: "تلات", 4: "اربع", 8: "تمان"}.get(
+        tens, _NUMBER_WORDS[tens].removesuffix("ه"))
+    return ([_NUMBER_WORDS[units], "و"] if units else []) + [stem + "ين"]
+
+
 def normalized_words(text: str) -> list[str]:
     text = unicodedata.normalize("NFKC", text).casefold().translate(_ARABIC_VARIANTS)
     letters = "".join(c for c in text if not unicodedata.combining(c) and c != "ـ")
-    return [_NUMBER_WORDS[int(word)] if word.isdigit() and int(word) <= 10 else word
-            for word in _WORDS.findall(letters)]
+    return [part for word in _WORDS.findall(letters) for part in _number_words(word)]
+
+
+_PREPOSITION = re.compile(r"([فعب])(?:[اي]|لي)?(?=ال)")
+
+
+def _short_spelling(word: str) -> str:
+    if not re.fullmatch(r"[ء-ي]{2,4}", word):
+        return word
+    # In short words, tolerate a hamza after yeh, optional alef after
+    # waw/yeh, and a single medial long-vowel spelling.
+    word = re.sub(r"(?<=ي)ء$", "", word)
+    word = re.sub(r"^(.+[وي])ا$", r"\1", word)
+    word = re.sub(r"^([^اوي])ي([^اوي])$", r"\1\2", word)
+    word = re.sub(r"^(.{1,2})ا([^اوي]ا)$", r"\1\2", word)
+    # Weak final heh and alef can represent the same short vowel.
+    if len(word) <= 3 and word.endswith("ه"):
+        return word[:-1] + "ا"
+    return word
+
+
+def _coverage_spellings(words: list[str]) -> list[str]:
+    result = []
+    for i, word in enumerate(words):
+        next_word = words[i + 1] if i + 1 < len(words) else ""
+        if next_word.startswith("ال") and re.fullmatch(r"[فعب](?:[اي]|لي)?", word):
+            result.append(word[0])
+        else:
+            attached = _PREPOSITION.match(word)
+            if attached and word[attached.end():].startswith("ال") and len(word) > attached.end() + 2:
+                result.extend((word[0], word[attached.end():]))
+            elif word.startswith("م") and word.endswith("ش") and len(word) >= 4:
+                # Preserve the negative prefix as a token in the Egyptian circumfix.
+                result.extend(("ما", word[2 if word.startswith("ما") else 1:]))
+            else:
+                result.append(word)
+    return [_short_spelling(word) for word in result]
 
 
 def _similarity(expected: str, actual: str) -> float:
@@ -87,30 +145,33 @@ def _joined_end(word: str, tokens: list[str], start: int) -> int | None:
     return None
 
 
-def _all_words_covered(expected: list[str], spoken: list[str], *, confirm_yeh=False) -> bool:
-    # Each state is a pair of consumed prefixes. Explore alternatives so a
-    # fuzzy match cannot steal a token needed by a better later alignment.
-    reachable = [set() for _ in range(len(expected) + 1)]
-    reachable[0].add(0)
+def _coverage(expected: list[str], spoken: list[str]) -> tuple[bool, bool]:
+    """Return whether all words align, and whether an alignment preserves endings."""
+    reachable: list[dict[int, bool]] = [{} for _ in range(len(expected) + 1)]
+    reachable[0][0] = True
+
+    def advance(i: int, j: int, intact: bool) -> None:
+        reachable[i][j] = reachable[i].get(j, False) or intact
+
     for i, word in enumerate(expected):
         for j, heard in enumerate(spoken):
             if j not in reachable[i]:
                 continue
-            reachable[i].add(j + 1)  # Ignore insertions here; other gates check them.
-            # Exact joins/splits cannot lose a letter. For fuzzy pairs, distinguish
-            # a dropped final yeh from a wholly missing word.
-            drops_yeh = word.endswith("ي") and heard == word[:-1]
-            if _word_matches(word, heard) and not (confirm_yeh and drops_yeh):
-                reachable[i + 1].add(j + 1)
-            # Fuzzy matching applies only to individual words: a fuzzy group
-            # match could cover up an entire omitted short word.
+            intact = reachable[i][j]
+            advance(i, j + 1, intact)  # Ignore insertions; other gates check them.
+            # Short final heh was folded into alef by _short_spelling.
+            weak_ending = word.endswith(("ي", "ه")) or (len(word) == 3 and word.endswith("ا"))
+            drops_ending = weak_ending and len(heard) >= 2 and heard == word[:-1]
+            if _word_matches(word, heard) or drops_ending:
+                advance(i + 1, j + 1, intact and not drops_ending)
+            # Approximate matches never span token boundaries.
             split = _joined_end(word, spoken, j)
             if split is not None:
-                reachable[i + 1].add(split)
+                advance(i + 1, split, intact)
             joined = _joined_end(heard, expected, i)
             if joined is not None:
-                reachable[joined].add(j + 1)
-    return bool(reachable[-1])
+                advance(joined, j + 1, intact)
+    return bool(reachable[-1]), any(reachable[-1].values())
 
 
 def _word_ending_confirmed(ending: str, heard: str) -> bool:
@@ -167,12 +228,14 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     words = [kind or word for word, kind in zip(words, expected_kinds)]
     spoken = [kind or word for word, kind in zip(spoken, spoken_kinds)]
 
+    words = _coverage_spellings(words)
+    spoken = _coverage_spellings(spoken)
     target = "".join(words)
     heard = "".join(spoken)
     similarity = _similarity(target, heard)
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
-    covered = _all_words_covered(words, spoken)
+    covered, intact_endings = _coverage(words, spoken)
     if not covered:
         issues.append("missing_words")
     if similarity < 0.74:
@@ -180,12 +243,6 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     ending_kind = expected_kinds[-1]
     ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
                         _word_ending_confirmed(words[-1], heard))
-    # ASR may spell definite nouns with or without the weak feminine ending.
-    shorter, longer = sorted((words[-1], spoken[-1]), key=len)
-    if shorter.startswith("ال") and longer == shorter + "ه":
-        ending_confirmed = True
-    drops_yeh = (covered and any(word.endswith("ي") for word in words)
-                 and not _all_words_covered(words, spoken, confirm_yeh=True))
-    if not ending_confirmed or drops_yeh:
-        issues.append("ending_unconfirmed")
+    if not ending_confirmed or (covered and not intact_endings):
+        issues.append(ENDING_UNCONFIRMED)
     return Review(similarity, tuple(issues))
