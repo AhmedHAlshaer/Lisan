@@ -240,15 +240,23 @@ def _whole_word_variant(left: str, right: str) -> tuple[bool, bool]:
         return False, False
     if not left or not right or any(_exact_word(word) for word in (left, right, bare_left, bare_right)):
         return False, False
-    for joined, bare in ((bare_left, bare_right), (bare_right, bare_left)):
+    # A leading waw/fa on the other word may belong to the stem, not be
+    # a conjunction. Check the unstripped spelling as well.
+    candidates = [(bare_left, bare_right), (bare_right, bare_left)]
+    if right != bare_right:
+        candidates.append((bare_left, right))
+    if left != bare_left:
+        candidates.append((bare_right, left))
+    for joined, bare in candidates:
         stem = _joined_ma_stem(joined)
-        # R18 tradeoff: losing the entire initial ما is treated as negation
-        # loss even for ordinary words (e.g. ماكينه → كينه).
-        if stem and not _joined_ma_stem(bare) and any(
-            _word_alignment(a, b)[0]
-            for a, b in ((_short_spelling(stem), _short_spelling(bare)),
-                         (_short_spelling(bare), _short_spelling(stem)))
-        ):
+        if not stem or _joined_ma_stem(bare):
+            continue
+        # A clipped meem can leave the initial alef behind. As with losing
+        # all of ما (R18), this also catches ordinary words of that shape.
+        if bare == "ا" + stem:
+            return False, False
+        a, b = _short_spelling(stem), _short_spelling(bare)
+        if _word_alignment(a, b)[0] or _word_alignment(b, a)[0]:
             return False, False
     return _word_alignment(_short_spelling(left), _short_spelling(right))
 

@@ -550,6 +550,7 @@ class VoiceStageTests(unittest.TestCase):
             ("ماشفته", "ما شفتو", True),
             ("ماقلتلك", "ما قولتلك", True),
             ("مافي حدا", "ما فيه حدا", True),
+            ("مافيه احد", "ما فيه احد", True),
             ("ماقدرت انام", "ما قدرتش انام", False),
             ("مابعرف", "ما بعرفش", False),
             ("مكانش هنا", "ما كان هنا", False),
@@ -571,35 +572,36 @@ class VoiceStageTests(unittest.TestCase):
             "circumfix": "م{}ش", "wala": "ولا {}", "la": "لا {}",
             "lam": "لم {}", "lan": "لن {}", "laysa": "ليس {}",
         }
-        for name, form in forms.items():
-            for prefix in ("", "و", "ف"):
-                negated = prefix + form.format("شوفته")
-                for change, heard in (
-                    ("same", negated),
-                    ("spelling", prefix + form.format("شفته")),
-                    ("waw_suffix", prefix + form.format("شوفتو")),
-                    ("shin_suffix", prefix + form.format("شوفتهش")),
-                    ("drop", (prefix + " " if prefix else "") + "شوفته"),
-                    ("add", negated),
-                ):
-                    expected = ((prefix + " " if prefix else "") + "شوفته"
-                                if change == "add" else negated)
-                    with self.subTest(form=name, prefix=prefix, change=change):
-                        review = review_take(expected, heard, StopReason.COMPLETE)
-                        english = change in ("drop", "add")
-                        self.assertEqual(review.changes_negation, english)
-                        calls, manifest = self.run_line_attempts([(1.0, heard)] * 5, expected=expected)
-                        if english:
-                            self.assertEqual(len(calls), 3)
-                            self.assertFalse(manifest["takes"])
-                            self.assertEqual(len(manifest["failures"]), 1)
-                        else:
-                            self.assertFalse(manifest["failures"])
-                            take, = manifest["takes"]
-                            if "best_effort" in take["checks"]:
-                                self.assertTrue(set(take["checks"]).intersection(SOFT_SCREENING_ISSUES))
+        for stem, spelling in (("شوفته", "شفته"), ("وريته", "ووريته"), ("فاتته", "فتته")):
+            for name, form in forms.items():
+                for prefix in ("", "و", "ف"):
+                    negated = prefix + form.format(stem)
+                    for change, heard in (
+                        ("same", negated),
+                        ("spelling", prefix + form.format(spelling)),
+                        ("waw_suffix", prefix + form.format(stem[:-1] + "و")),
+                        ("shin_suffix", prefix + form.format(stem + "ش")),
+                        ("drop", (prefix + " " if prefix else "") + stem),
+                        ("add", negated),
+                    ):
+                        expected = ((prefix + " " if prefix else "") + stem
+                                    if change == "add" else negated)
+                        with self.subTest(stem=stem, form=name, prefix=prefix, change=change):
+                            review = review_take(expected, heard, StopReason.COMPLETE)
+                            english = change in ("drop", "add")
+                            self.assertEqual(review.changes_negation, english)
+                            calls, manifest = self.run_line_attempts([(1.0, heard)] * 5, expected=expected)
+                            if english:
+                                self.assertEqual(len(calls), 3)
+                                self.assertFalse(manifest["takes"])
+                                self.assertEqual(len(manifest["failures"]), 1)
                             else:
-                                self.assertEqual(len(calls), 1)
+                                self.assertFalse(manifest["failures"])
+                                take, = manifest["takes"]
+                                if "best_effort" in take["checks"]:
+                                    self.assertTrue(set(take["checks"]).intersection(SOFT_SCREENING_ISSUES))
+                                else:
+                                    self.assertEqual(len(calls), 1)
 
     def test_joined_ma_changes_leave_the_line_in_english(self):
         for joined, bare in (
@@ -611,6 +613,14 @@ class VoiceStageTests(unittest.TestCase):
             ("وماعندي وقت", "وعندي وقت"), ("وماعندي وقت", "عندي وقت"),
             ("ماعندي وقت", "وعندي وقت"), ("هو ماشفنيش", "هو شفنيش"),
             ("مابعرفش", "بعرفش"), ("ماعرفتش", "عرفتش"),
+            ("مافيه حد", "فيه حد"), ("مافيه احد هنا", "فيه احد هنا"),
+            ("مافيه شي", "فيه شي"), ("لا مافيه", "لا فيه"),
+            ("هو ماوصل", "هو وصل"), ("ماوصل لسا", "وصل لسا"),
+            ("ماوقع", "وقع"), ("ماوجد", "وجد"), ("مافات الوقت", "فات الوقت"),
+            ("وماوصل", "ووصل"),
+            ("ماله", "اله"), ("مالي حدا", "الي حدا"),
+            ("مالك حق", "الك حق"), ("ماحد جه", "احد جه"),
+            ("مارس", "ارس"),  # Same clipped-meem spelling, even in an ordinary word.
             ("ماعندى", "عندي"), ("مابدّي", "بدي"), ("ماكينه جديده", "كينه جديده"),
         ):
             for expected, heard in ((joined, bare), (bare, joined)):
@@ -628,7 +638,7 @@ class VoiceStageTests(unittest.TestCase):
 
     def test_ordinary_ma_spelling_changes_do_not_change_negation(self):
         for left, right in (
-            ("ماشي", "مشي"), ("مايه", "ميه"), ("مارس", "ارس"), ("مانع", "منع"),
+            ("ماشي", "مشي"), ("مايه", "ميه"), ("مانع", "منع"),
             ("ماهر", "مهر"), ("المال", "مال"), ("الماضي", "ماضي"),
             ("مارس", "المارس"), ("ماهر", "الماهر"), ("ماما", "مامه"),
             ("ماما", "مام"), ("مايه", "الميه"), ("عنده مال", "عنده المال"),
