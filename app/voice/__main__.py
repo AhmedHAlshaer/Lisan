@@ -2,11 +2,13 @@
 
 import argparse
 import logging
+import os
 import tempfile
 import wave
 from pathlib import Path
 
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
+from app.timing.policy import DISABLE_ENV, SIDECAR_NAME
 
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        validate_genders, voice_descriptions, voices_decided)
@@ -32,6 +34,7 @@ def make_parser():
     references.add_argument("--references", type=Path, help="JSON array of v1 speaker references")
     references.add_argument("--source-wav", type=Path, help="Extract references from this source PCM16 WAV")
     parser.add_argument("--speaker-genders", type=Path, help="Saved JSON speaker genders ({} means unknown)")
+    parser.add_argument("--no-timing-fit", action="store_true", help="Leave screened takes unchanged")
     parser.add_argument("--provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
     parser.add_argument("--output", default="voice.json", help="manifest path relative to the job directory")
     parser.add_argument("--cache", type=Path, default=CACHE)
@@ -80,6 +83,8 @@ def main():
                   *paths.values(), *alternate_paths.values()]
         if any(output.resolve() == path.resolve() for path in inputs if path is not None):
             raise ValueError("Choose an output path separate from the voice inputs.")
+        if not timing_disabled(args) and output.resolve() == (args.job_dir / SIDECAR_NAME).resolve():
+            raise ValueError(f"{SIDECAR_NAME} is reserved for timing fit.")
         reserved = [args.job_dir / VOICES_FILE, args.job_dir / VOICES_DIR]
         if any(path.resolve() == spot.resolve() or path.resolve().is_relative_to(spot.resolve())
                for path in [output, *(p for p in inputs if p is not None)] for spot in reserved):
@@ -128,10 +133,26 @@ def main():
         finally:
             if converter is not None:
                 converter.close()
+        if manifest["takes"] and not timing_disabled(args):
+            manifest = fit_screened_takes(args.job_dir, review, manifest)
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")
     print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention.")
+
+
+def timing_disabled(args):
+    return args.no_timing_fit or os.environ.get(DISABLE_ENV) == "1"
+
+
+def fit_screened_takes(job, review, manifest):
+    from app.timing.fit import fit_timing
+
+    try:
+        return fit_timing(job, review, manifest)
+    except (ImportError, OSError, ValueError, wave.Error, EOFError) as error:
+        logging.warning("Timing fit unavailable (%s); keeping screened takes.", error)
+        return manifest
 
 
 def saved_genders(path, review):
