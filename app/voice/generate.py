@@ -14,6 +14,7 @@ from tools.take_selection import COMPLETION_CHECKS, StopReason, normalized_words
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
 MAX_ATTEMPTS = 3
+ENDING_RETRY_ATTEMPTS = 2
 # After every attempt fails strict screening, keep the closest take that fits and
 # is clearly the line, so one hard line does not stop the whole dub.
 BEST_EFFORT_SIMILARITY = 0.55
@@ -160,8 +161,11 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                     reference_index = 0
                     overran = False
                     best = None
+                    ending_only = True
+                    best_ending = None
                     available_frames = cue_frames(dict(line, end=slots[line["turnId"]]))
-                    for attempts in range(1, MAX_ATTEMPTS + 1):
+                    while attempts < MAX_ATTEMPTS + (ENDING_RETRY_ATTEMPTS if ending_only else 0):
+                        attempts += 1
                         path = Path(scratch) / f"{index}-{attempts}.wav"
                         # Keep fitting the cue once a take has overrun, even if the
                         # shorter budget then stops on a token limit instead.
@@ -190,6 +194,10 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     last_issues.append("take_exceeds_cue")
                                 if matches_voice is not None and not matches_voice(path, speaker):
                                     last_issues.append("wrong_voice")
+                                if (ending_only and last_issues == ["ending_unconfirmed"]
+                                        and (best_ending is None or result.similarity > best_ending[0])):
+                                    # Scratch files are unique per attempt and survive until selection.
+                                    best_ending = (result.similarity, path, count / rate, stop, provider.name)
                                 if (last_issues and result.similarity >= BEST_EFFORT_SIMILARITY
                                         and not BEST_EFFORT_BLOCKERS.intersection(last_issues)
                                         and (best is None or result.similarity > best[0])):
@@ -200,6 +208,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
+                            ending_only = ending_only and last_issues == ["ending_unconfirmed"]
                             issues.extend(last_issues)
                             continue
                         target = run / f"take-{index}.wav"
@@ -211,6 +220,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         ))
                         break
                     else:
+                        if ending_only:
+                            best = best_ending
                         if best is not None:
                             _, kept, duration, stop, voiced_by = best
                             target = run / f"take-{index}.wav"
@@ -218,7 +229,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             manifest["takes"].append(dict(
                                 info, start=line["start"], end=line["end"], duration=duration,
                                 audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
-                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"],
+                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"]
+                                + (["ending_unconfirmed"] if ending_only else []),
                             ))
                             continue
                         action = "Check the speaker reference and approved wording, then rerun voice."

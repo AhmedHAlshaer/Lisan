@@ -87,7 +87,7 @@ def _joined_end(word: str, tokens: list[str], start: int) -> int | None:
     return None
 
 
-def _all_words_covered(expected: list[str], spoken: list[str]) -> bool:
+def _all_words_covered(expected: list[str], spoken: list[str], *, confirm_yeh=False) -> bool:
     # Each state is a pair of consumed prefixes. Explore alternatives so a
     # fuzzy match cannot steal a token needed by a better later alignment.
     reachable = [set() for _ in range(len(expected) + 1)]
@@ -97,7 +97,10 @@ def _all_words_covered(expected: list[str], spoken: list[str]) -> bool:
             if j not in reachable[i]:
                 continue
             reachable[i].add(j + 1)  # Ignore insertions here; other gates check them.
-            if _word_matches(word, heard):
+            # Exact joins/splits cannot lose a letter. For fuzzy pairs, distinguish
+            # a dropped final yeh from a wholly missing word.
+            drops_yeh = word.endswith("ي") and heard == word[:-1]
+            if _word_matches(word, heard) and not (confirm_yeh and drops_yeh):
                 reachable[i + 1].add(j + 1)
             # Fuzzy matching applies only to individual words: a fuzzy group
             # match could cover up an entire omitted short word.
@@ -169,13 +172,20 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     similarity = _similarity(target, heard)
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
-    if not _all_words_covered(words, spoken):
+    covered = _all_words_covered(words, spoken)
+    if not covered:
         issues.append("missing_words")
     if similarity < 0.74:
         issues.append("transcript_mismatch")
     ending_kind = expected_kinds[-1]
     ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
                         _word_ending_confirmed(words[-1], heard))
-    if not ending_confirmed:
+    # ASR may spell definite nouns with or without the weak feminine ending.
+    shorter, longer = sorted((words[-1], spoken[-1]), key=len)
+    if shorter.startswith("ال") and longer == shorter + "ه":
+        ending_confirmed = True
+    drops_yeh = (covered and any(word.endswith("ي") for word in words)
+                 and not _all_words_covered(words, spoken, confirm_yeh=True))
+    if not ending_confirmed or drops_yeh:
         issues.append("ending_unconfirmed")
     return Review(similarity, tuple(issues))

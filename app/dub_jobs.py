@@ -376,6 +376,7 @@ class DubJob:
     video: Path | None = None
     error: str | None = None
     kept: list = field(default_factory=list)
+    needs_review: list = field(default_factory=list)
     published: int = 0
     # Start times of lines every model translated without their character name.
     lost_names: list = field(default_factory=list)
@@ -392,7 +393,8 @@ class DubJob:
             # version changes only when a new MP4 replaces it.
             version = f"?v={self.published}"
             result.update(videoUrl=self.url + "/preview" + version,
-                          downloadUrl=self.url + "/download" + version, keptOriginal=self.kept)
+                          downloadUrl=self.url + "/download" + version, keptOriginal=self.kept,
+                          needsReview=self.needs_review)
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.error:
@@ -550,6 +552,9 @@ class DubJobs:
             output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
+            job.needs_review = [{"turnId": take["turnId"], "reason": "ending_unconfirmed"}
+                                for take in voice["takes"]
+                                if {"best_effort", "ending_unconfirmed"}.issubset(take["checks"])]
             job.published += 1
             next_stage = "done"
         except (DubError, ValueError) as failure:
