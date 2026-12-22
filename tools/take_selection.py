@@ -29,6 +29,8 @@ class StopReason(str, Enum):
 
 
 ENDING_UNCONFIRMED = "ending_unconfirmed"
+SOFT_SCREENING_ISSUES = ("missing_words", "transcript_mismatch", ENDING_UNCONFIRMED)
+_NEGATION_PARTICLES = frozenset(("مش", "لا", "ما", "مفيش", "لم", "لن", "ليس", "ولا"))
 
 
 COMPLETION_CHECKS = {StopReason.COMPLETE: "natural_eos",
@@ -71,6 +73,16 @@ def _number_words(word: str) -> list[str]:
     return ([_NUMBER_WORDS[units], "و"] if units else []) + [stem + "ين"]
 
 
+# Derive exact vocabulary and construct forms from the same numeral expansion.
+_EXPANDED_NUMBERS = frozenset(
+    part for number in range(100) for part in _number_words(str(number)) if part != "و")
+_CONSTRUCT_NUMBERS = {word[:-1]: word for word in _NUMBER_WORDS if word.endswith("ه")}
+
+
+def _exact_word(word: str) -> bool:
+    return word in _EXPANDED_NUMBERS or word.isdecimal() or word in _NEGATION_PARTICLES
+
+
 def normalized_words(text: str) -> list[str]:
     text = unicodedata.normalize("NFKC", text).casefold().translate(_ARABIC_VARIANTS)
     letters = "".join(c for c in text if not unicodedata.combining(c) and c != "ـ")
@@ -81,16 +93,20 @@ _PREPOSITION = re.compile(r"([فعب])(?:[اي]|لي)?(?=ال)")
 
 
 def _short_spelling(word: str) -> str:
-    if not re.fullmatch(r"[ء-ي]{2,4}", word):
+    if _exact_word(word) or not re.fullmatch(r"[ء-ي]{2,4}", word):
         return word
     # In short words, tolerate a hamza after yeh, optional alef after
     # waw/yeh, and a single medial long-vowel spelling.
     word = re.sub(r"(?<=ي)ء$", "", word)
     word = re.sub(r"^(.+[وي])ا$", r"\1", word)
-    word = re.sub(r"^([^اوي])ي([^اوي])$", r"\1\2", word)
-    word = re.sub(r"^(.{1,2})ا([^اوي]ا)$", r"\1\2", word)
-    # Weak final heh and alef can represent the same short vowel.
-    if len(word) <= 3 and word.endswith("ه"):
+    # Tolerate a weak medial vowel before a labial, without erasing
+    # contrasts before other consonants (e.g. مين vs من).
+    before_yeh = word
+    word = re.sub(r"^([^اوي])ي([بفم])$", r"\g<1>\g<2>", word)
+    word = re.sub(r"^(.{1,2})ا([^اوي]ا)$", r"\g<1>\g<2>", word)
+    # Weak final heh can represent alef after an oral stop in short
+    # spellings. Don't stack the fold with medial yeh deletion.
+    if word == before_yeh and re.fullmatch(r".?[بتدطضكق]ه", word):
         return word[:-1] + "ا"
     return word
 
@@ -99,7 +115,10 @@ def _coverage_spellings(words: list[str]) -> list[str]:
     result = []
     for i, word in enumerate(words):
         next_word = words[i + 1] if i + 1 < len(words) else ""
-        if next_word.startswith("ال") and re.fullmatch(r"[فعب](?:[اي]|لي)?", word):
+        if (word in _CONSTRUCT_NUMBERS and re.fullmatch(r"[ء-ي]+", next_word)
+                and not _exact_word(next_word) and next_word != "و"):
+            result.append(_CONSTRUCT_NUMBERS[word])
+        elif next_word.startswith("ال") and re.fullmatch(r"[فعب](?:[اي]|لي)?", word):
             result.append(word[0])
         else:
             attached = _PREPOSITION.match(word)
@@ -113,6 +132,20 @@ def _coverage_spellings(words: list[str]) -> list[str]:
     return [_short_spelling(word) for word in result]
 
 
+def _negations(words: list[str]) -> Counter:
+    # _coverage_spellings turns joined مـ…ش into the same tokens as ما …ش.
+    counts = Counter(word for word in words if word in _NEGATION_PARTICLES)
+    counts["circumfix"] = sum(
+        prefix == "ما" and len(stem) >= 2 and stem.endswith("ش") and stem not in _NEGATION_PARTICLES
+        for prefix, stem in zip(words, words[1:]))
+    return counts
+
+
+def _definite_ending_variant(left: str, right: str) -> bool:
+    shorter, longer = sorted((left, right), key=len)
+    return shorter.startswith("ال") and longer == shorter + "ه"
+
+
 def _similarity(expected: str, actual: str) -> float:
     return SequenceMatcher(None, expected, actual, autojunk=False).ratio()
 
@@ -124,7 +157,7 @@ def _filler_kind(word: str) -> str | None:
 def _word_matches(expected: str, spoken: str) -> bool:
     if expected == spoken:
         return True
-    if len(expected) <= 3:
+    if len(expected) <= 3 or _exact_word(expected) or _exact_word(spoken):
         return False
     # ASR may spell a held sound with many copies of one letter. Keep the
     # unmodified text for the line similarity and repetition checks.
@@ -161,9 +194,11 @@ def _coverage(expected: list[str], spoken: list[str]) -> tuple[bool, bool]:
             advance(i, j + 1, intact)  # Ignore insertions; other gates check them.
             # Short final heh was folded into alef by _short_spelling.
             weak_ending = word.endswith(("ي", "ه")) or (len(word) == 3 and word.endswith("ا"))
-            drops_ending = weak_ending and len(heard) >= 2 and heard == word[:-1]
-            if _word_matches(word, heard) or drops_ending:
-                advance(i + 1, j + 1, intact and not drops_ending)
+            drops_ending = (weak_ending and not _exact_word(word) and not _exact_word(heard)
+                            and len(heard) >= 2 and heard == word[:-1])
+            variant = _definite_ending_variant(word, heard)
+            if _word_matches(word, heard) or drops_ending or variant:
+                advance(i + 1, j + 1, intact and (variant or not drops_ending))
             # Approximate matches never span token boundaries.
             split = _joined_end(word, spoken, j)
             if split is not None:
@@ -205,6 +240,7 @@ def _unexpected_repeat(expected: list[str], spoken: list[str]) -> bool:
 class Review:
     similarity: float
     issues: tuple[str, ...]
+    drops_negation: bool = False
 
     @property
     def eligible(self) -> bool:
@@ -236,13 +272,15 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
     covered, intact_endings = _coverage(words, spoken)
-    if not covered:
+    drops_negation = bool(_negations(words) - _negations(spoken))
+    if not covered or drops_negation:
         issues.append("missing_words")
     if similarity < 0.74:
         issues.append("transcript_mismatch")
     ending_kind = expected_kinds[-1]
     ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
-                        _word_ending_confirmed(words[-1], heard))
+                        (_definite_ending_variant(words[-1], spoken[-1]) or
+                         _word_ending_confirmed(words[-1], heard)))
     if not ending_confirmed or (covered and not intact_endings):
         issues.append(ENDING_UNCONFIRMED)
-    return Review(similarity, tuple(issues))
+    return Review(similarity, tuple(issues), drops_negation)

@@ -24,7 +24,7 @@ from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, w
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
 from app.voice.designed import validate_genders
-from tools.take_selection import ENDING_UNCONFIRMED
+from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 MIN_VOICE_SECONDS = 0.3
@@ -553,9 +553,11 @@ class DubJobs:
             output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
-            job.needs_review = [{"turnId": take["turnId"], "reason": ENDING_UNCONFIRMED}
-                                for take in voice["takes"]
-                                if {"best_effort", ENDING_UNCONFIRMED}.issubset(take["checks"])]
+            job.needs_review = [
+                {"turnId": take["turnId"], "reason": next(
+                    (issue for issue in SOFT_SCREENING_ISSUES if issue in take["checks"]), "best_effort")}
+                for take in voice["takes"] if "best_effort" in take["checks"]
+            ]
             job.published += 1
             next_stage = "done"
         except (DubError, ValueError) as failure:
