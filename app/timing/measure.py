@@ -7,6 +7,7 @@ the cue start. A line that cannot be measured fairly abstains with a reason.
 """
 
 from collections import namedtuple
+from math import copysign
 
 from app.audio.activity import (TIME_SLACK_SECONDS, active_frames, excess, frame_length, frame_power, reaches,
                                 speech_runs)
@@ -23,14 +24,17 @@ ONSET_TOLERANCE = 0.12  # onset error allowed either way (about three frames at 
 END_EARLY_TOLERANCE = 0.30  # stopping early is less noticeable than running late
 END_LATE_TOLERANCE = 0.12
 PAUSE_TOLERANCE = 0.25  # matched pause error allowed either way
-MAX_CUE_MARGIN_SECONDS = 0.5
-NOISE_FLOOR_PERCENTILE = 10
-NOISE_MARGIN_DB = 6.0
+MAX_CUE_MARGIN_SECONDS = 0.5  # limit the search outside a subtitle
+NOISE_FLOOR_PERCENTILE = 10  # estimate the quiet background without requiring absolute silence
+NOISE_MARGIN_DB = 6.0  # keep the estimated floor below the activity threshold
 MIN_CONTRAST_DB = SPEECH_RANGE_DB + NOISE_MARGIN_DB
 # A sustained local pedestal can be absent from the clip floor (e.g. music bleed).
 BLEED_STATIONARITY_DB = 3.0
 BLEED_PEAK_SEPARATION_DB = 12.0
-GAP_QUIET_FRAMES = 3
+BLEED_EDGE_SECONDS = 0.15  # require sustained stationary power, not a few quiet speech frames
+BLEED_EDGE_SEPARATION_DB = 18.0  # distinguish the plateau from soft voiced speech
+DETACHED_WORD_SECONDS = 0.15  # short detached clicks are not words
+GAP_QUIET_FRAMES = 3  # average over a few frames instead of cutting at a single dip
 
 NO_STEM = "no dialogue stem"
 OVERLAPS = "the line overlaps other speech"
@@ -42,6 +46,7 @@ SHORT_CUE = "the cue is shorter than one detector frame"
 SILENT_TAKE = "the take has no speech"
 
 Audio = namedtuple("Audio", "samples rate")
+Margin = namedtuple("Margin", "seconds neighbour")
 
 
 class Abstain(Exception):
@@ -53,6 +58,7 @@ def measure_turn(turn, turns, take, stem, *, noise_floor=None):
 
     `turns` is the reviewed timeline (for overlaps); `take` and `stem` are Audio, with
     `stem` covering the whole source timeline, or None when the dub has no dialogue stem.
+    Batch callers pass the cached clip noise floor; standalone calls compute it on demand.
     """
     try:
         if stem is None:
@@ -80,6 +86,8 @@ def settings():
         "noiseFloorPercentile": NOISE_FLOOR_PERCENTILE, "noiseMarginDb": NOISE_MARGIN_DB,
         "minContrastDb": MIN_CONTRAST_DB, "timeSlackSeconds": TIME_SLACK_SECONDS,
         "maxCueMarginSeconds": MAX_CUE_MARGIN_SECONDS, "gapQuietFrames": GAP_QUIET_FRAMES,
+        "bleedEdgeSeconds": BLEED_EDGE_SECONDS, "bleedEdgeSeparationDb": BLEED_EDGE_SEPARATION_DB,
+        "detachedWordSeconds": DETACHED_WORD_SECONDS,
         "bleedStationarityDb": BLEED_STATIONARITY_DB, "bleedPeakSeparationDb": BLEED_PEAK_SEPARATION_DB,
     }
 
@@ -103,10 +111,10 @@ def clip_noise_floor(stem):
     return numpy.percentile(power, NOISE_FLOOR_PERCENTILE) if len(power) else 0.0
 
 
-def cue_margins(stem, turn, turns):
-    """Search up to 0.5 s into each free gap, stopping at a quiet span before the next cue."""
+def cue_margins(stem, turn, turns, peak):
+    """Search up to MAX_CUE_MARGIN_SECONDS on each side, without entering other cues."""
     start, end = turn["start"], turn["end"]
-    left, right = start - MAX_CUE_MARGIN_SECONDS, end + MAX_CUE_MARGIN_SECONDS
+    left, right = float("-inf"), float("inf")
     for other in turns:
         if other["id"] == turn["id"]:
             continue
@@ -114,11 +122,20 @@ def cue_margins(stem, turn, turns):
             left = max(left, min(start, other["end"]))
         if other["end"] >= end:
             right = min(right, max(end, other["start"]))
-    return max(0, start - quiet_cut(stem, left, start)), max(0, quiet_cut(stem, end, right) - end)
+    return search_margin(stem, start, left, peak), search_margin(stem, end, right, peak)
 
 
-def quiet_cut(stem, start, end):
-    """Put the search edge in a quiet span, favoring the midpoint on ties."""
+def search_margin(stem, edge, neighbour, peak):
+    gap = abs(neighbour - edge)
+    direction = copysign(1, neighbour - edge)
+    limit = edge + direction * min(gap, MAX_CUE_MARGIN_SECONDS)
+    target = edge + direction * min(gap / 2, MAX_CUE_MARGIN_SECONDS)
+    cut = quiet_cut(stem, min(edge, limit), max(edge, limit), target, peak, after=direction > 0)
+    return Margin(abs(cut - edge), gap <= MAX_CUE_MARGIN_SECONDS)
+
+
+def quiet_cut(stem, start, end, target, peak, *, after):
+    """Prefer a quiet cut near the target; fall back to the quietest available dip."""
     import numpy
 
     rate = stem.rate
@@ -129,9 +146,20 @@ def quiet_cut(stem, start, end):
     hop = frame_length(rate, FRAME_SECONDS)
     width = min(GAP_QUIET_FRAMES, len(power))
     quiet = numpy.convolve(power, numpy.ones(width), mode="valid")
-    quietest = (quiet == quiet.min()).nonzero()[0]
-    index = min(quietest, key=lambda i: abs(i + width / 2 - len(power) / 2))
+    below_floor = quiet < width * peak * 10 ** (-MIN_CONTRAST_DB / 10)
+    candidates = (below_floor if below_floor.any() else quiet == quiet.min()).nonzero()[0]
+    if after:
+        candidates = prefer_clear_cuts(candidates, power, peak, width, hop / rate)
+    index = min(candidates, key=lambda i: abs(begin + (i + width / 2) * hop - target * rate))
     return (begin + (index + width / 2) * hop) / rate
+
+
+def prefer_clear_cuts(candidates, power, peak, width, step):
+    """Leave a full merge gap before the cut, plus one frame for grid rounding."""
+    gap = round(MERGE_GAP_SECONDS / step) + 1
+    threshold = peak * 10 ** (-SPEECH_RANGE_DB / 10)
+    centers = ((i, i + width // 2) for i in candidates)
+    return [i for i, mid in centers if mid >= gap and power[mid - gap:mid].max() < threshold] or candidates
 
 
 def check_contrast(power, noise_floor):
@@ -145,10 +173,27 @@ def check_contrast(power, noise_floor):
     if noise_floor > minimum:
         raise Abstain(TOO_NOISY)
     low, median = numpy.percentile(power, [NOISE_FLOOR_PERCENTILE, 50])
-    stationary = median <= low * 10 ** (BLEED_STATIONARITY_DB / 10)
-    separate_peak = peak >= median * 10 ** (BLEED_PEAK_SEPARATION_DB / 10)
-    if minimum < low and stationary and separate_peak:
+    if is_bleed(low, median, peak):
         raise Abstain(TOO_NOISY)
+
+
+def is_bleed(low, level, peak):
+    return (peak * 10 ** (-MIN_CONTRAST_DB / 10) < low
+            and level <= low * 10 ** (BLEED_STATIONARITY_DB / 10)
+            and peak >= level * 10 ** (BLEED_PEAK_SEPARATION_DB / 10))
+
+
+def check_edge_bleed(power, runs, step, peak):
+    """Look just inside and outside each outer edge for a sustained noise plateau."""
+    import numpy
+
+    width = round(BLEED_EDGE_SECONDS / step)
+    first, last = (round(edge / step) for edge in (runs[0][0], runs[-1][1]))
+    for start in {0, first - width, first, last - width, last, len(power) - width}:
+        if 0 <= start and start + width <= len(power):
+            low, high = numpy.percentile(power[start:start + width], [10, 90])
+            if is_bleed(low, high, peak) and peak >= high * 10 ** (BLEED_EDGE_SEPARATION_DB / 10):
+                raise Abstain(TOO_NOISY)
 
 
 def english_runs(stem, turn, turns, noise_floor):
@@ -163,24 +208,33 @@ def english_runs(stem, turn, turns, noise_floor):
     hop = frame_length(rate, FRAME_SECONDS)
     if finish - begin < hop:
         raise Abstain(SHORT_CUE)
-    left, right = cue_margins(stem, turn, turns)
+    cue_power = frame_power(stem.samples[begin:finish], rate, FRAME_SECONDS, whole_frames_only=True)
+    check_contrast(cue_power, noise_floor)
+    peak = cue_power.max()
+    left, right = cue_margins(stem, turn, turns, peak)
     # Keep frames aligned to the cue start even when the padding changes.
     # Use whole frames so zero-padding cannot mask speech at the search edge.
-    first = begin - min(begin, int(left * rate)) // hop * hop
-    last = min(len(stem.samples), finish + int(right * rate))
+    first = begin - min(begin, int(left.seconds * rate)) // hop * hop
+    last = min(len(stem.samples), finish + int(right.seconds * rate))
     power = frame_power(stem.samples[first:last], rate, FRAME_SECONDS, whole_frames_only=True)
-    offset = (begin - first) // hop
-    check_contrast(power[offset:offset + (finish - begin) // hop], noise_floor)
-    runs = runs_from_power(power, rate)
-    return cue_runs(runs, (begin - first) / rate, (finish - first) / rate, len(power) * hop / rate)
+    return cue_runs(power, rate, (begin - first) / rate, (finish - first) / rate, left, right, peak)
 
 
-def cue_runs(runs, start, end, window):
-    """Discard detached speech in the margins before checking whether a cue run is cut off."""
-    runs = [(a, b) for a, b in runs if not reaches(start, b) and not reaches(a, end)]
+def cue_runs(power, rate, start, end, left, right, peak):
+    """Keep cue runs; abstain if a detached word or clipped edge makes ownership ambiguous."""
+    runs = []
+    for a, b in runs_from_power(power, rate):
+        if not reaches(start, b) and not reaches(a, end):
+            runs.append((a, b))
+        elif reaches(b - a, DETACHED_WORD_SECONDS) and not (left if reaches(start, b) else right).neighbour:
+            raise Abstain(NO_EDGES)
     if not runs:
         raise Abstain(NO_ENGLISH)
-    if runs[0][0] <= 0 or reaches(runs[-1][1], window):
+    step = frame_length(rate, FRAME_SECONDS) / rate
+    check_edge_bleed(power, runs, step, peak)
+    clearance = len(power) * step - runs[-1][1]
+    if (runs[0][0] <= 0 or reaches(0, clearance)
+            or (right.neighbour and right.seconds > 0 and reaches(MERGE_GAP_SECONDS, clearance))):
         raise Abstain(NO_EDGES)
     return [(a - start, b - start) for a, b in runs]
 
