@@ -13,32 +13,13 @@ from app.audio.activity import (TIME_SLACK_SECONDS, active_frames, excess, frame
                                 speech_runs)
 from app.voice.manifest import overlaps_other_speech
 
-# All timing constants, global for every line of every video (owner decisions 2026-12-20).
-# Ticket 2 moves them to app/timing/policy.py.
-FRAME_SECONDS = 0.01  # detector frame
-SPEECH_RANGE_DB = 30.0  # a frame is speech within this range of the line's loudest frame
-MERGE_GAP_SECONDS = 0.12  # shorter gaps are inside a word or phrase
-PAUSE_SECONDS = 0.25  # a gap this long or longer inside a line is a pause
-STRAY_PAUSE_SECONDS = 0.35  # an Arabic pause this long over an English phrase is stray
-ONSET_TOLERANCE = 0.12  # onset error allowed either way (about three frames at 24 fps)
-END_EARLY_TOLERANCE = 0.30  # stopping early is less noticeable than running late
-END_LATE_TOLERANCE = 0.12
-PAUSE_TOLERANCE = 0.25  # matched pause error allowed either way
-MAX_CUE_MARGIN_SECONDS = 0.5  # limit the search outside a subtitle
-NOISE_FLOOR_PERCENTILE = 10  # estimate the quiet background without requiring absolute silence
-NOISE_MARGIN_DB = 6.0  # keep the estimated floor below the activity threshold
-MIN_CONTRAST_DB = SPEECH_RANGE_DB + NOISE_MARGIN_DB
-# A sustained local pedestal can be absent from the clip floor (e.g. music bleed).
-BLEED_STATIONARITY_DB = 3.0
-CUE_BLEED_PEAK_SEPARATION_DB = 12.0
-BLEED_EDGE_SECONDS = 0.15  # require sustained elevated power, not a few quiet speech frames
-BLEED_EDGE_PERCENTILES = (10, 90)
-BLEED_DECAY_DROP_DB = 2.0
-BLEED_EDGE_LOW_DB = 42.0  # allow modulation dips below the activity range
-BLEED_DECAY_BLOCKS = 3  # compare median power across successive parts of an edge
-BLEED_EDGE_SEPARATION_DB = 18.0  # distinguish the plateau from soft voiced speech
-DETACHED_WORD_SECONDS = 0.15  # short detached clicks are not words
-GAP_QUIET_FRAMES = 3  # average over a few frames instead of cutting at a single dip
+from .policy import (FRAME_SECONDS, SPEECH_RANGE_DB, MERGE_GAP_SECONDS, PAUSE_SECONDS,
+                     STRAY_PAUSE_SECONDS, ONSET_TOLERANCE, END_EARLY_TOLERANCE, END_LATE_TOLERANCE,
+                     PAUSE_TOLERANCE, MAX_CUE_MARGIN_SECONDS, NOISE_FLOOR_PERCENTILE, NOISE_MARGIN_DB,
+                     MIN_CONTRAST_DB, BLEED_STATIONARITY_DB, CUE_BLEED_PEAK_SEPARATION_DB,
+                     BLEED_EDGE_SECONDS, BLEED_EDGE_PERCENTILES, BLEED_DECAY_DROP_DB, BLEED_EDGE_LOW_DB,
+                     BLEED_DECAY_BLOCKS, BLEED_EDGE_SEPARATION_DB, DETACHED_WORD_SECONDS,
+                     GAP_QUIET_FRAMES)
 
 NO_STEM = "no dialogue stem"
 OVERLAPS = "the line overlaps other speech"
@@ -65,19 +46,24 @@ def measure_turn(turn, turns, take, stem, *, noise_floor=None):
     Batch callers pass the cached clip noise floor; standalone calls compute it on demand.
     """
     try:
-        if stem is None:
-            raise Abstain(NO_STEM)
-        if overlaps_other_speech(turns, turn["speakerId"], turn["start"], turn["end"]):
-            raise Abstain(OVERLAPS)
-        if noise_floor is None:
-            noise_floor = clip_noise_floor(stem)
-        english = english_runs(stem, turn, turns, noise_floor)
+        english = reference_runs(turn, turns, stem, noise_floor)
         arabic = detect_runs(take)
         if not arabic:
             raise Abstain(SILENT_TAKE)
     except Abstain as reason:
         return {"abstain": str(reason)}
     return compare_runs(english, arabic)
+
+
+def reference_runs(turn, turns, stem, noise_floor=None):
+    """Reusable English-side measurement and abstention policy."""
+    if stem is None:
+        raise Abstain(NO_STEM)
+    if overlaps_other_speech(turns, turn["speakerId"], turn["start"], turn["end"]):
+        raise Abstain(OVERLAPS)
+    if noise_floor is None:
+        noise_floor = clip_noise_floor(stem)
+    return english_runs(stem, turn, turns, noise_floor)
 
 
 def settings():
