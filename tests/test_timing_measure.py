@@ -166,6 +166,50 @@ class MeasureTurnTests(unittest.TestCase):
         result = measure.measure_turn(self.CUE, [self.CUE], self.take_with_line(0.3), stem)
         self.assertEqual(result, {"abstain": measure.TOO_NOISY})
 
+    def test_bleed_under_well_filled_cues(self):
+        for seconds in (1.75, 2.0, 2.25):
+            self.assert_bleed_abstains(self.CUE, 6, 2.1, seconds, 2.05, 2.4, -22)
+
+    def test_bleed_around_tight_cue(self):
+        cue = turn("turn-1", 2.0, 3.5)
+        for db in (-22, -28):
+            self.assert_bleed_abstains(cue, 6, 2.0, 1.5, 1.7, 2.1, db)
+
+    def test_steady_noise_confined_to_a_scene(self):
+        self.assert_bleed_abstains(self.CUE, 60, 2.1, 2.25, 0, 10, -33.5, rms=0.4)
+
+    def assert_bleed_abstains(self, cue, length, onset, seconds, bleed_start, span, db, rms=0.4 / 2**0.5):
+        clean = phrase(STEM_RATE, seconds)
+        take = self.take_with_line(0.3)
+        for seed in range(20):
+            with self.subTest(seconds=seconds, db=db, seed=seed):
+                rng = numpy.random.default_rng(seed)
+                bleed = rms * 10 ** (db / 20) * rng.standard_normal(round(span * STEM_RATE))
+                stem = audio(place(length, STEM_RATE, (onset, clean), (bleed_start, bleed)), STEM_RATE)
+                self.assertEqual(measure.measure_turn(cue, [cue], take, stem), {"abstain": measure.TOO_NOISY})
+
+    def test_neighbour_window_can_cut_off_a_final_syllable(self):
+        cue = turn("turn-1", 2.0, 2.98)
+        after = turn("turn-2", 3.13, 4.0, "speaker-2")
+        line = phrase(STEM_RATE, 1.0)
+        final = phrase(STEM_RATE, 0.2)[:round(0.12 * STEM_RATE)]
+        stem = audio(place(6, STEM_RATE, (2.0, line), (3.01, final), (3.15, line[:8000])), STEM_RATE)
+        self.assertEqual(measure.measure_turn(cue, [cue, after], self.take_with_line(0), stem),
+                         {"abstain": measure.NO_EDGES})
+
+    def test_detached_word_but_not_clicks_in_unclaimed_margin(self):
+        cue = turn("turn-1", 2.1, 3.0)
+        line = phrase(STEM_RATE, 1.0)
+        for duration in (0.02, 0.08, 0.15, 0.20):
+            with self.subTest(duration=duration):
+                detached = line[:round(duration * STEM_RATE)]
+                stem = audio(place(6, STEM_RATE, (1.92 - duration, detached), (2.07, line)), STEM_RATE)
+                result = measure.measure_turn(cue, [cue], self.take_with_line(0), stem)
+                if duration >= 0.15:
+                    self.assertEqual(result, {"abstain": measure.NO_EDGES})
+                else:
+                    self.assertAlmostEqual(result["english"]["start"], -0.03)
+
     def test_a_cue_shorter_than_one_frame_abstains(self):
         # Review of 70c271c (R4): an empty cue window raised ValueError instead of abstaining.
         take, stem = self.take_with_line(0.3), self.stem_with_line()
