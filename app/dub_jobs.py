@@ -338,6 +338,10 @@ class LocalStages:
             detail = error.stderr.strip().splitlines()
             raise ValueError(f"Local {stage} failed. " + (detail[-1] if detail else
                              "Check the installed runtime and model and try again.")) from error
+        if stage == "voice":
+            for message in result.stderr.splitlines():
+                if message.startswith(("INFO:app.timing", "WARNING:root:Timing fit")):
+                    logging.info("Voice: %s", message)
         return result.stdout
 
 

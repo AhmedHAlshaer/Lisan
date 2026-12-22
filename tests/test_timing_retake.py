@@ -49,7 +49,7 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(calls, [])
         result, calls, _ = self.run_retake(tone(1.5))
-        self.assertEqual(result[2], "timing_retake")
+        self.assertEqual(result[2], ["timing_retake"])
         line, reference, strategy = calls[0]
         self.assertEqual(reference, "same reference")
         self.assertIs(strategy, Strategy.FIT_CUE)
@@ -98,3 +98,77 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertAlmostEqual(f0(original), f0(changed), delta=1)
         self.assertAlmostEqual(len(changed.samples) / 8000, 3 / 1.08, delta=.04)
         self.assertTrue(retake.fits_export_frames(len(changed.samples), changed.rate, 134400))
+
+    def test_worst_cost_first_and_unresolved_when_quota_spent(self):
+        english = [(0.1, 1.6)]
+        provider = Provider(tone(1.5))
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp)
+            folder = job / "fit"
+            folder.mkdir()
+            lines = []
+            inputs = {}
+            for index, length in enumerate((1.8, 1.92)):
+                audio = tone(length)
+                path = job / f"{index}.wav"
+                fit.write_take(path, audio)
+                turn = str(index)
+                take = dict(turnId=turn, audioPath=path.name, provider="fake",
+                            start=index * 4, duration=len(audio.samples) / audio.rate)
+                metrics = measure.compare_runs(english, measure.detect_runs(audio))
+                lines.append(fit.TimedLine(take, metrics, metrics, [], (144000, 0, 3), english))
+                inputs[turn] = dict(take, end=3, text="مرحبا بكم", speakerId="s"), None
+            voice = retake.Voice(provider, lambda _: "مرحبا بكم", None, "egyptian", inputs)
+            budget = retake.Budget(2, 20, lambda: 0)
+            fit.spend_budget(job, lines, folder, voice, budget)
+        self.assertEqual([call[0]["turnId"] for call in provider.calls], ["1"])
+        self.assertTrue(lines[0].row()["unresolved"])
+        self.assertFalse(lines[1].row()["unresolved"])
+
+    def test_over_deadline_candidate_not_published(self):
+        from unittest.mock import patch
+
+        now = [0]
+        attempt = retake.Voice.faster
+
+        def slow(*args):
+            stop = attempt(*args)
+            now[0] = 6
+            return stop
+
+        audio = tone(1.8)
+        english = [(0.1, 1.6)]
+        metrics = measure.compare_runs(english, measure.detect_runs(audio))
+        provider = Provider(tone(1.5))
+        line = dict(text="مرحبا بكم", speakerId="s", start=0, end=3)
+        voice = retake.Voice(provider, lambda _: line["text"], None, "egyptian", {"t": (line, None)})
+        budget = retake.Budget(4, 10, lambda: now[0])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(retake.Voice, "faster", slow):
+            result = retake.improve(voice, budget, dict(turnId="t", provider="fake"),
+                                    audio, metrics, english, (144000, 0, 3), Path(tmp))
+        self.assertIsNone(result)
+        self.assertEqual(len(provider.calls), 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_stretch_gets_a_fresh_word_check(self):
+        audio = tone(3)
+        english = [(0.1, 2.86)]
+        before = measure.compare_runs(english, measure.detect_runs(audio))
+        # CPS floor makes a faster synthesis request ineligible.
+        text = "مرحبا " * 10
+        line = dict(text=text, speakerId="s", start=0, end=4)
+        for transcript in (text, "مرحبا"):
+            heard = []
+            def transcribe(path):
+                heard.append(len(fit.read_take(path).samples))
+                return transcript
+            voice = retake.Voice(Provider(audio), transcribe, None, "egyptian", {"t": (line, None)})
+            budget = retake.Budget(1, 20, lambda: 0)
+            with tempfile.TemporaryDirectory() as tmp:
+                result = retake.improve(voice, budget, dict(turnId="t", provider="fake"),
+                                        audio, before, english, (144000, 0, 3), Path(tmp))
+            self.assertEqual(len(heard), 1)
+            self.assertLess(heard[0], len(audio.samples))
+            self.assertEqual(result is not None, transcript == text)
+            if result:
+                self.assertEqual(result[2], ["timing_stretch"])

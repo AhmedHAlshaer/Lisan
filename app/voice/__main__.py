@@ -6,6 +6,7 @@ import os
 import tempfile
 import wave
 from pathlib import Path
+from time import perf_counter
 
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 from app.timing.policy import DISABLE_ENV, SIDECAR_NAME
@@ -60,6 +61,8 @@ def make_parser():
 def main():
     parser = make_parser()
     args = parser.parse_args()
+    stage_started = perf_counter()
+    logging.getLogger("app.timing").setLevel(logging.INFO)
     try:
         review = read_json(args.review)
         adapted = read_adapted(args.adapted, review, args.dialect)
@@ -126,15 +129,21 @@ def main():
                                                       keeps_words=says_its_line(transcribe))
             except (OSError, RuntimeError) as error:
                 print(f"Voice conversion unavailable ({error}); using the unconverted voices.")
+        enabled = not timing_disabled(args)
+        retake_inputs = {} if enabled else None
         try:
             manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                       transcribe, alternate_references=alternates,
-                                      voiced_speakers=set(voices), matches_voice=matches_voice)
+                                      voiced_speakers=set(voices), matches_voice=matches_voice,
+                                      retake_inputs=retake_inputs)
+            first_pass = perf_counter() - stage_started
+            if manifest["takes"] and enabled:
+                manifest = fit_screened_takes(args.job_dir, review, manifest, provider=provider,
+                                              transcribe=transcribe, matches_voice=matches_voice,
+                                              inputs=retake_inputs, first_pass=first_pass)
         finally:
             if converter is not None:
                 converter.close()
-        if manifest["takes"] and not timing_disabled(args):
-            manifest = fit_screened_takes(args.job_dir, review, manifest)
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")
@@ -145,12 +154,15 @@ def timing_disabled(args):
     return args.no_timing_fit or os.environ.get(DISABLE_ENV) == "1"
 
 
-def fit_screened_takes(job, review, manifest):
-    from app.timing.fit import fit_timing
-
+def fit_screened_takes(job, review, manifest, *, provider=None, transcribe=None, matches_voice=None,
+                       inputs=None, first_pass=0):
     try:
-        return fit_timing(job, review, manifest)
-    except (ImportError, OSError, ValueError, wave.Error, EOFError) as error:
+        from app.timing.fit import fit_timing
+        from app.timing.retake import Voice
+
+        voice = Voice(provider, transcribe, matches_voice, manifest["dialect"], inputs) if inputs else None
+        return fit_timing(job, review, manifest, voice=voice, first_pass=first_pass)
+    except Exception as error:  # an optional fit must not stop the dub
         logging.warning("Timing fit unavailable (%s); keeping screened takes.", error)
         return manifest
 

@@ -1,4 +1,4 @@
-"""Fit timing by splicing only the silence in screened mono PCM16 takes."""
+"""Fit timing of screened mono PCM16 takes; offline, only splice silence."""
 
 import argparse
 import json
@@ -6,6 +6,7 @@ import logging
 import shutil
 import tempfile
 import wave
+from dataclasses import dataclass
 from math import ceil, floor, isfinite
 from pathlib import Path
 from time import perf_counter
@@ -33,12 +34,12 @@ def accepts(before, after):
             and all(excess(a, limit) or not excess(b, limit) for a, b, limit in limits))
 
 
-def splice(samples, start, delta):
+def splice(samples, start, delta, room=None):
     import numpy as np
 
     if delta < 0:
         return np.concatenate((samples[:start], samples[start - delta:]))
-    return np.concatenate((samples[:start], np.zeros(delta, dtype=samples.dtype), samples[start:]))
+    return np.concatenate((samples[:start], np.resize(room, delta) if room is not None else np.zeros(delta, dtype=samples.dtype), samples[start:]))
 
 
 def placed(audio, english, arabic, before, valid, left):
@@ -70,14 +71,36 @@ def pause_edits(audio, english, arabic):
     shift = 0
     for (start, end), (_, target) in zip(measure.pauses(arabic), measure.pauses(english)):
         wanted = round((target - end) * rate / hop) - shift
-        shortest = ceil((policy.MIN_PAUSE_SECONDS - (end - start)) * rate / hop)
+        gap = round(end * rate) - round(start * rate)
+        minimum = ceil(policy.PAUSE_FLOOR_SECONDS * rate)
+        shortest = ceil((minimum - gap) / hop)
         delta = min(remaining, max(-remaining, shortest, wanted))
         if delta:
-            # Remove or insert in the middle of the inactive gap, away from both edges.
-            cut = round(start * rate) + (round((end - start) * rate) + min(0, delta * hop)) // 2
-            yield cut, delta * hop
+            cut, room = pause_splice(audio.samples, round(start * rate), round(end * rate),
+                                     delta * hop, hop)
+            yield cut, delta * hop, room
             shift += delta
             remaining -= abs(delta)
+
+
+def pause_splice(samples, begin, end, delta, hop):
+    """Choose quiet splice endpoints near the middle, away from active frames."""
+    import numpy as np
+
+    removed = max(0, -delta)
+    middle = (begin + end - removed) // 2
+    radius = hop * policy.GAP_QUIET_FRAMES
+    candidates = np.arange(max(begin + hop, middle - radius),
+                           min(end - hop - removed, middle + radius) + 1)
+    if not candidates.size:
+        candidates = np.array([middle])
+    # Minimize a discontinuity at both sides; a zero crossing scores best.
+    energy = abs(samples[candidates - 1].astype(float)) + abs(samples[candidates + removed].astype(float))
+    cut = int(candidates[energy.argmin()])
+    if delta < 0:
+        return cut, None
+    room = samples[cut:min(end, cut + hop)]
+    return cut, np.concatenate((room, room[::-1]))
 
 
 def moved_pauses(audio, english, arabic, before, valid, left):
@@ -85,11 +108,11 @@ def moved_pauses(audio, english, arabic, before, valid, left):
             or not any(excess(abs(error), policy.PAUSE_TOLERANCE) for error in before["pauseErrors"])):
         return audio.samples
     edits = list(pause_edits(audio, english, arabic))
-    if not valid(sum(delta for _, delta in edits)):
+    if not valid(sum(delta for _, delta, _ in edits)):
         return audio.samples
     samples = audio.samples
-    for cut, delta in reversed(edits):
-        samples = splice(samples, cut, delta)
+    for cut, delta, room in reversed(edits):
+        samples = splice(samples, cut, delta, room)
     return samples
 
 
@@ -108,7 +131,7 @@ def fit_take(audio, english, available_frames, left, right):
                 and (not isfinite(right) or count <= floor(right * audio.rate))
                 and fits_export_frames(count, audio.rate, available_frames))
 
-    for name in policy.RUNG_ORDER:
+    for name in policy.RUNG_ORDER[:2]:
         if current["inSync"]:
             break
         samples = editors[name](audio, english, arabic, current, valid, left)
@@ -137,86 +160,142 @@ def write_take(path, audio):
 
 
 def fit_line(turn, turns, audio, stem, noise_floor, bounds):
-    try:
-        english = measure.reference_runs(turn, turns, stem, noise_floor)
-    except measure.Abstain as reason:
-        return audio, {"abstain": str(reason)}, {"abstain": str(reason)}, []
-    runs = measure.detect_runs(audio)
-    before = measure.compare_runs(english, runs) if runs else {"abstain": measure.SILENT_TAKE}
-    fitted, after, checks = fit_take(audio, english, *bounds)
+    fitted, before, after, checks, _ = measured_line(turn, turns, audio, stem, noise_floor, bounds)
     return fitted, before, after, checks
 
 
+def measured_line(turn, turns, audio, stem, noise_floor, bounds):
+    try:
+        english = measure.reference_runs(turn, turns, stem, noise_floor)
+    except measure.Abstain as reason:
+        return audio, {"abstain": str(reason)}, {"abstain": str(reason)}, [], None
+    runs = measure.detect_runs(audio)
+    before = measure.compare_runs(english, runs) if runs else {"abstain": measure.SILENT_TAKE}
+    fitted, after, checks = fit_take(audio, english, *bounds)
+    return fitted, before, after, checks, english
+
+
+@dataclass
+class TimedLine:
+    take: dict
+    before: dict
+    after: dict
+    rungs: list
+    bounds: tuple
+    english: list = None
+
+    def row(self):
+        return dict(turnId=self.take["turnId"], before=self.before, after=self.after,
+                    rungs=self.rungs, oldWording=None, unresolved=not self.after.get("inSync", True))
+
+
+def line_bounds(take, following, slot_end, latest_end):
+    start = take["start"]
+    available = cue_frames(dict(take, end=slot_end))
+    left = latest_end + policy.NEIGHBOUR_GAP_SECONDS - start
+    right = following - start - policy.NEIGHBOUR_GAP_SECONDS
+    return available, left, right
+
+
+def publish(line, audio, path, checks):
+    write_take(path, audio)
+    line.take = dict(line.take, audioPath=path.relative_to(path.parent.parent).as_posix(),
+                     duration=len(audio.samples) / audio.rate, checks=[*checks, *line.rungs])
+
+
 def timed_lines(job, review, takes, stem, folder):
-    turns = {turn["id"]: turn for turn in review["turns"]}
+    turns = review["turns"]
     slots = slot_ends(review)
     floor_level = measure.clip_noise_floor(stem) if stem is not None else None
-    positions = {turn_id: index for index, turn_id in enumerate(turns)}
-    latest_end = float("-inf")
-    last_position = -1
+    positions = {turn["id"]: index for index, turn in enumerate(turns)}
+    latest_end, last_position = float("-inf"), -1
     for index, take in enumerate(takes):
-        start = take["start"]
-        position = positions[take["turnId"]]
-        slot_end = slots[take["turnId"]]
-        available = cue_frames(dict(take, end=slot_end))
-        right = (takes[index + 1]["start"] - start - policy.NEIGHBOUR_GAP_SECONDS
-                 if index + 1 < len(takes) else float("inf"))
-        # A partial provider pass may omit a take occupying the preceding slot.
+        turn_id, start = take["turnId"], take["start"]
+        position = positions[turn_id]
         if position > last_position + 1:
-            latest_end = max(latest_end, start)
-        if position + 1 < len(turns):
-            following = review["turns"][position + 1]["start"]
-            right = min(right, following - start - policy.NEIGHBOUR_GAP_SECONDS)
-        left = latest_end + policy.NEIGHBOUR_GAP_SECONDS - start
-        original = job_file(job, take["audioPath"])
+            latest_end = max(latest_end, start)  # a partial pass omitted a preceding take
+        following = turns[position + 1]["start"] if position + 1 < len(turns) else float("inf")
+        if index + 1 < len(takes):
+            following = min(following, takes[index + 1]["start"])
+        bounds = line_bounds(take, following, slots[turn_id], latest_end)
         try:
-            audio = read_take(original) if stem is not None else None
+            audio = read_take(job_file(job, take["audioPath"])) if stem is not None else None
         except TakeError as error:
-            before = after = {"abstain": str(error)}
-            checks = []
+            metrics = {"abstain": str(error)}
+            line = TimedLine(take, metrics, metrics, [], bounds)
         else:
-            fitted, before, after, checks = fit_line(turns[take["turnId"]], review["turns"], audio,
-                                                      stem, floor_level, (available, left, right))
+            fitted, before, after, checks, english = measured_line(
+                turns[position], turns, audio, stem, floor_level, bounds)
+            line = TimedLine(take, before, after, checks, bounds, english)
             if checks:
-                path = folder / f"take-{index + 1}.wav"
-                write_take(path, fitted)
-                take = dict(take, audioPath=path.relative_to(folder.parent).as_posix(),
-                            duration=len(fitted.samples) / fitted.rate, checks=[*take["checks"], *checks])
-        latest_end = max(latest_end, start + take["duration"])
+                publish(line, fitted, folder / f"take-{index + 1}.wav", take["checks"])
+        latest_end = max(latest_end, start + line.take["duration"])
         last_position = position
-        yield take, {"turnId": take["turnId"], "before": before, "after": after,
-                     "rungs": checks, "oldWording": None,
-                     "unresolved": not after.get("inSync", True)}
+        yield line
 
 
-def fit_timing(job, review, manifest, *, out=None):
-    """Fit a manifest without TTS. With out set, copy unchanged takes into a new job."""
-    started = perf_counter()
+def spend_budget(job, lines, folder, voice, budget):
+    from .retake import improve
+
+    ranked = sorted(enumerate(lines), key=lambda pair: -pair[1].after.get("cost", 0))
+    for index, line in ranked:
+        if not line.after.get("cost") or budget.remaining() <= 0:
+            break
+        take = line.take
+        audio = read_take(job_file(job, take["audioPath"]))
+        # Initial bounds are conservative; a prior take may now occupy more of its slot.
+        available, left, right = line.bounds
+        if index:
+            previous = lines[index - 1].take
+            left = max(left, previous["start"] + previous["duration"]
+                       + policy.NEIGHBOUR_GAP_SECONDS - take["start"])
+        result = improve(voice, budget, take, audio, line.after, line.english,
+                         (available, left, right), folder, original=line.before)
+        if result is not None:
+            audio, line.after, rungs, checks = result
+            line.rungs.extend(rungs)
+            publish(line, audio, folder / f"paid-{index + 1}.wav", checks)
+
+
+def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clock=perf_counter):
+    """Fit screened takes, optionally using the resident voice runtime."""
+    started = clock()
     job = Path(job).resolve()
     target = Path(out).resolve() if out is not None else job
     stem_path = job.parent / STEM_NAME
     stem = read_audio(stem_path) if stem_path.is_file() else None
     if out is not None:
         target.mkdir(parents=True, exist_ok=False)
+        if (job / "screened.json").is_file():
+            shutil.copyfile(job / "screened.json", target / "screened.json")
     folder = Path(tempfile.mkdtemp(prefix="timing-", dir=target))
-    takes, lines = [], []
     positions = {turn["id"]: index for index, turn in enumerate(review["turns"])}
     originals = sorted(manifest["takes"], key=lambda take: positions[take["turnId"]])
-    for take, row in timed_lines(job, review, originals, stem, folder):
-        if out is not None and not row["rungs"]:
-            path = target / take["audioPath"]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(job_file(job, take["audioPath"]), path)
-        takes.append(take)
-        lines.append(row)
-    if not any(row["rungs"] for row in lines):
+    lines = list(timed_lines(job, review, originals, stem, folder))
+    budget_data = {}
+    if voice is not None and out is None:
+        from .retake import Budget
+        budget = Budget(len(originals), first_pass, clock, started)
+        spend_budget(job, lines, folder, voice, budget)
+        budget_data = dict(extraTtsCalls=budget.tts_calls, attempts=budget.attempts,
+                           budget=dict(maxTtsCalls=budget.tts_limit, maxExtraSeconds=budget.seconds_limit,
+                                       firstPassSeconds=first_pass))
+    if out is not None:
+        for line in lines:
+            if not line.rungs:
+                path = target / line.take["audioPath"]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(job_file(job, line.take["audioPath"]), path)
+    if not any(line.rungs for line in lines):
         folder.rmdir()
-    elapsed = perf_counter() - started
+    elapsed = clock() - started
     sidecar = {key: manifest[key] for key in ("sourceId", "reviewRevision", "dialect")}
-    write_json(target / policy.SIDECAR_NAME,
-               dict(sidecar, version=1, lines=lines, extraSeconds=elapsed, extraTtsCalls=0))
-    logging.info("Timing fit: %.3f extra seconds, zero TTS calls", elapsed)
-    return dict(manifest, takes=takes)
+    details = dict(sidecar, version=1, lines=[line.row() for line in lines],
+                   extraSeconds=elapsed, extraTtsCalls=0, attempts=[])
+    details.update(budget_data)
+    write_json(target / policy.SIDECAR_NAME, details)
+    logging.info("Timing fit: %.3f extra seconds, %s", elapsed, json.dumps(budget_data))
+    return dict(manifest, takes=[line.take for line in lines])
 
 
 def write_json(path, value):

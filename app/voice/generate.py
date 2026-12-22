@@ -111,8 +111,19 @@ def transcribe_once(transcribe):
     return transcribed
 
 
+def screen_take(path, line, stop, transcribe, available_frames, matches_voice):
+    count, rate = decoded_pcm(path)
+    result = review_take(line["text"], transcribe(path), stop)
+    issues = list(result.issues)
+    if not fits_export_frames(count, rate, available_frames):
+        issues.append("take_exceeds_cue")
+    if matches_voice is not None and not matches_voice(path, line["speakerId"]):
+        issues.append("wrong_voice")
+    return count, rate, result, issues
+
+
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
-                   alternate_references=(), voiced_speakers=(), matches_voice=None):
+                   alternate_references=(), voiced_speakers=(), matches_voice=None, retake_inputs=None):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
@@ -184,13 +195,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
                                 last_issues = [stop.value if isinstance(stop, StopReason) else "unknown"]
                             else:
-                                count, rate = decoded_pcm(path)
-                                result = review_take(line["text"], transcribe(path), stop)
-                                last_issues = list(result.issues)
-                                if not fits_export_frames(count, rate, available_frames):
-                                    last_issues.append("take_exceeds_cue")
-                                if matches_voice is not None and not matches_voice(path, speaker):
-                                    last_issues.append("wrong_voice")
+                                count, rate, result, last_issues = screen_take(
+                                    path, line, stop, transcribe, available_frames, matches_voice)
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
                                 if (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
@@ -199,7 +205,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                         and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED])
                                         and (best is None or result.similarity > best[0])):
                                     best = (result.similarity, path, count / rate, stop,
-                                            provider.name, last_issues)
+                                            provider.name, last_issues, choices[reference_index])
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
@@ -214,10 +220,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             audioPath=target.relative_to(root).as_posix(), provider=provider.name,
                             checks=["decoded_pcm", COMPLETION_CHECKS[stop], *CHECKS, "fits_cue"],
                         ))
+                        if retake_inputs is not None:
+                            retake_inputs[line["turnId"]] = (args[0], args[1])
                         break
                     else:
                         if best is not None:
-                            _, kept, duration, stop, voiced_by, soft_issues = best
+                            _, kept, duration, stop, voiced_by, soft_issues, reference = best
                             target = run / f"take-{index}.wav"
                             kept.replace(target)
                             manifest["takes"].append(dict(
@@ -226,6 +234,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"]
                                 + soft_issues,
                             ))
+                            if retake_inputs is not None:
+                                retake_inputs[line["turnId"]] = (dict(line, end=slots[line["turnId"]]), reference)
                             continue
                         action = "Check the speaker reference and approved wording, then rerun voice."
                         if "take_exceeds_cue" in issues:
