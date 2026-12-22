@@ -65,6 +65,11 @@ def cue_frames(line):
     return round(line["end"] * EXPORT_RATE) - round(line["start"] * EXPORT_RATE)
 
 
+def fits_export_frames(count, rate, available_frames):
+    """Export's polyphase resampler rounds output length up."""
+    return (count * EXPORT_RATE + rate - 1) // rate <= available_frames
+
+
 def slot_ends(review):
     """A take may run on into the silence before the next reviewed line starts."""
     turns = review["turns"]
@@ -188,9 +193,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 count, rate = decoded_pcm(path)
                                 result = review_take(line["text"], transcribe(path), stop)
                                 last_issues = list(result.issues)
-                                # Export's polyphase resampler rounds output length up.
-                                export_frames = (count * EXPORT_RATE + rate - 1) // rate
-                                if export_frames > available_frames:
+                                if not fits_export_frames(count, rate, available_frames):
                                     last_issues.append("take_exceeds_cue")
                                 if matches_voice is not None and not matches_voice(path, speaker):
                                     last_issues.append("wrong_voice")

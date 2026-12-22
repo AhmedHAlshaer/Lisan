@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import subprocess
 import tempfile
@@ -164,6 +166,21 @@ class UploadDeadlineTest(unittest.TestCase):
         self.assertEqual(short_seen, [180.0])
         self.assertGreater(long_seen[0], short_seen[0])
         self.assertGreater(long_seen[0], 180)
+
+    def test_speaker_check_warning_reaches_server_log(self):
+        upload = self.prepare_upload(1)
+        log = StringIO()
+        with redirect_stderr(log):
+            status, _ = self.run_analyzer_child(
+                upload,
+                'import logging; '
+                'logging.getLogger("speaker_check").warning("Speaker check skipped: missing weights"); '
+                'print("unrelated child output", file=sys.stderr); '
+                'analyze.analyze = lambda path, cache: {"version": 1, "speakers": [], "turns": []}; ',
+            )
+        self.assertEqual(status, 200)
+        self.assertIn("Speaker check skipped: missing weights", log.getvalue())
+        self.assertNotIn("unrelated child output", log.getvalue())
 
     def test_inner_timeout_surfaces_as_timeout(self):
         upload = self.prepare_upload(60)
