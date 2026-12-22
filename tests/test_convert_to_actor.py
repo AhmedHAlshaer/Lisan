@@ -23,7 +23,7 @@ print("loading models")  # stray text the caller must skip
 print(json.dumps({"ready": True}), flush=True)
 for count, request in enumerate(sys.stdin):
     job = json.loads(request)
-    if mode == "hang" and count == 1:
+    if (mode, count) in {("hang", 1), ("hang-first", 0)}:
         time.sleep(60)
     if mode == "error":
         print(json.dumps({"error": "RuntimeError: bad"}), flush=True)
@@ -113,17 +113,13 @@ class ConversionTests(unittest.TestCase):
         self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
 
     def test_generation_after_a_worker_timeout_does_not_resynthesize(self):
-        converter = self.wrap("hang", take_timeout=1)
-        def keep_length(source, target, rate):
-            pass
-        converter.write = keep_length
+        converter = self.wrap("hang-first", take_timeout=1)
         with self.assertLogs(level="WARNING"):
             calls, takes = self.generate(converter)
         self.assertFalse(converter.running())
         self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
         self.assertEqual(len(takes), 3)
-        self.assertNotIn("voice not matched", takes[0]["checks"])
-        self.assertTrue(all("voice not matched" in take["checks"] for take in takes[1:]))
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
 
     def test_missing_references_do_not_resynthesize(self):
         calls, takes = self.generate(self.wrap("ok"), references=False)

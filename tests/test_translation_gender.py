@@ -182,8 +182,13 @@ class GenderPipelineTest(unittest.TestCase):
         dialogue = self.wav.with_name("dialogue.wav")
         rate = 8000
         time = np.arange(rate) / rate
-        low_voice = 0.12 * np.sin(2 * np.pi * 115 * time)
-        chord = sum(0.24 * np.sin(2 * np.pi * hz * time) for hz in (262, 330, 392))
+        low_voice = sum(gain * np.sin(2 * np.pi * hz * time)
+                        for hz, gain in ((115, 0.045), (230, 0.02), (345, 0.01)))
+        chord = sum(gain * np.sin(2 * np.pi * hz * time)
+                    for hz, gain in ((262, 0.4), (330, 0.04), (392, 0.04)))
+        low_turn = self.review["turns"][:1]
+        self.assertAlmostEqual(genders.speaker_pitches(low_voice, rate, low_turn)["a"], 115, delta=3)
+        self.assertAlmostEqual(genders.speaker_pitches(low_voice + chord, rate, low_turn)["a"], 262, delta=3)
         high_voice = 0.2 * np.sin(2 * np.pi * 260 * time)
         for path, low in ((self.wav, low_voice + chord), (dialogue, low_voice)):
             with wave.open(str(path), "wb") as stream:
