@@ -15,6 +15,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from app.audio.activity import active_frames, frame_length, frame_power
 from tools.take_selection import review_take
 
 from .cleaning import REPO, read_mono, sample_rate, write_pcm16
@@ -40,11 +41,8 @@ def speech_gate(original, rate):
 
     if len(original) == 0:
         return numpy.zeros(0, dtype="float32")
-    frame = max(1, round(GATE_FRAME_SECONDS * rate))
-    count = -(-len(original) // frame)
-    frames = numpy.pad(original, (0, count * frame - len(original))).reshape(count, frame)
-    level = 20 * numpy.log10(numpy.sqrt((frames.astype("float64") ** 2).mean(axis=1)) + 1e-9)
-    speech = (level > level.max() - SPEECH_RANGE_DB) & (level > SILENCE_DB)
+    frame = frame_length(rate, GATE_FRAME_SECONDS)
+    speech = active_frames(frame_power(original, rate, GATE_FRAME_SECONDS), SPEECH_RANGE_DB, SILENCE_DB)
     reach = round(GATE_PAD_SECONDS / GATE_FRAME_SECONDS)
     # Pad by the margin so the window stays centred on each frame, however short the take.
     widened = numpy.convolve(numpy.pad(speech, reach), numpy.ones(2 * reach + 1), "valid") > 0

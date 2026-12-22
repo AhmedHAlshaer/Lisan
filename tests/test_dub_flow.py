@@ -625,6 +625,46 @@ class DubItTest(unittest.TestCase):
                              [(2, 4, "speaker-1"), (4, 6, "speaker-1")])
             # Saudi kept one line, then its single automatic retry voiced it.
             self.assertEqual([call[0] for call in stages.calls].count("voice"), 3)
+            self.assertEqual(snapshot["speakers"], [{"id": "speaker-1", "name": "Speaker 1"}])
+            self.assertEqual(snapshot["dialects"][1]["script"], [
+                {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+                 "start": 2, "end": 4, "english": "Where are you?", "arabic": "وين رايح"},
+                {"turnId": "turn-2", "speakerId": "speaker-1", "speaker": "Speaker 1",
+                 "start": 4, "end": 6, "english": "Now Go.", "arabic": "وين رايح"},
+            ])
+
+    def test_dub_job_snapshot_includes_script_when_adapted(self):
+        from app.dub_jobs import DubJob, script_lines
+        review = sample_review(ORIGINAL)
+        review["turns"].append({
+            **review["turns"][0],
+            "id": "turn-2",
+            "start": 4.5,
+            "end": 6.0,
+            "text": "Right here.",
+        })
+        job = DubJob(Path("/tmp"), Path("/tmp"), "/media/u/dub/j", review, "egyptian", stage="done")
+        self.assertNotIn("script", job.snapshot())
+        # Single-path script_lines keeps review turn order and base keys even when adapted is partial/reordered.
+        partial = {**source_identity(review, "egyptian"), "lines": [
+            {**line_identity(review["turns"][1]), "text": "هنا.", "issues": []},
+        ]}
+        self.assertEqual(script_lines(review, partial), [
+            {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 2, "end": 4, "english": "Where are you going?", "arabic": ""},
+            {"turnId": "turn-2", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 4.5, "end": 6.0, "english": "Right here.", "arabic": "هنا."},
+        ])
+        job.adapted = {**source_identity(review, "egyptian"), "lines": [
+            {**line_identity(review["turns"][0]), "text": "رايح فين؟", "issues": []},
+            {**line_identity(review["turns"][1]), "text": "هنا.", "issues": []},
+        ]}
+        self.assertEqual(job.snapshot()["script"], [
+            {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 2, "end": 4, "english": "Where are you going?", "arabic": "رايح فين؟"},
+            {"turnId": "turn-2", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 4.5, "end": 6.0, "english": "Right here.", "arabic": "هنا."},
+        ])
 
 
 class ClipEndSlackTest(unittest.TestCase):
