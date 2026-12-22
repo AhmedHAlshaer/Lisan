@@ -12,7 +12,10 @@ from app.audio.activity import active_frames, frame_length, frame_power
 OMNIVOICE_PADDING_SECONDS = 0.1  # The provider appends this much padding even without postprocessing.
 _END_FRAME_SECONDS = 0.02  # 20 ms measures speech energy without tracking individual pitch cycles.
 _END_WINDOW_FRAMES = 3  # Inspect 40 ms before padding plus one frame for boundary drift.
-_END_RANGE_DB = 15  # Fixture cuts retain speech near the take peak; clean endings decay below it.
+_END_RANGE_DB = 20  # Midpoint of the peak-relative gap between fixture cuts and clean tails.
+_OMNIVOICE_FADE_SECONDS = 0.1  # Raw output fades linearly over this much speech before padding.
+_FADED_END_RANGE_DB = 8  # Allow the linear fade's loss without accepting the clean fixture decays.
+_FADE_REFERENCE_RANGE_DB = 35  # Do not mistake a quiet noise bed for speech before the fade.
 
 
 def ending_powers(samples, rate):
@@ -29,6 +32,18 @@ def has_cut_ending(samples, rate):
     power, tail = ending_powers(samples, rate)
     active = active_frames(power, _END_RANGE_DB)
     # An isolated loud frame may be a stop release; require sustained speech.
+    if (active[1:] & active[:-1])[tail].any():
+        return True
+
+    # Compare against the two frames immediately before the decoder fade, not a
+    # louder word elsewhere in the take. Keep a peak-relative guard against noise.
+    fade_frames = round(_OMNIVOICE_FADE_SECONDS / _END_FRAME_SECONDS)
+    if len(power) < fade_frames + 2:
+        return False
+    reference = power[-fade_frames - 2:-fade_frames].max()
+    if reference <= 0 or reference < power.max() * 10 ** (-_FADE_REFERENCE_RANGE_DB / 10):
+        return False
+    active = power >= reference * 10 ** (-_FADED_END_RANGE_DB / 10)
     return bool((active[1:] & active[:-1])[tail].any())
 
 

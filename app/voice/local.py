@@ -75,10 +75,18 @@ def _syllable_units(word):
     """Approximate nuclei in partly vocalized Arabic, not a pronunciation dictionary."""
     letters = [c for c in word if not unicodedata.combining(c)]
     short = sum(c in "ًٌٍَُِ" for c in word)
-    long = sum(c in "اويىآ" for c in letters[1:]) + word.count("ٰ")
+    vowel_letters = "اأإآٱويى"
+    long = word.count("ٰ")
+    for i, c in enumerate(letters[1:], 1):
+        if c in "اىآ" or (c in "وي" and letters[i - 1] not in vowel_letters
+                           and (i + 1 == len(letters) or letters[i + 1] not in vowel_letters)):
+            long += 1
     heavy = long + sum(c in "ًٌٍّ" for c in word)
     # Unwritten short vowels are common; budget roughly one nucleus per three letters.
     nuclei = max((len(letters) + 2) // 3, short, long)
+    # Closed consonant-heavy spellings often hide a second short vowel in speech.
+    if not short and not long and len(letters) >= 3:
+        nuclei = max(nuclei, 2)
     return nuclei + HEAVY_SYLLABLE_EXTRA * heavy
 
 

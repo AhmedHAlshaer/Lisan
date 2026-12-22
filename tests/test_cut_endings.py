@@ -26,6 +26,27 @@ class CutEndingTests(unittest.TestCase):
                 self.assertAlmostEqual(local.omnivoice_options(dict(line, end=0.8), 3,
                                                               Strategy.FIT_CUE)["duration"], 0.6)
 
+    def test_closed_short_words_get_enough_time(self):
+        self.assertGreaterEqual(local.natural_seconds("إنت كده"), 1.1)
+        self.assertEqual(local._syllable_units("أيوه"), 2)
+
+    def test_cut_then_faded_unconverted_take(self):
+        rate = 8000
+        tone = numpy.sin(2 * numpy.pi * 200 * numpy.arange(rate // 2) / rate)
+        tone[-1600:] *= 0.1  # Quieter final word after a loud earlier word.
+        cut = tone.copy()
+        cut[-800:] *= numpy.linspace(1, 0, 800)
+        clean = cut.copy()
+        clean[-800:] *= numpy.linspace(1, 0, 800) ** 4
+        self.assertTrue(take_selection.has_cut_ending(numpy.pad(cut, (800, 800)), rate))
+        self.assertFalse(take_selection.has_cut_ending(numpy.pad(clean, (800, 800)), rate))
+
+    def test_cut_threshold_has_margin(self):
+        rate = 8000
+        tone = numpy.sin(2 * numpy.pi * 200 * numpy.arange(rate // 2) / rate)
+        tone[-800:] *= 10 ** (-18 / 20)
+        self.assertTrue(take_selection.has_cut_ending(numpy.pad(tone, (800, 800)), rate))
+
     def test_long_line_keeps_character_estimate(self):
         text = "أنا كنت بفكر أروح السوق النهارده وأجيب حاجات للبيت"
         self.assertAlmostEqual(local.natural_seconds(text), 0.35 + len(text) / 13)
