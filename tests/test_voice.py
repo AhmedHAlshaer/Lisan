@@ -417,6 +417,71 @@ class VoiceStageTests(unittest.TestCase):
         self.assertIn("best_effort", take["checks"])
         self.assertEqual(manifest["failures"], [])
 
+    def test_option_b_keeps_the_best_soft_take_despite_hard_failures(self):
+        for outcomes in (
+            [(0.8, "بدنا"), (1.0, "بدنا نخيم"), (0.9, "بدنا")],
+            [(StopReason.TOKEN_LIMIT, None), (3.0, "بدنا نخيم هون"), (1.0, "بدنا نخيم")],
+        ):
+            with self.subTest(outcomes=outcomes):
+                calls, manifest = self.run_line_attempts(outcomes)
+                self.assertEqual(len(calls), 3)
+                take, = manifest["takes"]
+                self.assertEqual(take["duration"], 1.0)
+                self.assertIn("best_effort", take["checks"])
+                self.assertEqual(manifest["failures"], [])
+
+    def test_option_b_leaves_all_hard_failures_in_english(self):
+        _, manifest = self.run_line_attempts([
+            (StopReason.TOKEN_LIMIT, None), (3.0, "بدنا نخيم هون"), (1.0, None)])
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
+    def test_option_b_requires_negations_and_prefers_a_take_that_keeps_them(self):
+        review, adapted, refs = inputs()
+        adapted["lines"][0]["text"] = "انا مش رايح البيت النهارده"
+        dropped = (1.0, "انا رايح البيت النهارده")
+        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+            _, missing = self.run_line_attempts([dropped] * 3)
+            _, kept = self.run_line_attempts([dropped, (0.8, "مش رايح"), dropped])
+        self.assertEqual(missing["takes"], [])
+        self.assertEqual(len(missing["failures"]), 1)
+        take, = kept["takes"]
+        self.assertEqual(take["duration"], 0.8)
+        self.assertIn("best_effort", take["checks"])
+
+    def test_definite_article_exempts_weak_feminine_endings(self):
+        for expected, heard in (
+            ("بص على النحله", "بص على النحل"),
+            ("بص على النحله فوق الزهره", "بص على النحل فوق الزهرة"),
+            ("دي المدرسه", "دي المدرس"),
+        ):
+            for left, right in ((expected, heard), (heard, expected)):
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(review_take(left, right, StopReason.COMPLETE).issues, ())
+
+    def test_meaning_changing_short_words_stay_distinct(self):
+        for left, right in (("لا", "له"), ("لا", "ليه"), ("مين", "من"),
+                            ("انه", "انا"), ("منه", "منا"), ("عنه", "عنا"),
+                            ("ميت", "مت"), ("خير", "خر"), ("فين", "فن")):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    self.assertIn("missing_words", review_take(
+                        expected + " هناك", heard + " هناك", StopReason.COMPLETE).issues)
+
+    def test_distinct_numbers_never_match(self):
+        for left, right in ((8, 80), (4, 40), (6, 60), (15, 50), (2, 12),
+                            (13, 30), (7, 70), (9, 90), (5, 50)):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    self.assertIn("missing_words", review_take(
+                        f"خد {expected} جنيه", f"خد {heard} جنيه", StopReason.COMPLETE).issues)
+
+    def test_number_construct_form_before_noun_matches(self):
+        for left, right in (("عندي 3 ساعات", "تلات ساعات"), ("خد 4 كتب", "خد اربع كتب")):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    self.assertEqual(review_take(expected, heard, StopReason.COMPLETE).issues, ())
+
     def test_screening_accepts_short_egyptian_spelling_and_number_variants(self):
         for expected, heard in (
             ("كده", "كدا"), ("ده", "دا"), ("في البيت", "فالبيت"),

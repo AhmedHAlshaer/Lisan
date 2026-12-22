@@ -374,7 +374,7 @@ class KeptOriginalStages(FixtureStages):
                                    "start": line["start"], "end": line["end"], "audioPath": name,
                                    "duration": 1, "provider": "fixture", "checks": ["fixture"]}
         takes, failures = [take(first, "take.wav")], []
-        takes[0]["checks"] += ["best_effort", "ending_unconfirmed"]
+        takes[0]["checks"] += ["best_effort", "missing_words"]
         if sum(call[0] == "voice" for call in self.calls) == 1:
             failures.append({"turnId": second["turnId"], "speakerId": second["speakerId"],
                              "attempts": 3, "reason": "Screening rejected the attempts (missing_words)."})
@@ -400,7 +400,7 @@ class KeptOriginalTest(unittest.TestCase):
             self.assertEqual(request(server, "POST", url, {})[0], 202)
             done = self.wait_state(server, url, "done")
             self.assertEqual([(row["turnId"], row["start"]) for row in done["keptOriginal"]], [("turn-2", 5)])
-            self.assertEqual(done["needsReview"], [{"turnId": "turn-1", "reason": "ending_unconfirmed"}])
+            self.assertEqual(done["needsReview"], [{"turnId": "turn-1", "reason": "missing_words"}])
             self.assertEqual(request(server, "POST", url, {})[0], 202)
             retried = self.wait_state(server, url, "done")
             self.assertEqual(retried["keptOriginal"], [])
