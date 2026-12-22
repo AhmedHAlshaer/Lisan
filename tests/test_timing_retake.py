@@ -1,0 +1,100 @@
+"""Model-free proofs for the paid timing rungs."""
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from app.timing import fit, measure
+from app.timing import retake
+from app.voice.generate import StopReason, Strategy
+
+
+def tone(length, lead=0.1, rate=8000):
+    signal = (10000 * np.sin(2 * np.pi * 200 * np.arange(round(length * rate)) / rate)).astype("int16")
+    return measure.Audio(np.r_[np.zeros(round(lead * rate), dtype="int16"), signal], rate)
+
+
+class Provider:
+    name = "fake"
+
+    def __init__(self, audio):
+        self.audio = audio
+        self.calls = []
+
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
+        self.calls.append((line, reference, strategy))
+        fit.write_take(path, self.audio)
+        return StopReason.COMPLETE
+
+
+class TimingRetakeTests(unittest.TestCase):
+    def run_retake(self, candidate, *, transcript="مرحبا بكم", words="مرحبا بكم", matcher=None,
+                   english=((0.1, 1.6),), original=None):
+        original = original if original is not None else tone(1.8)
+        before = measure.compare_runs(english, measure.detect_runs(original))
+        provider = Provider(candidate)
+        line = dict(text=words, speakerId="s", turnId="t", start=0, end=3)
+        voice = retake.Voice(provider, lambda _: transcript, matcher, "egyptian",
+                             {"t": (line, "same reference")})
+        budget = retake.Budget(4, 20, lambda: 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = retake.improve(voice, budget, {"turnId": "t", "provider": "fake"},
+                                    original, before, english, (144000, 0, 3), Path(tmp))
+        return result, provider.calls, budget
+
+    def test_pilot_one_kept_two_accepted(self):
+        result, calls, _ = self.run_retake(tone(1.5), original=tone(1.5))
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
+        result, calls, _ = self.run_retake(tone(1.5))
+        self.assertEqual(result[2], "timing_retake")
+        line, reference, strategy = calls[0]
+        self.assertEqual(reference, "same reference")
+        self.assertIs(strategy, Strategy.FIT_CUE)
+        self.assertAlmostEqual(line["targetSpeechSeconds"], 1.5)
+
+    def test_word_loss_voice_and_excess_speed_refused(self):
+        for candidate, kwargs in [(tone(1.5), {"transcript": "مرحبا"}),
+                                  (tone(1.5), {"matcher": lambda *_: False}),
+                                  (tone(1.2), {}),
+                                  (tone(1.45), {"words": "مرحبا بكم في هذا اللقاء الجميل",
+                                                "transcript": "مرحبا بكم في هذا اللقاء الجميل"})]:
+            with self.subTest(kwargs=kwargs):
+                result, calls, _ = self.run_retake(candidate, **kwargs)
+                self.assertIsNone(result)
+                self.assertEqual(len(calls), 2)
+
+    def test_pilot_three_refuses_pause_regression(self):
+        rate = 8000
+        def phrases(first, second, end):
+            return measure.Audio(np.r_[tone(first).samples, np.zeros(round((second-first-.1)*rate),
+                                                                     dtype="int16"),
+                                       tone(end-second, lead=0).samples], rate)
+        result, _, _ = self.run_retake(phrases(.36, 1.12, 1.8),
+                                      english=((.1, .6), (.85, 1.8)),
+                                      original=phrases(.5, .85, 2.2))
+        self.assertIsNone(result)
+
+    def test_budget_counts_attempts_and_stops_on_clock(self):
+        now = [0]
+        budget = retake.Budget(4, 10, lambda: now[0])
+        self.assertTrue(budget.allows_tts())
+        with budget.attempt("t", "timing_retake"):
+            now[0] = 5
+        self.assertFalse(budget.allows_tts())
+        self.assertEqual(budget.attempts[0]["seconds"], 5)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_atempo_keeps_pitch_and_fits(self):
+        original = tone(3, lead=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "take.wav"
+            retake.stretch(original, 1.08, path, timeout=5)
+            changed = fit.read_take(path)
+        def f0(audio):
+            return np.argmax(abs(np.fft.rfft(audio.samples))) * audio.rate / len(audio.samples)
+        self.assertAlmostEqual(f0(original), f0(changed), delta=1)
+        self.assertAlmostEqual(len(changed.samples) / 8000, 3 / 1.08, delta=.04)
+        self.assertTrue(retake.fits_export_frames(len(changed.samples), changed.rate, 134400))
