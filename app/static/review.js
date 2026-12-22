@@ -181,11 +181,13 @@ function showSpeakers(speakers, canEdit) {
   }
 }
 
-function speakerCheckNotice(turn, check, speakers, canEdit) {
+function speakerCheckNotice(turn, check, speakers, canEdit, originalSpeakers = new Map()) {
   if (!check || turn.speakerId !== (check.kind === "move" ? check.to : check.from)) return null;
   const notice = document.createElement("span");
-  notice.textContent = check.kind === "move" ? "Moved" : "Check speaker";
-  if (check.kind === "move" && canEdit && speakers.some(({ id }) => id === check.from)) {
+  const previous = speakers.find(({ id }) => id === check.from);
+  const previousName = previous?.name ?? originalSpeakers.get(check.from) ?? check.from;
+  notice.textContent = check.kind === "move" ? `Moved from ${previousName}` : "Check speaker";
+  if (check.kind === "move" && canEdit && previous) {
     const undo = document.createElement("button");
     undo.type = "button";
     undo.textContent = "Undo";
@@ -276,7 +278,7 @@ function showDraft(draft, message, focusTarget) {
       saveReview({ turnId: turn.id, text: text.value }, text.id, "Dialogue edit saved on this Mac.");
     });
     dialogue.append(speaker, caption);
-    const checkNotice = speakerCheckNotice(turn, checks.get(turn.id), draft.speakers, canEdit);
+    const checkNotice = speakerCheckNotice(turn, checks.get(turn.id), draft.speakers, canEdit, originalSpeakers);
     if (checkNotice) dialogue.append(checkNotice);
     const original = originals.get(turn.originalTurnId ?? turn.id);
     if (turn.overlap || original?.overlap) {

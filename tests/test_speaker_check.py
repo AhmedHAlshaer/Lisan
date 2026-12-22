@@ -1,3 +1,4 @@
+from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -55,10 +56,43 @@ class SpeakerCheckTests(unittest.TestCase):
             cached = Mock(return_value=cache)
             with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(snapshot_download=cached)}):
                 with self.assertLogs("speaker_check", "WARNING") as logs:
-                    speaker_check.check_speakers(review, np.zeros(88000), cache)
+                    speaker_check.check_speakers(review, np.zeros(88000), cache, sample_rate=analyze.SAMPLE_RATE)
             self.assertTrue(cached.call_args.kwargs["local_files_only"])
         self.assertIn("missing hyperparams.yaml", logs.output[0])
         self.assertEqual(review, draft())
+
+    def test_runtime_uses_readme_snapshot_patterns(self):
+        readme = Path(__file__).resolve().parents[1] / "README.md"
+        command = readme.read_text().split('"$ANALYSIS_PYTHON" -c \'\n', 1)[1]
+        setup = command.split("\n' ", 1)[0]
+        cached = Mock()
+        with tempfile.TemporaryDirectory() as cache, patch.dict(
+            sys.modules, {"huggingface_hub": SimpleNamespace(snapshot_download=cached)}
+        ):
+            with patch.object(sys, "argv", ["-c", cache]):
+                exec(setup, {})
+            setup_args = cached.call_args
+            cached.return_value = cache
+            with self.assertRaises(FileNotFoundError):
+                speaker_check.load_encoder(cache)
+            self.assertEqual(cached.call_args.args, setup_args.args)
+            self.assertEqual(cached.call_args.kwargs, {
+                **setup_args.kwargs, "local_files_only": True,
+            })
+            self.assertIs(setup_args.kwargs["allow_patterns"], speaker_check.MODEL_FILES)
+
+    def test_encode_error_preserves_draft(self):
+        review = draft()
+        encode = Mock(side_effect=ValueError("invalid embedding"))
+        with (patch.object(speaker_check, "load_encoder", return_value=encode),
+              self.assertLogs("speaker_check", "WARNING") as logs):
+            speaker_check.check_speakers(review, np.zeros(88000), "unused", sample_rate=analyze.SAMPLE_RATE)
+        self.assertIn("invalid embedding", logs.output[0])
+        self.assertEqual(review, draft())
+
+    def test_analysis_audio_format_does_not_depend_on_speaker_check(self):
+        self.assertEqual(analyze.SAMPLE_RATE, 16000)
+        self.assertNotIn("SAMPLE_RATE", vars(speaker_check))
 
     def test_analysis_continues_when_package_is_missing(self):
         review = draft()
@@ -84,7 +118,7 @@ class SpeakerCheckTests(unittest.TestCase):
         signal[:24000] = 1
         vectors = iter(([0, 1], [1, 0], [0, 1]))
         with patch.object(speaker_check, "load_encoder", return_value=lambda samples: next(vectors)):
-            speaker_check.check_speakers(original, signal, "unused")
+            speaker_check.check_speakers(original, signal, "unused", sample_rate=analyze.SAMPLE_RATE)
         review = make_review("source", original)
         self.assertEqual(review["turns"][0]["speakerId"], "b")
         self.assertEqual(review["speakerChecks"][0]["from"], "a")

@@ -7,7 +7,6 @@ MODEL_ID = "speechbrain/spkrec-ecapa-voxceleb"
 MODEL_REVISION = "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
 MODEL_FILES = ("hyperparams.yaml", "embedding_model.ckpt", "mean_var_norm_emb.ckpt",
                "classifier.ckpt", "label_encoder.txt")
-SAMPLE_RATE = 16_000
 MIN_TURN_SECONDS = 0.5
 MIN_ANCHOR_SECONDS = 1.5
 MOVE_MARGIN = 0.15
@@ -21,7 +20,7 @@ def load_encoder(cache):
     from huggingface_hub import snapshot_download
 
     model = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION, cache_dir=cache,
-                                   local_files_only=True))
+                                   allow_patterns=MODEL_FILES, local_files_only=True))
     for filename in MODEL_FILES:
         if not (model / filename).is_file():
             raise FileNotFoundError(f"ECAPA snapshot is missing {filename}")
@@ -93,25 +92,24 @@ def score_turns(turns, embeddings):
             if (match := best_match(turn, vectors[turn["id"]], anchors)) is not None]
 
 
-def check_speakers(draft, waveform, cache):
+def check_speakers(draft, waveform, cache, *, sample_rate):
+    """Update the draft only after the optional check completes successfully."""
     turns = draft["turns"]
     candidates = [turn for turn in turns if eligible(turn, MIN_TURN_SECONDS)]
     if len({turn["speakerId"] for turn in candidates if eligible(turn, MIN_ANCHOR_SECONDS)}) < 2:
         return
     try:
         encode = load_encoder(cache)
-    except (ImportError, OSError, RuntimeError) as error:
+        embeddings = {
+            turn["id"]: encode(waveform[round(turn["start"] * sample_rate):
+                                        round(turn["end"] * sample_rate)])
+            for turn in candidates
+        }
+        checks = score_turns(turns, embeddings)
+        if checks:
+            moves = {check["turnId"]: check["to"] for check in checks if check["kind"] == "move"}
+            updated = [dict(turn, speakerId=moves[turn["id"]]) if turn["id"] in moves else turn
+                       for turn in turns]
+            draft.update(turns=updated, speakerChecks=checks)
+    except Exception as error:
         LOG.warning("Speaker check skipped: %s", error)
-        return
-    embeddings = {
-        turn["id"]: encode(waveform[round(turn["start"] * SAMPLE_RATE):
-                                    round(turn["end"] * SAMPLE_RATE)])
-        for turn in candidates
-    }
-    checks = score_turns(turns, embeddings)
-    if checks:
-        draft["speakerChecks"] = checks
-    moves = {check["turnId"]: check["to"] for check in checks if check["kind"] == "move"}
-    for turn in turns:
-        if turn["id"] in moves:
-            turn["speakerId"] = moves[turn["id"]]

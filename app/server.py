@@ -174,7 +174,7 @@ class IntakeServer(ThreadingHTTPServer):
                 capture_output=True, check=True, timeout=deadline, env=env,
             )
             for line in process.stderr.splitlines():
-                if line.startswith(b"WARNING:speaker_check:"):
+                if line.startswith((b"Speaker check skipped: ", b"WARNING:speaker_check:Speaker check skipped: ")):
                     print(line.decode(errors="replace"), file=sys.stderr)
             result = json.loads(process.stdout)
             temporary = working / "draft.json.tmp"
