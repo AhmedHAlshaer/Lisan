@@ -30,8 +30,12 @@ NOISE_MARGIN_DB = 6.0  # keep the estimated floor below the activity threshold
 MIN_CONTRAST_DB = SPEECH_RANGE_DB + NOISE_MARGIN_DB
 # A sustained local pedestal can be absent from the clip floor (e.g. music bleed).
 BLEED_STATIONARITY_DB = 3.0
-BLEED_PEAK_SEPARATION_DB = 12.0
-BLEED_EDGE_SECONDS = 0.15  # require sustained stationary power, not a few quiet speech frames
+CUE_BLEED_PEAK_SEPARATION_DB = 12.0
+BLEED_EDGE_SECONDS = 0.15  # require sustained elevated power, not a few quiet speech frames
+BLEED_EDGE_PERCENTILES = (10, 90)
+BLEED_DECAY_DROP_DB = 2.0
+BLEED_EDGE_LOW_DB = 42.0  # allow modulation dips below the activity range
+BLEED_DECAY_BLOCKS = 3  # compare median power across successive parts of an edge
 BLEED_EDGE_SEPARATION_DB = 18.0  # distinguish the plateau from soft voiced speech
 DETACHED_WORD_SECONDS = 0.15  # short detached clicks are not words
 GAP_QUIET_FRAMES = 3  # average over a few frames instead of cutting at a single dip
@@ -87,8 +91,10 @@ def settings():
         "minContrastDb": MIN_CONTRAST_DB, "timeSlackSeconds": TIME_SLACK_SECONDS,
         "maxCueMarginSeconds": MAX_CUE_MARGIN_SECONDS, "gapQuietFrames": GAP_QUIET_FRAMES,
         "bleedEdgeSeconds": BLEED_EDGE_SECONDS, "bleedEdgeSeparationDb": BLEED_EDGE_SEPARATION_DB,
-        "detachedWordSeconds": DETACHED_WORD_SECONDS,
-        "bleedStationarityDb": BLEED_STATIONARITY_DB, "bleedPeakSeparationDb": BLEED_PEAK_SEPARATION_DB,
+        "detachedWordSeconds": DETACHED_WORD_SECONDS, "bleedEdgePercentiles": BLEED_EDGE_PERCENTILES,
+        "bleedDecayBlocks": BLEED_DECAY_BLOCKS, "bleedDecayDropDb": BLEED_DECAY_DROP_DB,
+        "bleedEdgeLowDb": BLEED_EDGE_LOW_DB,
+        "bleedStationarityDb": BLEED_STATIONARITY_DB, "bleedPeakSeparationDb": CUE_BLEED_PEAK_SEPARATION_DB,
     }
 
 
@@ -126,6 +132,7 @@ def cue_margins(stem, turn, turns, peak):
 
 
 def search_margin(stem, edge, neighbour, peak):
+    """Pick a quiet cut in the available gap, bounded by the maximum search margin."""
     gap = abs(neighbour - edge)
     direction = copysign(1, neighbour - edge)
     limit = edge + direction * min(gap, MAX_CUE_MARGIN_SECONDS)
@@ -148,17 +155,18 @@ def quiet_cut(stem, start, end, target, peak, *, after):
     quiet = numpy.convolve(power, numpy.ones(width), mode="valid")
     below_floor = quiet < width * peak * 10 ** (-MIN_CONTRAST_DB / 10)
     candidates = (below_floor if below_floor.any() else quiet == quiet.min()).nonzero()[0]
+    center = width // 2
     if after:
-        candidates = prefer_clear_cuts(candidates, power, peak, width, hop / rate)
-    index = min(candidates, key=lambda i: abs(begin + (i + width / 2) * hop - target * rate))
-    return (begin + (index + width / 2) * hop) / rate
+        candidates = prefer_clear_cuts(candidates, power, peak, center, hop / rate)
+    index = min(candidates, key=lambda i: abs(begin + (i + center) * hop - target * rate))
+    return (begin + (index + center) * hop) / rate
 
 
-def prefer_clear_cuts(candidates, power, peak, width, step):
+def prefer_clear_cuts(candidates, power, peak, center, step):
     """Leave a full merge gap before the cut, plus one frame for grid rounding."""
     gap = round(MERGE_GAP_SECONDS / step) + 1
     threshold = peak * 10 ** (-SPEECH_RANGE_DB / 10)
-    centers = ((i, i + width // 2) for i in candidates)
+    centers = ((i, i + center) for i in candidates)
     return [i for i, mid in centers if mid >= gap and power[mid - gap:mid].max() < threshold] or candidates
 
 
@@ -173,27 +181,63 @@ def check_contrast(power, noise_floor):
     if noise_floor > minimum:
         raise Abstain(TOO_NOISY)
     low, median = numpy.percentile(power, [NOISE_FLOOR_PERCENTILE, 50])
-    if is_bleed(low, median, peak):
+    if is_cue_bleed(low, median, peak):
         raise Abstain(TOO_NOISY)
 
 
-def is_bleed(low, level, peak):
+def is_cue_bleed(low, level, peak):
     return (peak * 10 ** (-MIN_CONTRAST_DB / 10) < low
             and level <= low * 10 ** (BLEED_STATIONARITY_DB / 10)
-            and peak >= level * 10 ** (BLEED_PEAK_SEPARATION_DB / 10))
+            and peak >= level * 10 ** (CUE_BLEED_PEAK_SEPARATION_DB / 10))
 
 
 def check_edge_bleed(power, runs, step, peak):
-    """Look just inside and outside each outer edge for a sustained noise plateau."""
+    """Reject a sustained pedestal unless its energy fades outward."""
     import numpy
 
     width = round(BLEED_EDGE_SECONDS / step)
     first, last = (round(edge / step) for edge in (runs[0][0], runs[-1][1]))
-    for start in {0, first - width, first, last - width, last, len(power) - width}:
-        if 0 <= start and start + width <= len(power):
-            low, high = numpy.percentile(power[start:start + width], [10, 90])
-            if is_bleed(low, high, peak) and peak >= high * 10 ** (BLEED_EDGE_SEPARATION_DB / 10):
-                raise Abstain(TOO_NOISY)
+    elevated = set()
+    nondecaying = False
+    for start, reverse in {(0, False), (first - width, False), (first, False),
+                           (last - width, True), (last, True), (len(power) - width, True)}:
+        if 0 <= start <= len(power) - width:
+            edge = power[start:start + width]
+            low, high = numpy.percentile(edge, BLEED_EDGE_PERCENTILES)
+            if (peak * 10 ** (-BLEED_EDGE_LOW_DB / 10) < low
+                    and peak >= high * 10 ** (BLEED_EDGE_SEPARATION_DB / 10)):
+                elevated.add(reverse)
+                if edge_decays(power, start, width, reverse, low, high, peak):
+                    continue
+                if low > peak * 10 ** (-MIN_CONTRAST_DB / 10):
+                    raise Abstain(TOO_NOISY)
+                nondecaying = True
+    # For weaker residue, require corroboration from the opposite edge.
+    if nondecaying and len(elevated) == 2:
+        raise Abstain(TOO_NOISY)
+
+
+def edge_decays(power, start, width, reverse, low, high, peak):
+    """Distinguish a sustained pedestal from an envelope that fades outward."""
+    if high <= low * 10 ** (BLEED_STATIONARITY_DB / 10):
+        return False
+    end = start + width
+    inside = power[start:end]
+    outside = power[end:end + width] if reverse else power[max(0, start - width):start]
+    inside = inside[::-1] if reverse else inside
+    outside = outside[::-1] if reverse else outside
+    return (grows_toward_speech(inside)
+            or (len(outside) >= width // 2 and grows_toward_speech(outside)
+                and outside[0] < peak * 10 ** (-BLEED_EDGE_LOW_DB / 10)))
+
+
+def grows_toward_speech(edge):
+    """Keep gradual tails: median power should climb from the outside toward speech."""
+    import numpy
+
+    levels = [numpy.median(part) for part in numpy.array_split(edge, BLEED_DECAY_BLOCKS)]
+    return (levels[-1] > levels[0] * 10 ** (BLEED_DECAY_DROP_DB / 10)
+            and all(a < b for a, b in zip(levels, levels[1:])))
 
 
 def english_runs(stem, turn, turns, noise_floor):

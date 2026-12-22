@@ -213,6 +213,24 @@ class MeasureTurnTests(unittest.TestCase):
                 result = measure.measure_turn(cue, [cue], take, stem)
                 self.assertIn(result.get("abstain"), expected)
 
+    def test_fading_tail_is_measurable_but_steady_fricative_still_abstains(self):
+        cue = turn("turn-1", 2.0, 3.5)
+        line = phrase(STEM_RATE, 1.5)
+        rng = numpy.random.default_rng(42)
+        for seconds in (0.15, 0.20, 0.25):
+            with self.subTest(seconds=seconds):
+                count = round(seconds * STEM_RATE)
+                noise = 0.4 / numpy.sqrt(2) * rng.standard_normal(count)
+                for fading in (False, True):
+                    db = numpy.linspace(-16, -30, count) if fading else -20
+                    tail = noise * 10 ** (db / 20)
+                    stem = audio(place(6, STEM_RATE, (2.0, line), (3.45, tail)), STEM_RATE)
+                    result = measure.measure_turn(cue, [cue], self.take_with_line(0), stem)
+                    if fading:
+                        self.assertGreater(result["english"]["end"], 1.5)
+                    else:
+                        self.assertEqual(result, {"abstain": measure.TOO_NOISY})
+
     def test_neighbour_window_can_cut_off_a_final_syllable(self):
         cue = turn("turn-1", 2.0, 2.98)
         after = turn("turn-2", 3.13, 4.0, "speaker-2")
