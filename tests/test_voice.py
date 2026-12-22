@@ -396,12 +396,56 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual(manifest["takes"], [])
         self.assertIn("missing_words", manifest["failures"][0]["reason"])
 
-    def test_extra_attempt_with_missing_words_disqualifies_ending_fallback(self):
+    def test_extra_attempt_with_missing_words_does_not_disqualify_ending_fallback(self):
         calls, manifest = self.run_line_attempts(
-            [(1.0, "بدنا نخيم هون س")] * 3 + [(1.0, "بدنا نخيم")])
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(manifest["takes"], [])
-        self.assertIn("missing_words", manifest["failures"][0]["reason"])
+            [(1.0, "بدنا نخيم هون س")] * 3 + [(0.8, "بدنا نخيم")] * 2)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(manifest["failures"], [])
+        take, = manifest["takes"]
+        self.assertEqual(take["duration"], 1.0)
+        self.assertIn("best_effort", take["checks"])
+        self.assertIn("ending_unconfirmed", take["checks"])
+
+    def test_extra_attempt_four_can_drop_a_word_and_keep_the_best_normal_take(self):
+        _, manifest = self.run_line_attempts([
+            (1.0, "بدنا نخيم هون سس"), (0.9, "بدنا نخيم هون س"),
+            (0.8, "بدنا نخيم هون سس"), (0.7, "بدنا نخيم"),
+            (StopReason.TOKEN_LIMIT, None),
+        ])
+        take, = manifest["takes"]
+        self.assertEqual(take["duration"], 0.9)
+        self.assertIn("best_effort", take["checks"])
+        self.assertEqual(manifest["failures"], [])
+
+    def test_screening_accepts_short_egyptian_spelling_and_number_variants(self):
+        for expected, heard in (
+            ("كده", "كدا"), ("ده", "دا"), ("في البيت", "فالبيت"),
+            ("في البيت", "ف البيت"), ("علي الترابيزه", "عالترابيزه"),
+            ("شيء", "شي"), ("شيء", "شئ"), ("هو", "هوا"), ("هي", "هيا"),
+            ("يلا", "يالا"), ("طب", "طيب"), ("ما تقلقش", "متقلقش"),
+            ("خمستاشر", "15"), ("عشرين", "20"), ("عشرين", "٢٠"),
+        ):
+            for left, right in ((expected, heard), (heard, expected)):
+                with self.subTest(expected=left, heard=right):
+                    self.assertEqual(review_take(left, right, StopReason.COMPLETE).issues, ())
+
+    def test_screening_detects_dropped_negation(self):
+        for expected, heard in (
+            ("انا مش رايح", "انا رايح"), ("لا تروح هناك", "تروح هناك"),
+            ("ما تقلقش", "تقلقش"), ("ما تقلق", "تقلق"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn("missing_words", review_take(expected, heard, StopReason.COMPLETE).issues)
+
+    def test_screening_detects_lost_feminine_endings(self):
+        for expected, heard in (
+            ("مستمتعه جدا", "مستمتع جدا"), ("مستمتعة جدا", "مستمتع جدا"),
+            ("دي المدرسه", "دي المدرس"), ("النحله", "النحل"),
+            ("بص على النحله فوق الزهره", "بص على النحل فوق الزهرة"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(review_take(expected, heard, StopReason.COMPLETE).issues,
+                                 ("ending_unconfirmed",))
 
     def test_screening_detects_word_final_yeh_even_before_more_words(self):
         for expected, heard in (
@@ -525,9 +569,6 @@ class VoiceStageTests(unittest.TestCase):
         for expected, heard in (
             ("هاتلي الكتاب", "هات لي الكتاب"),
             ("هات لي الكتاب", "هاتلي الكتاب"),
-            ("بص على النحله فوق الزهره", "بص على النحل فوق الزهرة"),
-            ("النحله", "النحل"),
-            ("النحل", "النحله"),
             ("اكتر", "اكثر"),
             ("هارجع", "هرجع"),
             ("معنديش", "ما عنديش"),
