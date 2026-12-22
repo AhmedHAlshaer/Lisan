@@ -181,11 +181,30 @@ function showSpeakers(speakers, canEdit) {
   }
 }
 
+function speakerCheckNotice(turn, check, speakers, canEdit) {
+  if (!check || turn.speakerId !== (check.kind === "move" ? check.to : check.from)) return null;
+  const notice = document.createElement("span");
+  notice.textContent = check.kind === "move" ? "Moved" : "Check speaker";
+  if (check.kind === "move" && canEdit && speakers.some(({ id }) => id === check.from)) {
+    const undo = document.createElement("button");
+    undo.type = "button";
+    undo.textContent = "Undo";
+    undo.disabled = saving;
+    undo.setAttribute("aria-label", `Undo speaker move for dialogue at ${turn.start.toFixed(2)} seconds`);
+    undo.addEventListener("click", () => saveReview(
+      { turnId: turn.id, speakerId: check.from }, turn.id + "-speaker", "Original speaker restored.",
+    ));
+    notice.append(" · ", undo);
+  }
+  return notice;
+}
+
 function showDraft(draft, message, focusTarget) {
   dialogueTurns.replaceChildren();
   const canEdit = Boolean(reviewUrl && draft.originalDraft);
   showSpeakers(draft.speakers, canEdit);
   analyzeButton.hidden = canEdit;
+  const checks = new Map(draft.speakerChecks?.map((check) => [check.turnId, check]));
   const originals = new Map(draft.originalDraft?.turns.map((turn) => [turn.id, turn]));
   const originalSpeakers = new Map(draft.originalDraft?.speakers.map((speaker) => [speaker.id, speaker.name]));
   for (const [index, turn] of draft.turns.entries()) {
@@ -257,6 +276,8 @@ function showDraft(draft, message, focusTarget) {
       saveReview({ turnId: turn.id, text: text.value }, text.id, "Dialogue edit saved on this Mac.");
     });
     dialogue.append(speaker, caption);
+    const checkNotice = speakerCheckNotice(turn, checks.get(turn.id), draft.speakers, canEdit);
+    if (checkNotice) dialogue.append(checkNotice);
     const original = originals.get(turn.originalTurnId ?? turn.id);
     if (turn.overlap || original?.overlap) {
       const overlap = document.createElement("button");

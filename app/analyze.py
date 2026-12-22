@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
+    from .speaker_check import SAMPLE_RATE, check_speakers
     from .sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 else:
+    from speaker_check import SAMPLE_RATE, check_speakers
     from sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 
-SAMPLE_RATE = 16_000
 SPEECH_PAD = 0.2
 ZERO_WORD = 0.01
 MIN_CUE = 0.05
@@ -629,7 +630,9 @@ def analyze(path, cache):
     duration = len(waveform) / SAMPLE_RATE
     speakers, spans, overlaps, recover = diarize(path, duration)
     words = transcribe_words(load_recognizer(settings), waveform, spans)
-    return make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
+    draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
+    check_speakers(draft, waveform, cache)
+    return draft
 
 
 def main():
