@@ -529,6 +529,7 @@ class VoiceStageTests(unittest.TestCase):
             ("مابدي اروح", "ما بدي اروح"), ("مالك يا ابني", "ما لك يا ابني"),
             ("ماله", "ما له"), ("انت مالك", "انت ما لك"),
             ("وماله", "وما له"), ("ماشفته", "ما شفته"),
+            ("ماشي الحال", "ما شي الحال"),
         ):
             for expected, heard in ((joined, spaced), (spaced, joined)):
                 with self.subTest(expected=expected, heard=heard):
@@ -536,6 +537,38 @@ class VoiceStageTests(unittest.TestCase):
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(manifest["failures"], [])
                     self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
+
+    def test_joined_ma_changes_leave_the_line_in_english(self):
+        for joined, bare in (
+            ("ماعندي وقت", "عندي وقت"), ("انا ماعندي فلوس", "انا عندي فلوس"),
+            ("مابعرف شو صار", "بعرف شو صار"), ("مابدي اروح", "بدي اروح"),
+            ("ماكان في حدا", "كان في حدا"), ("ماقدرت انام", "قدرت انام"),
+            ("مافي حدا هون", "في حدا هون"), ("ماشفته", "شفته"),
+            ("وماله", "وله"), ("فماعندي وقت", "فعندي وقت"),
+        ):
+            for expected, heard in ((joined, bare), (bare, joined)):
+                with self.subTest(expected=expected, heard=heard):
+                    self.assertTrue(review_take(expected, heard, StopReason.COMPLETE).changes_negation)
+                    calls, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(manifest["takes"], [])
+                    self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
+    def test_unchanged_ma_initial_words_are_clean(self):
+        for word in ("ماشي", "ماما", "مايه", "مال", "المال", "ماضي", "مارس"):
+            with self.subTest(word=word):
+                self.assertEqual(review_take(word, word, StopReason.COMPLETE).issues, ())
+
+    def test_circumfix_lookalikes_with_longer_endings_keep_review(self):
+        for left, right in (
+            ("دول ناس مدهشين", "دول ناس مدهش"), ("الشقه مفروشات", "الشقه مفروش"),
+        ):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    _, manifest = self.run_line_attempts([(1.0, heard)] * 5, expected=expected)
+                    take, = manifest["takes"]
+                    self.assertIn("best_effort", take["checks"])
+                    self.assertIn("ending_unconfirmed", take["checks"])
 
     def test_negation_lookalikes_keep_ending_review(self):
         for left, right in (
