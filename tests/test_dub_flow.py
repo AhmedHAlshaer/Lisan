@@ -381,6 +381,7 @@ class KeptOriginalStages(FixtureStages):
         else:
             (job / "take-2.wav").write_bytes(b"synthetic audio bytes")
             takes.append(take(second, "take-2.wav"))
+            takes[-1]["checks"].append("voice not matched")
         return {**source_identity(review, dialect), "takes": takes, "failures": failures}
 
 
@@ -404,6 +405,8 @@ class KeptOriginalTest(unittest.TestCase):
             self.assertEqual(request(server, "POST", url, {})[0], 202)
             retried = self.wait_state(server, url, "done")
             self.assertEqual(retried["keptOriginal"], [])
+            self.assertIn({"turnId": "turn-2", "reason": "voice not matched"}, retried["needsReview"])
+            self.assertEqual(retried["voiceNotMatchedCount"], 1)
             self.assertEqual([call[0] for call in stages.calls].count("voice"), 2)
 
 

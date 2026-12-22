@@ -19,11 +19,11 @@ HOT_SOURCE_TARGET = 10 ** (-2 / 20)
 MIN_CUE_GAIN = 10 ** (-1.5 / 20)
 AAC_TAIL_FRAMES = 4096
 AAC_RETRY_PEAK_TARGET = 0.97
-# Each take is brought to the original dialogue's speaking level. Turning a hot take down is
-# safe; turning a quiet one up also raises its noise, so boosts are limited more tightly.
+# Boosting also raises noise, so boosts are limited more tightly than cuts.
 MAX_LEVEL_BOOST = 10 ** (12 / 20)
 MAX_LEVEL_CUT = 10 ** (30 / 20)
 LEVEL_FRAME_SECONDS = 0.02
+LOUDNESS_TOLERANCE_DB = 0.5
 # Frames this far below a signal's loudest frame are pauses, not speech, when measuring level.
 ACTIVE_RANGE_DB = 30
 BED_FADE_SECONDS = 0.015
@@ -131,16 +131,38 @@ def dialogue_level(original, background, windows):
     return speech_level(np.concatenate(parts)) if parts else 0.0
 
 
+def level_take(samples, level, target, *, tolerance_db=0):
+    import numpy as np
+
+    if level <= 0 or target <= 0:
+        return samples
+    ratio = target / level
+    if abs(20 * np.log10(ratio)) <= tolerance_db:
+        ratio = 1.0
+    gain = min(MAX_LEVEL_BOOST, max(1 / MAX_LEVEL_CUT, ratio))
+    return samples * min(gain, PEAK_LIMIT / np.max(np.abs(samples)))
+
+
 def level_takes(takes, target):
-    """Scale each take to `target` speech level, so no line jumps out or drops away."""
-    if target <= 0:
-        return takes
-    leveled = []
-    for cue, samples in takes:
-        level = speech_level(samples)
-        gain = 1.0 if level <= 0 else min(MAX_LEVEL_BOOST, max(1 / MAX_LEVEL_CUT, target / level))
-        leveled.append((cue, samples * gain))
-    return leveled
+    """Scale each take to one speech level."""
+    return [(cue, level_take(samples, speech_level(samples), target)) for cue, samples in takes]
+
+
+def match_speaker_levels(takes):
+    """Match final takes to each speaker's median active-frame RMS in dB."""
+    from collections import defaultdict
+    from statistics import median
+    from math import log10
+
+    levels = [speech_level(samples) for _, samples in takes]
+    by_speaker = defaultdict(list)
+    for (cue, _), rms in zip(takes, levels):
+        if rms > 0:
+            by_speaker[cue["speakerId"]].append(log10(rms))
+    targets = {speaker: 10 ** median(values) for speaker, values in by_speaker.items()}
+    return [(cue, level_take(samples, rms, targets.get(cue["speakerId"], 0),
+                             tolerance_db=LOUDNESS_TOLERANCE_DB))
+            for (cue, samples), rms in zip(takes, levels)]
 
 
 def _crossfade(mixed, source, begin, end, fade):
@@ -289,8 +311,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
             raise ValueError("Local voice separation failed. Check the ONNX model and installed export runtime.") from error
         voiced = {cue["turnId"] for cue, _ in dialogue}
         kept = [(turn["start"], turn["end"]) for turn in turns if turn["id"] not in voiced]
-        speaking = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
-        mixed = mix_audio(original, bed, level_takes(dialogue, speaking), kept)
+        mixed = mix_audio(original, bed, match_speaker_levels(dialogue), kept)
 
         import numpy as np
 

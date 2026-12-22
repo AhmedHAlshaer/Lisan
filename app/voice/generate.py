@@ -13,6 +13,8 @@ from tools.take_selection import COMPLETION_CHECKS, ENDING_UNCONFIRMED, SOFT_SCR
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
+VOICE_NOT_MATCHED = "voice not matched"
+UNCONFIRMED_REFERENCE = "unconfirmed_reference_speech"
 MAX_ATTEMPTS = 3
 BEST_EFFORT_SIMILARITY = 0.55
 ENDING_RETRY_ATTEMPTS = 2
@@ -33,7 +35,7 @@ class Strategy(Enum):
 
 
 SPEECH_ISSUES = {"transcript_mismatch", ENDING_UNCONFIRMED, "missing_words",
-                 "no_verified_speech", "unexpected_repeat", "unexpected_filler", "unconfirmed_reference_speech"}
+                 "no_verified_speech", "unexpected_repeat", "unexpected_filler", UNCONFIRMED_REFERENCE}
 
 
 def retry_strategy(issues):
@@ -112,7 +114,7 @@ def transcribe_once(transcribe):
 
 
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
-                   alternate_references=(), voiced_speakers=(), matches_voice=None):
+                   alternate_references=(), voiced_speakers=(), matches_voice=None, conversion_unavailable=False):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
@@ -171,11 +173,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         overran = overran or "take_exceeds_cue" in last_issues
                         strategy = (Strategy.FIT_CUE if overran else
                                     retry_strategy(last_issues) if last_issues else Strategy.DEFAULT)
-                        if SPEECH_ISSUES.intersection(last_issues) or "wrong_voice" in last_issues:
-                            reference_index = min(reference_index + 1, len(choices) - 1)
-                        elif last_issues:
-                            # A decoder or stop failure says nothing about the clip; use the primary.
-                            reference_index = 0
+                        if UNCONFIRMED_REFERENCE in last_issues and len(choices) > 1:
+                            reference_index = 1 - reference_index
                         try:
                             # Providers may use the silence before the next line.
                             args = (dict(line, end=slots[line["turnId"]]), choices[reference_index],
@@ -193,40 +192,41 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     last_issues.append("wrong_voice")
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
-                                if (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
+                                unmatched = conversion_unavailable or getattr(provider, "voice_not_matched", False)
+                                soft = (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
                                         and not result.changes_negation
                                         and result.similarity >= BEST_EFFORT_SIMILARITY
-                                        and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED])
-                                        and (best is None or result.similarity > best[0])):
-                                    best = (result.similarity, path, count / rate, stop,
-                                            provider.name, last_issues)
+                                        and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED]))
+                                rank = (not unmatched, not last_issues, result.similarity)
+                                checks = ["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue"]
+                                if not last_issues:
+                                    checks.extend(CHECKS)
+                                if (soft or not last_issues) and (best is None or rank > best[0]):
+                                    notes = (["best_effort", *last_issues] if soft else [])
+                                    if unmatched:
+                                        notes.append(VOICE_NOT_MATCHED)
+                                    best = (rank, path, count / rate, provider.name, checks + notes)
+                                if unmatched:
+                                    last_issues.append(VOICE_NOT_MATCHED)
                         except TakeError as failure:
                             last_issues = [str(failure)]
                         if last_issues:
                             if attempts <= MAX_ATTEMPTS:
-                                ending_only = ending_only and last_issues == [ENDING_UNCONFIRMED]
+                                ending_only = ending_only and [issue for issue in last_issues
+                                                               if issue != VOICE_NOT_MATCHED] == [ENDING_UNCONFIRMED]
                             issues.extend(last_issues)
                             continue
-                        target = run / f"take-{index}.wav"
-                        path.replace(target)
-                        manifest["takes"].append(dict(
-                            info, start=line["start"], end=line["end"], duration=count / rate,
-                            audioPath=target.relative_to(root).as_posix(), provider=provider.name,
-                            checks=["decoded_pcm", COMPLETION_CHECKS[stop], *CHECKS, "fits_cue"],
-                        ))
                         break
+                    if best is not None:
+                        _, kept, duration, voiced_by, checks = best
+                        target = run / f"take-{index}.wav"
+                        kept.replace(target)
+                        manifest["takes"].append(dict(
+                            info, start=line["start"], end=line["end"], duration=duration,
+                            audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
+                            checks=checks,
+                        ))
                     else:
-                        if best is not None:
-                            _, kept, duration, stop, voiced_by, soft_issues = best
-                            target = run / f"take-{index}.wav"
-                            kept.replace(target)
-                            manifest["takes"].append(dict(
-                                info, start=line["start"], end=line["end"], duration=duration,
-                                audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
-                                checks=["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue", "best_effort"]
-                                + soft_issues,
-                            ))
-                            continue
                         action = "Check the speaker reference and approved wording, then rerun voice."
                         if "take_exceeds_cue" in issues:
                             action = ("Generate a shorter take or review the adapted wording for this cue, "

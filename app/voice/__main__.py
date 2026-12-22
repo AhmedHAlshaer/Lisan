@@ -14,8 +14,8 @@ from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, l
                        validate_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
 from .conversion import ConvertToActor, says_its_line
-from .generate import TakeError, generate_takes, transcribe_once
-from .genders import classify_speakers, read_mono_pcm16
+from .generate import VOICE_NOT_MATCHED, TakeError, generate_takes, transcribe_once
+from .genders import classify_speakers, read_mono_pcm16, speaker_pitches
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
 from .references import MIN_ACTOR_SECONDS, extract_reference_sets, join_references
@@ -125,11 +125,12 @@ def main():
                                                       job_path(args.job_dir, "conversion.log"),
                                                       keeps_words=says_its_line(transcribe))
             except (OSError, RuntimeError) as error:
-                print(f"Voice conversion unavailable ({error}); using the unconverted voices.")
+                print(f"Voice conversion unavailable ({error}); unconverted takes will be marked voice not matched.")
         try:
             manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                       transcribe, alternate_references=alternates,
-                                      voiced_speakers=set(voices), matches_voice=matches_voice)
+                                      voiced_speakers=set(voices), matches_voice=matches_voice,
+                                      conversion_unavailable=args.convert_to_actor and converter is None)
         finally:
             if converter is not None:
                 converter.close()
@@ -138,7 +139,9 @@ def main():
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")
-    print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention.")
+    unmatched = sum(VOICE_NOT_MATCHED in take["checks"] for take in manifest["takes"])
+    print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention, "
+          f"{unmatched} voice not matched.")
 
 
 def timing_disabled(args):
@@ -208,15 +211,22 @@ def designed_voices(args, review, provider, *, only=None, classify=None, genders
     (Path(args.job_dir) / VOICES_DIR).mkdir(exist_ok=True)
     # A fresh folder per design pass, so no existing sample is ever overwritten.
     folder = Path(tempfile.mkdtemp(prefix="pass-", dir=Path(args.job_dir) / VOICES_DIR))
+    try:
+        signal, rate = read_mono_pcm16(args.source_wav)
+        pitches = speaker_pitches(signal, rate, review["turns"])
+    except (OSError, ValueError, wave.Error, EOFError) as error:
+        logging.warning("Actor pitch could not be measured: %s", error)
+        pitches = {}
     saved = {}
-    for index, (speaker, description) in enumerate(voice_descriptions(genders, review["turns"]).items()):
+    descriptions = voice_descriptions(genders, review["turns"], pitches)
+    for index, (speaker, description) in enumerate(descriptions.items()):
         path = folder / f"voice-{index + 1}.wav"
         try:
             provider.design(description, SAMPLE_TEXT, args.dialect, path, seed=1000 + index)
         except TakeError:
             continue  # this speaker keeps the copied actor voice
         saved[speaker] = {"audioPath": path.relative_to(args.job_dir).as_posix(), "text": SAMPLE_TEXT,
-                          "description": description, "gender": genders[speaker]}
+                          "description": description, "gender": description.split(",", 1)[0]}
     return settle(args.job_dir, saved)
 
 

@@ -24,6 +24,7 @@ from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, w
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
 from app.voice.designed import validate_genders
+from app.voice.generate import VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
@@ -204,7 +205,11 @@ class LocalStages:
         else:
             for take in voice["takes"]:
                 turn_id = take["turnId"]
-                if (turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
+                # Older checkpoints may contain a silent conversion fallback.
+                conversion_tracked = ("--convert-to-actor" not in self.voice_options
+                                      or take["provider"].endswith("+seed-vc")
+                                      or VOICE_NOT_MATCHED in take["checks"])
+                if (conversion_tracked and turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
                         and manifest.job_path(job, take["audioPath"]).is_file()):
                     reusable[turn_id] = take
 
@@ -396,6 +401,8 @@ class DubJob:
             result.update(videoUrl=self.url + "/preview" + version,
                           downloadUrl=self.url + "/download" + version, keptOriginal=self.kept,
                           needsReview=self.needs_review)
+            result["voiceNotMatchedCount"] = sum(
+                row["reason"] == VOICE_NOT_MATCHED for row in self.needs_review)
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.error:
@@ -555,8 +562,8 @@ class DubJobs:
             job.kept = kept
             job.needs_review = [
                 {"turnId": take["turnId"], "reason": next(
-                    (issue for issue in SOFT_SCREENING_ISSUES if issue in take["checks"]), "best_effort")}
-                for take in voice["takes"] if "best_effort" in take["checks"]
+                    (issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in take["checks"]), "best_effort")}
+                for take in voice["takes"] if {"best_effort", VOICE_NOT_MATCHED}.intersection(take["checks"])
             ]
             job.published += 1
             next_stage = "done"

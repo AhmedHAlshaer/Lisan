@@ -22,6 +22,24 @@ _STYLES = {
 # Every description differs, so no two speakers of one gender share one.
 VARIANTS = {gender: tuple(f"{gender}, {age}, {pitch} pitch" for age, pitch in styles)
             for gender, styles in _STYLES.items()}
+FEMALE_OVERRIDE_HZ = 200
+MALE_OVERRIDE_HZ = 135
+PITCH_BANDS_HZ = {"male": (105, 155), "female": (185, 235)}
+
+
+def design_gender(label, pitch):
+    if pitch is not None and pitch > FEMALE_OVERRIDE_HZ:
+        return "female"
+    if pitch is not None and pitch < MALE_OVERRIDE_HZ:
+        return "male"
+    return label
+
+
+def pitch_band(gender, pitch):
+    low, high = PITCH_BANDS_HZ[gender]
+    return "low" if pitch < low else "high" if pitch > high else "moderate"
+
+
 # A gender is chosen only when at least this share of the weighted vote agrees.
 MIN_GENDER_SHARE = 0.65
 # A dialect-neutral greeting long enough (about 5 s) to carry a voice.
@@ -65,7 +83,7 @@ def speaker_genders(signal, rate, turns, classify):
     return genders
 
 
-def voice_descriptions(genders, turns):
+def voice_descriptions(genders, turns, pitches=None):
     """Give each speaker a distinct description; whoever talks most gets their gender's first.
 
     Speakers beyond the available descriptions are left out and keep their copied actor voice.
@@ -73,13 +91,27 @@ def voice_descriptions(genders, turns):
     talk = {}
     for turn in turns:
         talk[turn["speakerId"]] = talk.get(turn["speakerId"], 0.0) + turn["end"] - turn["start"]
-    used = {"male": 0, "female": 0}
+    pitches = pitches or {}
+    unused = {gender: list(variants) for gender, variants in VARIANTS.items()}
     descriptions = {}
     for speaker in sorted(genders, key=lambda s: (-talk.get(s, 0.0), s)):
-        gender = genders[speaker]
-        if used[gender] < len(VARIANTS[gender]):
-            descriptions[speaker] = VARIANTS[gender][used[gender]]
-            used[gender] += 1
+        pitch = pitches.get(speaker)
+        gender = design_gender(genders[speaker], pitch)
+        choices = unused[gender]
+        if not choices:
+            continue
+        choice = choices[0]
+        if pitch is not None:
+            suffix = f", {pitch_band(gender, pitch)} pitch"
+            matching = next((variant for variant in choices if variant.endswith(suffix)), None)
+            if matching is None:
+                # Prefer the actor's pitch even when we've used every age in that band.
+                descriptions[speaker] = next(variant for variant in VARIANTS[gender] if variant.endswith(suffix))
+                choices.remove(choices[-1])
+                continue
+            choice = matching
+        descriptions[speaker] = choice
+        choices.remove(choice)
     return descriptions
 
 

@@ -188,11 +188,11 @@ class TakeTests(unittest.TestCase):
         _, manifest = self.run_takes()
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t2"])
 
-    def test_a_take_in_the_wrong_voice_retries_on_the_alternate_and_is_never_kept(self):
+    def test_a_take_in_the_wrong_voice_retries_on_the_primary_and_is_never_kept(self):
         calls, manifest = self.run_takes(matches_voice=lambda path, speaker: False, voiced={"b"})
         self.assertEqual([c for c in calls if c[0] == "a"],
-                         [("a", "a.wav", Strategy.DEFAULT), ("a", "a-alt.wav", Strategy.DEFAULT),
-                          ("a", "a-alt.wav", Strategy.DEFAULT)])
+                         [("a", "a.wav", Strategy.DEFAULT), ("a", "a.wav", Strategy.DEFAULT),
+                          ("a", "a.wav", Strategy.DEFAULT)])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t2"])
         self.assertIn("wrong_voice", manifest["failures"][0]["reason"])
 

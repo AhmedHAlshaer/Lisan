@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 
 from app.audio.activity import active_frames, frame_length, frame_power
-from tools.take_selection import review_take
+from tools.take_selection import SOFT_SCREENING_ISSUES, normalized_words, review_take
 
 from .cleaning import REPO, read_mono, sample_rate, write_pcm16
 
@@ -24,6 +24,8 @@ from .cleaning import REPO, read_mono, sample_rate, write_pcm16
 # stopped and every later take stays unconverted, so the dub still finishes.
 START_TIMEOUT = 600
 TAKE_TIMEOUT = 120
+CONVERSION_ATTEMPTS = 2
+CONVERSION_SIMILARITY_MARGIN = 0.05
 # Seed-VC invents sound where a take is silent, such as a burst after the last word. A
 # converted take may only sound where the original had speech: 10 ms frames within
 # SPEECH_RANGE_DB of the original's loudest, widened by GATE_PAD_SECONDS, faded over GATE_RAMP_SECONDS.
@@ -65,19 +67,31 @@ def write_converted_take(converted, take, rate):
 
 
 def says_its_line(transcribe):
-    """Return a check that a converted take still says its line, as screening would hear it.
+    """Compare the converted audio with the actual take, not an ideal reading."""
+    def keeps_words(plain, converted, line, stop):
+        original, heard = transcribe(plain), transcribe(converted)
+        before = review_take(line["text"], original, stop)
+        after = review_take(line["text"], heard, stop)
+        added = set(after.issues) - set(before.issues)
+        if (added - (set(SOFT_SCREENING_ISSUES) - {"missing_words"})
+                or (after.changes_negation and not before.changes_negation)
+                or after.similarity < before.similarity - CONVERSION_SIMILARITY_MARGIN):
+            return False
+        # The script check may already report missing words. Also compare against
+        # what the original actually said so a second omission cannot hide there.
+        if normalized_words(original or ""):
+            relative = review_take(original, heard, stop)
+            return "missing_words" not in relative.issues and not relative.changes_negation
+        return True
 
-    Seed-VC can blur a short line (a one-word greeting, a name) past recognition; that
-    line then keeps the provider's voice instead of losing its words.
-    """
-    return lambda path, line, stop: not review_take(line["text"], transcribe(path), stop).issues
+    return keeps_words
 
 
 class ConvertToActor:
     """Wrap a voice provider so every take it writes is converted to its line's actor.
 
     Screening then checks the converted take. A take whose speaker has no actor sample
-    (reference None) is left as the provider wrote it. `keeps_words(path, line, stop)`, when
+    (reference None) is left as the provider wrote it. `keeps_words(plain, converted, line, stop)`, when
     given, must accept a converted take, or the unconverted one is kept.
     """
 
@@ -116,19 +130,30 @@ class ConvertToActor:
     def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
         stop = self.provider.synthesize(line, reference, dialect, attempt, path, strategy=strategy)
         path = Path(path)
-        self.converted = reference is not None and path.is_file() and self.running() and \
-            self.convert(path, Path(reference), line, stop)
+        self.converted = False
+        if reference is not None and path.is_file():
+            for retry in range(CONVERSION_ATTEMPTS):
+                if not self.running():
+                    break
+                seed = (attempt - 1) * CONVERSION_ATTEMPTS + retry
+                if self.convert(path, Path(reference), line, stop, seed):
+                    self.converted = True
+                    break
         return stop
+
+    @property
+    def voice_not_matched(self):
+        return not self.converted
 
     def running(self):
         return self.worker is not None and self.worker.poll() is None
 
-    def convert(self, path, reference, line, stop):
+    def convert(self, path, reference, line, stop, seed):
         """Replace the take at `path` with its converted copy; return whether that happened."""
         converted = path.with_name(path.stem + "-actor.wav")
         try:
             self.worker.stdin.write(json.dumps({"source": str(path), "target": str(reference),
-                                                "output": str(converted)}) + "\n")
+                                                "output": str(converted), "seed": seed}) + "\n")
             self.worker.stdin.flush()
         except OSError as error:
             logging.warning("Voice conversion stopped (%s); keeping the unconverted takes.", error)
@@ -155,7 +180,7 @@ class ConvertToActor:
         kept = False
         try:
             self.write(converted, path, sample_rate(path))
-            kept = self.keeps_words is None or self.keeps_words(path, line, stop)
+            kept = self.keeps_words is None or self.keeps_words(plain, path, line, stop)
             if not kept:
                 logging.warning("Voice conversion lost words in %s; keeping the unconverted take.", path.name)
         except Exception as error:  # A bad converted file keeps the take the provider wrote.
