@@ -116,15 +116,24 @@ def _is_negation_circumfix(word: str) -> bool:
     return len(word) >= 4 and word.startswith("م") and word.endswith("ش")
 
 
-def _coverage_spellings(words: list[str]) -> tuple[list[str], dict[int, tuple[int, str]]]:
+def _joined_ma_stem(word: str) -> str | None:
+    return word[2:] if re.fullmatch(r"ما[ء-ي]+", word) else None
+
+
+def _coverage_spellings(words: list[str]) -> tuple[list[str], dict[int, tuple[int, str]], list[str | None]]:
     result = []
     spans = {}
+    labels = []
     for i, word in enumerate(words):
         start, original = len(result), word
         next_word = words[i + 1] if i + 1 < len(words) else ""
         if word[:1] in ("و", "ف"):
             rest = word[1:]
-            if rest in _NEGATION_PARTICLES or _is_negation_circumfix(rest):
+            if rest == "ولا":
+                result.append(word[0])
+                word, rest = rest, "لا"
+            if (rest in _NEGATION_PARTICLES or _is_negation_circumfix(rest)
+                    or _joined_ma_stem(rest)):
                 result.append(word[0])
                 word = rest
         if (word in _CONSTRUCT_NUMBERS and re.fullmatch(r"[ء-ي]+", next_word)
@@ -136,22 +145,19 @@ def _coverage_spellings(words: list[str]) -> tuple[list[str], dict[int, tuple[in
             attached = _PREPOSITION.match(word)
             if attached and word[attached.end():].startswith("ال") and len(word) > attached.end() + 2:
                 result.extend((word[0], word[attached.end():]))
+            elif stem := _joined_ma_stem(word):
+                result.extend(("ما", stem))
             elif _is_negation_circumfix(word):
-                # Preserve the negative prefix as a token in the Egyptian circumfix.
-                result.extend(("ما", word[2 if word.startswith("ما") else 1:]))
+                # Keep the suffix on the stem for ending review.
+                result.extend(("ما", word[1:]))
             else:
                 result.append(word)
         spans[start] = (len(result), original)
-    return [_short_spelling(word) for word in result], spans
-
-
-def _negation_labels(words: list[str]) -> list[str | None]:
-    return [
-        word if word in _NEGATION_PARTICLES else
-        "circumfix" if i and words[i - 1] == "ما" and len(word) >= 2 and word.endswith("ش")
-        else None
-        for i, word in enumerate(words)
-    ]
+        labels.extend(token if token in _NEGATION_PARTICLES else None
+                      for token in result[start:])
+        if len(result) - start >= 2 and result[-2] == "ما":
+            labels[-1] = None  # A generated stem is not a standalone particle.
+    return [_short_spelling(word) for word in result], spans, labels
 
 
 def _lookalike_variant(left: str, right: str) -> str | None:
@@ -207,42 +213,85 @@ def _joined_end(word: str, tokens: list[str], start: int) -> int | None:
     return None
 
 
+def _word_alignment(word: str, heard: str) -> tuple[bool, bool]:
+    # Short final heh was folded into alef by _short_spelling.
+    weak_ending = word.endswith(("ي", "ه")) or (len(word) == 3 and word.endswith("ا"))
+    drops_ending = (weak_ending and not _exact_word(word) and not _exact_word(heard)
+                    and len(heard) >= 2 and heard == word[:-1])
+    variant = _definite_ending_variant(word, heard)
+    return _word_matches(word, heard) or drops_ending or variant, variant or not drops_ending
+
+
+def _ma_stem_spelling(word: str) -> str:
+    # Levantine ASR can spell the heh pronoun with waw. The existential
+    # particle also has an unextended spelling.
+    if word == "فيه":
+        return "في"
+    return word[:-1] + "ه" if word.endswith("و") and len(word) >= 2 else word
+
+
+def _whole_word_variant(left: str, right: str) -> tuple[bool, bool]:
+    """Keep ordinary ما-initial words eligible for ordinary word review."""
+    if left[0] == right[0] and left[0] in "وف":
+        left, right = left[1:], right[1:]
+    bare_left = left[1:] if left[:1] in ("و", "ف") else left
+    bare_right = right[1:] if right[:1] in ("و", "ف") else right
+    if not (_joined_ma_stem(bare_left) or _joined_ma_stem(bare_right)):
+        return False, False
+    if not left or not right or any(_exact_word(word) for word in (left, right, bare_left, bare_right)):
+        return False, False
+    # A leading waw/fa on the other word may belong to the stem, not be
+    # a conjunction. Check the unstripped spelling as well.
+    candidates = [(bare_left, bare_right), (bare_right, bare_left)]
+    if right != bare_right:
+        candidates.append((bare_left, right))
+    if left != bare_left:
+        candidates.append((bare_right, left))
+    for joined, bare in candidates:
+        stem = _joined_ma_stem(joined)
+        if not stem or _joined_ma_stem(bare):
+            continue
+        # A clipped meem can leave the initial alef behind. As with losing
+        # all of ما (R18), this also catches ordinary words of that shape.
+        if bare == "ا" + stem:
+            return False, False
+        a, b = _short_spelling(stem), _short_spelling(bare)
+        if _word_alignment(a, b)[0] or _word_alignment(b, a)[0]:
+            return False, False
+    return _word_alignment(_short_spelling(left), _short_spelling(right))
+
+
+def _whole_word_edit_matches(left: str, right: str) -> bool:
+    # A reverse or article-folded match can settle negation without
+    # confirming coverage in the requested direction.
+    if _whole_word_variant(right, left)[0]:
+        return True
+    for article, bare in ((left, right), (right, left)):
+        if article.startswith("ال") and _joined_ma_stem(bare):
+            base = article[2:]
+            if base == bare or _whole_word_variant(bare, base)[0]:
+                return True
+    return False
+
+
 def _coverage(expected: list[str], spoken: list[str],
               expected_spans: dict[int, tuple[int, str]],
-              spoken_spans: dict[int, tuple[int, str]]) -> tuple[bool, bool, bool, bool]:
+              spoken_spans: dict[int, tuple[int, str]],
+              left_labels: list[str | None], right_labels: list[str | None]) -> tuple[bool, bool, bool, bool]:
     """Align words; report coverage, intact endings, and dropped/added negations."""
     reachable: list[dict[int, bool]] = [{} for _ in range(len(expected) + 1)]
     reachable[0][0] = True
     # Coverage may skip insertions but not deletions. Also keep a best edit
     # path that can skip either, so soft takes still get a negation check.
     edits = {(0, 0): (0, 0, 0, 0)}
-    left_labels, right_labels = _negation_labels(expected), _negation_labels(spoken)
-
-    def advance(i, j, end_i, end_j, *, cost=0, intact=True, equivalent=False,
-                joined_ma_change=0):
-        if j in reachable[i] and end_j > j:
+    def advance(i, j, end_i, end_j, *, cost=0, intact=True, equivalent=False, covers=True):
+        if covers and j in reachable[i] and end_j > j:
             reachable[end_i][end_j] = (reachable[end_i].get(end_j, False)
                                        or (reachable[i][j] and intact))
         left = Counter(filter(None, left_labels[i:end_i]))
         right = Counter(filter(None, right_labels[j:end_j]))
-        if equivalent:
-            dropped = added = 0
-        else:
-            # An exact joined spelling can hide a separate ما at the start
-            # of its stem, optionally after an attached conjunction.
-            for whole, parts, whole_labels, part_labels in (
-                (expected[i:end_i], spoken[j:end_j], left, right),
-                (spoken[j:end_j], expected[i:end_i], right, left),
-            ):
-                if len(whole) == 1 and len(parts) > 1:
-                    prefix = 1 if parts[0] in ("و", "ف") else 0
-                    if len(parts) > prefix + 1 and parts[prefix] == "ما":
-                        whole_labels["ما"] += 1
-            if joined_ma_change:
-                with_ma, bare = (left, right) if joined_ma_change < 0 else (right, left)
-                with_ma["ما"] = max(bare["ما"] + 1, with_ma["ما"])
-            dropped = sum((left - right).values())
-            added = sum((right - left).values())
+        dropped = 0 if equivalent else sum((left - right).values())
+        added = 0 if equivalent else sum((right - left).values())
         previous = edits[i, j]
         candidate = (previous[0] + cost, previous[1] + dropped + added,
                      previous[2] + dropped, previous[3] + added)
@@ -262,27 +311,30 @@ def _coverage(expected: list[str], spoken: list[str],
             if i in expected_spans and j in spoken_spans:
                 end_i, original = expected_spans[i]
                 end_j, original_heard = spoken_spans[j]
-                # Compare original words: normalization can fold the bare
-                # stem differently, and short stems may not fuzzy-match.
-                prefix = int(original[0] == original_heard[0] and original[0] in "وف")
-                left, right = original[prefix:], original_heard[prefix:]
-                if (right and left == "ما" + right) or (left and right == "ما" + left):
-                    advance(i, j, end_i, end_j, cost=1,
-                            joined_ma_change=-1 if len(left) > len(right) else 1)
-                    continue
                 lookalike = _lookalike_variant(original, original_heard)
                 if lookalike:
                     advance(i, j, end_i, end_j, cost=1, intact=lookalike == "article",
                             equivalent=True)
                     continue
-            # Short final heh was folded into alef by _short_spelling.
-            weak_ending = word.endswith(("ي", "ه")) or (len(word) == 3 and word.endswith("ا"))
-            drops_ending = (weak_ending and not _exact_word(word) and not _exact_word(heard)
-                            and len(heard) >= 2 and heard == word[:-1])
-            variant = _definite_ending_variant(word, heard)
-            if _word_matches(word, heard) or drops_ending or variant:
-                advance(i, j, i + 1, j + 1, cost=int(word != heard),
-                        intact=variant or not drops_ending)
+                matches, intact = _whole_word_variant(original, original_heard)
+                if matches:
+                    advance(i, j, end_i, end_j, cost=int(original != original_heard),
+                            intact=intact, equivalent=True)
+                elif _whole_word_edit_matches(original, original_heard):
+                    advance(i, j, end_i, end_j, cost=1, equivalent=True, covers=False)
+            matches, intact = _word_alignment(word, heard)
+            if matches:
+                advance(i, j, i + 1, j + 1, cost=int(word != heard), intact=intact)
+            if (left_labels[i] == right_labels[j] == "ما"
+                    and i + 1 < len(expected) and j + 1 < len(spoken)
+                    and left_labels[i + 1] is None and right_labels[j + 1] is None):
+                stem, heard_stem = map(_ma_stem_spelling, (expected[i + 1], spoken[j + 1]))
+                matches, intact = _word_alignment(stem, heard_stem)
+                if stem.endswith("ش") != heard_stem.endswith("ش"):
+                    matches, _ = _word_alignment(stem.removesuffix("ش"), heard_stem.removesuffix("ش"))
+                    intact = False
+                if matches:
+                    advance(i, j, i + 2, j + 2, cost=int(stem != heard_stem), intact=intact)
             # Approximate matches never span token boundaries.
             split = _joined_end(word, spoken, j)
             if split is not None and split > j + 1:
@@ -349,15 +401,15 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     words = [kind or word for word, kind in zip(words, expected_kinds)]
     spoken = [kind or word for word, kind in zip(spoken, spoken_kinds)]
 
-    words, expected_spans = _coverage_spellings(words)
-    spoken, spoken_spans = _coverage_spellings(spoken)
+    words, expected_spans, left_labels = _coverage_spellings(words)
+    spoken, spoken_spans, right_labels = _coverage_spellings(spoken)
     target = "".join(words)
     heard = "".join(spoken)
     similarity = _similarity(target, heard)
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
     covered, intact_endings, dropped, added = _coverage(
-        words, spoken, expected_spans, spoken_spans)
+        words, spoken, expected_spans, spoken_spans, left_labels, right_labels)
     if not covered or dropped:
         issues.append("missing_words")
     if similarity < 0.74 or added:
@@ -366,6 +418,10 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
                         (_definite_ending_variant(words[-1], spoken[-1]) or
                          _word_ending_confirmed(words[-1], heard)))
+    if (not ending_kind and len(words) >= 2 and len(spoken) >= 2
+            and left_labels[-2] == right_labels[-2] == "ما"
+            and left_labels[-1] is None and right_labels[-1] is None):
+        ending_confirmed |= _ma_stem_spelling(words[-1]) == _ma_stem_spelling(spoken[-1])
     if not ending_confirmed or (covered and not intact_endings):
         issues.append(ENDING_UNCONFIRMED)
     return Review(similarity, tuple(issues), dropped or added)
