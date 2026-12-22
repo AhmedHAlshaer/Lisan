@@ -30,7 +30,7 @@ class StopReason(str, Enum):
 
 ENDING_UNCONFIRMED = "ending_unconfirmed"
 SOFT_SCREENING_ISSUES = ("missing_words", "transcript_mismatch", ENDING_UNCONFIRMED)
-_NEGATION_PARTICLES = frozenset(("مش", "لا", "ما", "مفيش", "لم", "لن", "ليس", "ولا"))
+_NEGATION_PARTICLES = frozenset(("مش", "لا", "ما", "مفيش", "لم", "لن", "ليس"))
 
 
 COMPLETION_CHECKS = {StopReason.COMPLETE: "natural_eos",
@@ -77,6 +77,7 @@ def _number_words(word: str) -> list[str]:
 _EXPANDED_NUMBERS = frozenset(
     part for number in range(100) for part in _number_words(str(number)) if part != "و")
 _CONSTRUCT_NUMBERS = {word[:-1]: word for word in _NUMBER_WORDS if word.endswith("ه")}
+_CONSTRUCT_NUMBERS["تمن"] = _NUMBER_WORDS[8]
 
 
 def _exact_word(word: str) -> bool:
@@ -111,10 +112,19 @@ def _short_spelling(word: str) -> str:
     return word
 
 
+def _is_negation_circumfix(word: str) -> bool:
+    return len(word) >= 4 and word.startswith("م") and word.endswith("ش")
+
+
 def _coverage_spellings(words: list[str]) -> list[str]:
     result = []
     for i, word in enumerate(words):
         next_word = words[i + 1] if i + 1 < len(words) else ""
+        if word[:1] in ("و", "ف"):
+            rest = word[1:]
+            if rest in _NEGATION_PARTICLES or _is_negation_circumfix(rest):
+                result.append(word[0])
+                word = rest
         if (word in _CONSTRUCT_NUMBERS and re.fullmatch(r"[ء-ي]+", next_word)
                 and not _exact_word(next_word) and next_word != "و"):
             result.append(_CONSTRUCT_NUMBERS[word])
@@ -124,7 +134,7 @@ def _coverage_spellings(words: list[str]) -> list[str]:
             attached = _PREPOSITION.match(word)
             if attached and word[attached.end():].startswith("ال") and len(word) > attached.end() + 2:
                 result.extend((word[0], word[attached.end():]))
-            elif word.startswith("م") and word.endswith("ش") and len(word) >= 4:
+            elif _is_negation_circumfix(word):
                 # Preserve the negative prefix as a token in the Egyptian circumfix.
                 result.extend(("ما", word[2 if word.startswith("ما") else 1:]))
             else:
@@ -240,7 +250,7 @@ def _unexpected_repeat(expected: list[str], spoken: list[str]) -> bool:
 class Review:
     similarity: float
     issues: tuple[str, ...]
-    drops_negation: bool = False
+    changes_negation: bool = False
 
     @property
     def eligible(self) -> bool:
@@ -272,10 +282,11 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
     if _unexpected_repeat(words, spoken):
         issues.append("unexpected_repeat")
     covered, intact_endings = _coverage(words, spoken)
-    drops_negation = bool(_negations(words) - _negations(spoken))
-    if not covered or drops_negation:
+    expected_negations, spoken_negations = _negations(words), _negations(spoken)
+    changes_negation = spoken_negations != expected_negations
+    if not covered or expected_negations - spoken_negations:
         issues.append("missing_words")
-    if similarity < 0.74:
+    if similarity < 0.74 or spoken_negations - expected_negations:
         issues.append("transcript_mismatch")
     ending_kind = expected_kinds[-1]
     ending_confirmed = (ending_kind == spoken_kinds[-1] if ending_kind else
@@ -283,4 +294,4 @@ def review_take(expected: str, transcript: str | None, stop: StopReason) -> Revi
                          _word_ending_confirmed(words[-1], heard)))
     if not ending_confirmed or (covered and not intact_endings):
         issues.append(ENDING_UNCONFIRMED)
-    return Review(similarity, tuple(issues), drops_negation)
+    return Review(similarity, tuple(issues), changes_negation)

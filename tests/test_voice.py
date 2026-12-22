@@ -308,9 +308,11 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t2"])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
 
-    def run_line_attempts(self, outcomes):
+    def run_line_attempts(self, outcomes, *, expected=None):
         """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text[, provider name])."""
         review, adapted, refs = inputs()
+        if expected is not None:
+            adapted["lines"][0]["text"] = expected
         review["turns"][1]["start"] = adapted["lines"][1]["start"] = 2  # no silence to run on into
         for line in adapted["lines"][1:]:
             line["issues"] = ["uncertain"]
@@ -353,7 +355,7 @@ class VoiceStageTests(unittest.TestCase):
 
     def test_decoder_failure_on_the_alternate_returns_to_the_primary(self):
         calls, manifest = self.run_line_attempts([
-            (1.0, "كلام تاني خالص"), (StopReason.REPETITION_GUARD, None), (1.0, "كلام تاني خالص")])
+            (1.0, "كلام تاني خالص"), (StopReason.REPETITION_GUARD, None), (1.0, "بدنا نخيم")])
         self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.CLEAR_SPEECH),
                                  ("a.wav", Strategy.STABLE_DECODE)])
         self.assertIn("best_effort", manifest["takes"][0]["checks"])
@@ -416,6 +418,29 @@ class VoiceStageTests(unittest.TestCase):
         self.assertIn("best_effort", take["checks"])
         self.assertEqual(manifest["failures"], [])
 
+    def test_garbled_or_overlong_takes_are_never_kept(self):
+        for expected, heard, duration in (
+            ("بدنا نخيم هون", "كلام تاني", 1.0),
+            ("انا عايز اروح البيت النهارده بدري", "انا", 1.0),
+            ("بدنا نخيم هون", "بدنا نخيم هون", 3.0),
+        ):
+            with self.subTest(expected=expected, heard=heard, duration=duration):
+                _, manifest = self.run_line_attempts([(duration, heard)] * 3, expected=expected)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
+    def test_single_missing_word_still_keeps_a_flagged_take(self):
+        for expected, heard in (
+            ("بدنا نخيم هون", "بدنا نخيم"),
+            ("انا عايز اروح البيت", "انا عايز البيت"),
+            ("ممكن نطلع بكره الصبح", "ممكن بكره الصبح"),
+        ):
+            with self.subTest(expected=expected, heard=heard):
+                _, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                take, = manifest["takes"]
+                self.assertIn("best_effort", take["checks"])
+                self.assertIn("missing_words", take["checks"])
+
     def test_option_b_keeps_the_best_soft_take_despite_hard_failures(self):
         for outcomes in (
             [(0.8, "بدنا"), (1.0, "بدنا نخيم"), (0.9, "بدنا")],
@@ -441,12 +466,68 @@ class VoiceStageTests(unittest.TestCase):
         dropped = (1.0, "انا رايح البيت النهارده")
         with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
             _, missing = self.run_line_attempts([dropped] * 3)
-            _, kept = self.run_line_attempts([dropped, (0.8, "مش رايح"), dropped])
+            _, kept = self.run_line_attempts([dropped, (0.8, "انا مش رايح البيت"), dropped])
         self.assertEqual(missing["takes"], [])
         self.assertEqual(len(missing["failures"]), 1)
         take, = kept["takes"]
         self.assertEqual(take["duration"], 0.8)
         self.assertIn("best_effort", take["checks"])
+
+    def test_added_negation_retries_and_leaves_the_line_in_english(self):
+        for expected, heard in (
+            ("انا جاي", "انا مش جاي"),
+            ("روح هناك دلوقتي", "لا روح هناك دلوقتي"),
+            ("انا عايز اروح البيت", "انا مش عايز اروح البيت"),
+        ):
+            with self.subTest(expected=expected, heard=heard):
+                self.assertTrue(review_take(expected, heard, StopReason.COMPLETE).changes_negation)
+                calls, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[1][1], Strategy.CLEAR_SPEECH)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
+    def test_correct_negation_wins_after_an_attempt_that_adds_one(self):
+        calls, manifest = self.run_line_attempts(
+            [(1.0, "انا مش جاي"), (0.8, "انا جاي")], expected="انا جاي")
+        self.assertEqual(len(calls), 2)
+        take, = manifest["takes"]
+        self.assertEqual(take["duration"], 0.8)
+        self.assertNotIn("best_effort", take["checks"])
+        self.assertEqual(manifest["failures"], [])
+
+    def test_attached_negation_drops_leave_the_line_in_english(self):
+        for expected, heard in (
+            ("انا تعبان ومش عايز اروح", "انا تعبان وعايز اروح"),
+            ("انا تعبان ومش عايز اروح", "انا تعبان و عايز اروح"),
+            ("ولن يعود ابدا", "ويعود ابدا"),
+            ("فلا تخاف خالص", "فتخاف خالص"),
+            ("وماكانش موجود هنا", "وكان موجود هنا"),
+            ("ولم", "و"),
+            ("ولم يذهب", "و يذهب"),
+            ("وليس", "و"),
+            ("وليس هنا", "و هنا"),
+            ("وما تقلقش", "وتقلقش"),
+            ("ومفيش حد", "وفيه حد"),
+            ("هو جه ومعرفش حاجه", "هو جه وعرف حاجه"),
+            ("قالي ومحدش صدقه", "قالي وحد صدقه"),
+            ("ومكانش موجود هنا", "وكان موجود هنا"),
+            ("ومبيحبش القهوه", "وبيحب القهوه"),
+        ):
+            with self.subTest(expected=expected, heard=heard):
+                self.assertTrue(review_take(expected, heard, StopReason.COMPLETE).changes_negation)
+                calls, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(manifest["takes"], [])
+                self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
+    def test_attached_waw_before_la_is_a_clean_spelling_variant(self):
+        for expected, heard in (("ولا حاجه", "و لا حاجه"), ("و لا حاجه", "ولا حاجه")):
+            with self.subTest(expected=expected):
+                calls, manifest = self.run_line_attempts([(1.0, heard)], expected=expected)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
+                self.assertEqual(manifest["failures"], [])
 
     def test_definite_article_exempts_weak_feminine_endings(self):
         for expected, heard in (
@@ -478,7 +559,7 @@ class VoiceStageTests(unittest.TestCase):
     def test_number_construct_form_before_noun_matches(self):
         for left, right in (
             ("عندي 3 ساعات", "عندي تلات ساعات"), ("3 ساعات", "تلات ساعات"),
-            ("خد 4 كتب", "خد اربع كتب"),
+            ("خد 4 كتب", "خد اربع كتب"), ("8 ساعات", "تمن ساعات"),
         ):
             for expected, heard in ((left, right), (right, left)):
                 with self.subTest(expected=expected, heard=heard):
@@ -507,7 +588,7 @@ class VoiceStageTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 result = review_take(expected, heard, StopReason.COMPLETE)
                 self.assertIn("missing_words", result.issues)
-                self.assertTrue(result.drops_negation)
+                self.assertTrue(result.changes_negation)
 
     def test_screening_detects_lost_heh_endings(self):
         for expected, heard in (
@@ -540,7 +621,7 @@ class VoiceStageTests(unittest.TestCase):
                 self.assertEqual(manifest["takes"], [])
                 self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
 
-    def test_a_held_scripted_reaction_passes_and_an_unconfirmed_one_is_flagged(self):
+    def test_a_held_scripted_reaction_passes_but_a_cut_one_stays_in_english(self):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "آه؟"
         with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
@@ -548,8 +629,8 @@ class VoiceStageTests(unittest.TestCase):
             _, cut = self.run_line_attempts([(1.0, "آ")] * 3)
         self.assertEqual([take["turnId"] for take in kept["takes"]], ["t1"])
         self.assertEqual(kept["failures"], [])
-        self.assertIn("best_effort", cut["takes"][0]["checks"])
-        self.assertIn("ending_unconfirmed", cut["takes"][0]["checks"])
+        self.assertEqual(cut["takes"], [])
+        self.assertEqual([row["turnId"] for row in cut["failures"]], ["t1"])
 
     def test_an_extra_held_oh_is_never_kept(self):
         for heard in ("أووو بدنا نخيم هون", "أووو بدنا نخيييييييم هون"):
@@ -569,13 +650,13 @@ class VoiceStageTests(unittest.TestCase):
         self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
         self.assertEqual(manifest["failures"], [])
 
-    def test_an_unrelated_final_word_is_flagged_for_review(self):
+    def test_an_unrelated_reaction_stays_in_english(self):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "آهههه؟"
         with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
             _, manifest = self.run_line_attempts([(1.0, "ياه")] * 3)
-        self.assertIn("best_effort", manifest["takes"][0]["checks"])
-        self.assertIn("ending_unconfirmed", manifest["takes"][0]["checks"])
+        self.assertEqual(manifest["takes"], [])
+        self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
 
     def test_provider_settings_follow_the_retry_strategy(self):
         line = {"start": 0, "end": 2, "text": "ا" * 40}  # natural length exceeds the cue

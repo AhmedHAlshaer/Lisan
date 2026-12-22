@@ -14,6 +14,7 @@ from tools.take_selection import COMPLETION_CHECKS, ENDING_UNCONFIRMED, SOFT_SCR
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
 MAX_ATTEMPTS = 3
+BEST_EFFORT_SIMILARITY = 0.55
 ENDING_RETRY_ATTEMPTS = 2
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
@@ -193,7 +194,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
                                 if (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
-                                        and not result.drops_negation
+                                        and not result.changes_negation
+                                        and result.similarity >= BEST_EFFORT_SIMILARITY
                                         and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED])
                                         and (best is None or result.similarity > best[0])):
                                     best = (result.similarity, path, count / rate, stop,
