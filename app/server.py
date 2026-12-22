@@ -38,14 +38,26 @@ DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview
 DATA_DIR = Path.home() / "Library/Application Support/Language Converter"
 VOICE_TEST_DIR = DATA_DIR / "Voice Test"
 BYTE_RANGE = re.compile(r"bytes=(\d{0,20})-(\d{0,20})")
+FONT_FILES = {
+    f"/fonts/{name}": (f"fonts/{name}", "font/woff2")
+    for name in (
+        "InterVariable.woff2",
+        "InstrumentSerif-Italic.woff2",
+        "IBMPlexSansArabic-Regular.woff2",
+        "IBMPlexSansArabic-Medium.woff2",
+        "IBMPlexSansArabic-SemiBold.woff2",
+    )
+}
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/upload.js": ("upload.js", "text/javascript; charset=utf-8"),
+    "/screen-state.js": ("screen-state.js", "text/javascript; charset=utf-8"),
     "/review.js": ("review.js", "text/javascript; charset=utf-8"),
     "/dub.js": ("dub.js", "text/javascript; charset=utf-8"),
     "/dub.css": ("dub.css", "text/css; charset=utf-8"),
     "/quick.js": ("quick.js", "text/javascript; charset=utf-8"),
+    **FONT_FILES,
 }
 
 

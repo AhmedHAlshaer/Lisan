@@ -25,6 +25,16 @@ let dubRevision = null;
 let dubPoll = null;
 let videoTransfer = null;
 
+function populateManualDialects() {
+  dubDialect.replaceChildren(...window.LC.DIALECTS.map((dialect) => {
+    const label = dialect.ready ? dialect.fullName : `${dialect.fullName} (Coming next)`;
+    const option = new Option(label, dialect.id);
+    option.disabled = !dialect.ready;
+    return option;
+  }));
+  dubDialect.value = window.LC.selectedDialect().id;
+}
+
 function switchDubPreview(target, sync = true) {
   const from = dubVideo.hidden ? originalVideo : dubVideo;
   if (target === from) return;
@@ -113,6 +123,7 @@ function renderDubLines(job) {
     english.textContent = `${line.start.toFixed(2)} s · ${turn?.text ?? line.turnId}`;
     const form = document.createElement("form");
     const field = document.createElement("textarea");
+    field.className = "field ar";
     field.lang = "ar";
     field.dir = "rtl";
     field.rows = 2;
@@ -122,6 +133,7 @@ function renderDubLines(job) {
     field.value = job.draft.get(line.turnId) ?? line.text ?? "";
     const confirm = document.createElement("button");
     confirm.type = "submit";
+    confirm.className = "btn btn-sm";
     const feedback = document.createElement("p");
     feedback.className = "message";
     feedback.textContent = line.issues.map((issue) => ({
@@ -242,15 +254,22 @@ dubGenerate.addEventListener("click", () => {
   }
 });
 
-dubDialect.addEventListener("change", () => {
+function handleDialectChange() {
+  if (dubRevision === null) return;
   const job = selectedDub();
   renderDub(job);
   if (job.result && taskStages.has(job.result.stage)) pollDub(job);
   else clearTimeout(dubPoll);
+}
+
+dubDialect.addEventListener("change", handleDialectChange);
+document.addEventListener("dialect-changed", (event) => {
+  if (!event.detail?.ready) return;
+  dubDialect.value = event.detail.id;
+  handleDialectChange();
 });
 
 function refreshDubReview() {
-  // The review script owns saving and approval. Read its state after it updates its controls.
   const revision = dubUrl && currentDraft?.approved ? currentDraft.revision : null;
   if (revision !== dubRevision) {
     clearTimeout(dubPoll);
@@ -275,13 +294,13 @@ function refreshDubReview() {
 const dubReviewObserver = new MutationObserver(refreshDubReview);
 dubReviewObserver.observe(approvalStatus, { childList: true });
 dubReviewObserver.observe(approveButton, { attributes: true, attributeFilter: ["disabled"] });
+
 document.addEventListener("video-prepared", (event) => {
   clearTimeout(dubPoll);
   dubJobs.clear();
   dubRevision = null;
   dubStatus.textContent = "";
   dubLines.replaceChildren();
-  // The upload handler already set the new original source.
   switchDubPreview(originalVideo, false);
   videoTransfer?.controller.abort();
   videoTransfer = null;
@@ -290,3 +309,5 @@ document.addEventListener("video-prepared", (event) => {
   dubUrl = event.detail.dubUrl;
   refreshDubReview();
 });
+
+populateManualDialects();

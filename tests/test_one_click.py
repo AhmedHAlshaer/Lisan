@@ -230,6 +230,37 @@ class QuickDubTests(unittest.TestCase):
             quick.start("u", {"dialects": ["saudi"]})
         self.assertEqual(busy.exception.status, HTTPStatus.CONFLICT)
 
+    def test_snapshot_exposes_read_only_speakers_and_script_lines(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 0.5, "end": 2.25, "text": "Hello there."},
+            {"speakerId": "speaker-2", "start": 2.5, "end": 4.0, "text": "Welcome!"},
+        ])
+        review["revision"] = 5
+        translated = [
+            {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 0.5, "end": 2.25, "english": "Hello there.", "arabic": "أهلاً بيك."},
+            {"turnId": "turn-2", "speakerId": "speaker-2", "speaker": "Speaker 2",
+             "start": 2.5, "end": 4.0, "english": "Welcome!", "arabic": "أهلاً وسهلاً!"},
+        ]
+        jobs = FakeJobs({
+            "egyptian": [
+                {"stage": "adapting"},
+                {"stage": "voice", "script": translated},
+                dict(done("egyptian"), script=translated),
+            ]
+        })
+
+        snapshot = self.run_quick(jobs, ["egyptian"], prepare=lambda _: review)
+
+        self.assertEqual(snapshot["speakers"], review["speakers"])
+        self.assertEqual(snapshot["script"], [
+            {"turnId": "turn-1", "speakerId": "speaker-1", "speaker": "Speaker 1",
+             "start": 0.5, "end": 2.25, "english": "Hello there."},
+            {"turnId": "turn-2", "speakerId": "speaker-2", "speaker": "Speaker 2",
+             "start": 2.5, "end": 4.0, "english": "Welcome!"},
+        ])
+        self.assertEqual(snapshot["dialects"][0]["script"], translated)
+
 
 if __name__ == "__main__":
     unittest.main()

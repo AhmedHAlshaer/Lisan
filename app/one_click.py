@@ -12,7 +12,7 @@ from http import HTTPStatus
 from threading import Lock, Thread
 
 from app.dialect.manifest import DIALECTS
-from app.dub_jobs import MIN_VOICE_SECONDS, DubBusy, DubError, check_dub_timeline
+from app.dub_jobs import MIN_VOICE_SECONDS, DubBusy, DubError, check_dub_timeline, script_lines
 from app.review import ReviewError, apply_edit
 
 RUNNING_STAGES = {"adapting", "voice", "exporting"}
@@ -113,12 +113,15 @@ class DialectRun:
     kept: list = field(default_factory=list)
     # Start times of lines finished although every model dropped a character name.
     lost_names: list = field(default_factory=list)
+    script: list = field(default_factory=list)
     error: str | None = None
 
     def snapshot(self):
         result = {"dialect": self.dialect, "step": self.step, "keptOriginal": self.kept}
         if self.lost_names:
             result["lostNames"] = self.lost_names
+        if self.script:
+            result["script"] = self.script
         if self.video_url:
             result.update(videoUrl=self.video_url, downloadUrl=self.download_url)
         if self.error:
@@ -131,12 +134,18 @@ class QuickRun:
     dialects: list
     revision: int | None = None
     step: str = "listening"
+    speakers: list = field(default_factory=list)
+    script: list = field(default_factory=list)
     error: str | None = None
     running: bool = True
 
     def snapshot(self):
         result = {"step": self.step, "running": self.running,
                   "dialects": [run.snapshot() for run in self.dialects]}
+        if self.speakers:
+            result["speakers"] = self.speakers
+        if self.script:
+            result["script"] = self.script
         if self.error:
             result["error"] = self.error
         return result
@@ -203,6 +212,8 @@ class QuickDubs:
             return
         with self.lock:
             run.revision = review["revision"]
+            run.speakers = list(review.get("speakers", []))
+            run.script = script_lines(review)
         for dialect_run in run.dialects:
             with self.lock:
                 run.step = dialect_run.step = "translating"
@@ -249,6 +260,8 @@ class QuickDubs:
             dialect_run.download_url = snapshot.get("downloadUrl")
             dialect_run.kept = snapshot.get("keptOriginal", [])
             dialect_run.lost_names = snapshot.get("lostNames", [])
+            if snapshot.get("script"):
+                dialect_run.script = snapshot["script"]
             if snapshot["stage"] != "done":
                 dialect_run.step = "failed"
                 dialect_run.error = snapshot.get("error") or "This dialect could not finish."
@@ -277,6 +290,8 @@ class QuickDubs:
             snapshot = self.dub_jobs.get(upload_id, job_id)
             with self.lock:
                 dialect_run.step = STAGE_STEP.get(snapshot["stage"], dialect_run.step)
+                if snapshot.get("script"):
+                    dialect_run.script = snapshot["script"]
             if snapshot["stage"] not in RUNNING_STAGES:
                 return snapshot
             time.sleep(self.poll_seconds)

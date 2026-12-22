@@ -340,6 +340,29 @@ class LocalStages:
         return result.stdout
 
 
+def script_lines(review, adapted=None):
+    """Build read-only script rows pairing reviewed English dialogue with Arabic lines when adapted."""
+    speakers = {speaker["id"]: speaker["name"] for speaker in review.get("speakers", [])}
+    arabic_by_turn = (
+        {line["turnId"]: line.get("text") or "" for line in adapted.get("lines", [])}
+        if adapted is not None else None
+    )
+    rows = []
+    for turn in review.get("turns", []):
+        row = {
+            "turnId": turn["id"],
+            "speakerId": turn["speakerId"],
+            "speaker": speakers.get(turn["speakerId"], ""),
+            "start": turn["start"],
+            "end": turn["end"],
+            "english": turn["text"],
+        }
+        if arabic_by_turn is not None:
+            row["arabic"] = arabic_by_turn.get(turn["id"], "")
+        rows.append(row)
+    return rows
+
+
 @dataclass
 class DubJob:
     upload: Path
@@ -362,6 +385,8 @@ class DubJob:
                   "dialect": self.dialect, "reviewRevision": self.review["revision"]}
         if self.stage in {"review", "failed"} and self.adapted is not None:
             result["lines"] = self.adapted["lines"]
+        if self.adapted is not None:
+            result["script"] = script_lines(self.review, self.adapted)
         if self.video is not None:
             # A published dub stays playable while kept lines are retried; the
             # version changes only when a new MP4 replaces it.

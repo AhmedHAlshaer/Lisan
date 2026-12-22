@@ -113,6 +113,7 @@ function timingControls(turn, hasNext) {
     const label = document.createElement("label");
     label.textContent = key === "start" ? "Start (s)" : "End (s)";
     const field = document.createElement("input");
+    field.className = "field";
     field.id = turn.id + "-" + key;
     field.setAttribute("aria-label", `${key === "start" ? "Start" : "End"} in seconds ${at}`);
     field.type = "number";
@@ -226,6 +227,7 @@ function showDraft(draft, message, focusTarget) {
     ));
     speaker.id = turn.id + "-speaker";
     const text = document.createElement("textarea");
+    text.className = "field";
     text.id = turn.id + "-text";
     text.setAttribute("aria-label", "English dialogue at " + start + " seconds");
     text.rows = 2;
