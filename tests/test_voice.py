@@ -521,6 +521,52 @@ class VoiceStageTests(unittest.TestCase):
                 self.assertEqual(manifest["takes"], [])
                 self.assertEqual(manifest["failures"][0]["attempts"], 3)
 
+    def test_joined_ma_is_clean_in_both_directions(self):
+        for joined, spaced in (
+            ("مابعرف شو صار", "ما بعرف شو صار"), ("مافي حدا هون", "ما في حدا هون"),
+            ("ماعندي وقت", "ما عندي وقت"), ("ماحدا اجا", "ما حدا اجا"),
+            ("ماقدرت انام", "ما قدرت انام"), ("ماكان في حدا", "ما كان في حدا"),
+            ("مابدي اروح", "ما بدي اروح"), ("مالك يا ابني", "ما لك يا ابني"),
+            ("ماله", "ما له"), ("انت مالك", "انت ما لك"),
+            ("وماله", "وما له"), ("ماشفته", "ما شفته"),
+        ):
+            for expected, heard in ((joined, spaced), (spaced, joined)):
+                with self.subTest(expected=expected, heard=heard):
+                    calls, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(manifest["failures"], [])
+                    self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
+
+    def test_negation_lookalikes_keep_ending_review(self):
+        for left, right in (
+            ("مدهشه", "مدهش"), ("مفروشه", "مفروش"), ("منعشه", "منعش"),
+            ("مشي", "مش"), ("ومشي هناك", "ومش هناك"), ("ومعاش ابوه", "ومعاشه ابوه"),
+        ):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    _, manifest = self.run_line_attempts([(1.0, heard)] * 5, expected=expected)
+                    take, = manifest["takes"]
+                    self.assertIn("best_effort", take["checks"])
+                    self.assertIn("ending_unconfirmed", take["checks"])
+
+    def test_negation_lookalikes_with_articles_are_clean(self):
+        for left, right in (
+            ("ومشمش وتفاح", "والمشمش والتفاح"), ("متوحش", "المتوحش"),
+            ("خد معاش", "خد المعاش"), ("فمشمش", "فالمشمش"),
+        ):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    self.assertEqual(review_take(expected, heard, StopReason.COMPLETE).issues, ())
+
+    def test_real_circumfix_changes_still_leave_the_line_in_english(self):
+        for left, right in (("ومعرفش", "وعرف"), ("مكانش", "كان")):
+            for expected, heard in ((left, right), (right, left)):
+                with self.subTest(expected=expected, heard=heard):
+                    calls, manifest = self.run_line_attempts([(1.0, heard)] * 3, expected=expected)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(manifest["takes"], [])
+                    self.assertEqual(manifest["failures"][0]["attempts"], 3)
+
     def test_attached_waw_before_la_is_a_clean_spelling_variant(self):
         for expected, heard in (("ولا حاجه", "و لا حاجه"), ("و لا حاجه", "ولا حاجه")):
             with self.subTest(expected=expected):
