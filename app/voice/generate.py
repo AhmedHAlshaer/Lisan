@@ -94,13 +94,13 @@ def decoded_pcm(path):
 
 
 
-def decoded_cut_ending(path):
+def decoded_cut_ending(path, *, has_fade):
     """Inspect an already validated mono PCM16 take."""
     import numpy
 
     with wave.open(str(path), "rb") as stream:
         return has_cut_ending(numpy.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2"),
-                              stream.getframerate())
+                              stream.getframerate(), has_fade=has_fade)
 
 
 def decoded_duration(path):
@@ -203,7 +203,9 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 result = review_take(line["text"], transcribe(path), stop)
                                 last_issues = list(result.issues)
                                 if (stop is StopReason.FIXED_LENGTH_COMPLETE
-                                        and getattr(provider, "checks_cut_ending", False) and decoded_cut_ending(path)):
+                                        and getattr(provider, "checks_cut_ending", False)
+                                        and decoded_cut_ending(
+                                            path, has_fade=not getattr(provider, "converted", False))):
                                     last_issues.append(CUT_ENDING)
                                 if not fits_export_frames(count, rate, available_frames):
                                     last_issues.append("take_exceeds_cue")
