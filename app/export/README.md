@@ -34,8 +34,9 @@ the transcript missed (a line that starts late, an unlisted word, a trailing
 take keeps its source audio, crossfaded in and out. Non-speech vocal sounds such
 as grunts are part of the speech estimate and are removed with it.
 
-Each final take is matched to its speaker's median loudness to within 0.5 dB
-where the gain limits and peak headroom allow. Loudness is measured as RMS
+Each speaker's median take loudness is anchored to the original dialogue in the
+reviewed windows. Individual takes are corrected toward that anchored median
+when they differ by more than 0.5 dB, subject to the gain limits and peak headroom. Loudness is measured as RMS
 over frames within 30 dB of the take's loudest frame. Takes may be turned down
 by up to 30 dB but up by at most 12 dB, since a boost also raises noise.
 Peak headroom can further limit a boost. Loud cues can receive up to

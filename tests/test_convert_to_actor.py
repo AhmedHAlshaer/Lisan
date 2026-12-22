@@ -85,6 +85,62 @@ class ConversionTests(unittest.TestCase):
         converter.synthesize({"speakerId": "a"}, reference and self.actor, "saudi", 1, path, strategy=None)
         return first_byte(path)
 
+    def generate(self, converter, *, references=True, unavailable=False, transcribe=None):
+        from test_voice import audio, inputs
+        from app.voice.generate import generate_takes
+
+        review, adapted, refs = inputs()
+        for ref in refs:
+            audio(self.root / ref["audioPath"])
+        calls = []
+
+        def synthesize(line, reference, dialect, attempt, path, *, strategy):
+            calls.append((line["turnId"], attempt))
+            audio(path)
+            return StopReason.COMPLETE
+
+        provider = converter.provider if isinstance(converter, ConvertToActor) else converter
+        provider.synthesize = synthesize
+        manifest = generate_takes(self.root, review, "palestinian", adapted, refs if references else [],
+                                  converter, transcribe or (lambda _: "بدنا نخيم هون"),
+                                  voiced_speakers={"a", "b"}, conversion_unavailable=unavailable)
+        return calls, manifest["takes"]
+
+    def test_unavailable_conversion_does_not_resynthesize(self):
+        calls, takes = self.generate(Provider(), unavailable=True)
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
+
+    def test_generation_after_a_worker_timeout_does_not_resynthesize(self):
+        converter = self.wrap("hang", take_timeout=1)
+        def keep_length(source, target, rate):
+            pass
+        converter.write = keep_length
+        with self.assertLogs(level="WARNING"):
+            calls, takes = self.generate(converter)
+        self.assertFalse(converter.running())
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertNotIn("voice not matched", takes[0]["checks"])
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes[1:]))
+
+    def test_missing_references_do_not_resynthesize(self):
+        calls, takes = self.generate(self.wrap("ok"), references=False)
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
+
+    def test_conversion_skips_hard_rejected_plain_takes(self):
+        converter = self.wrap("ok", convert=lambda *_: None)
+        def transcribe(path):
+            return "بدنا نخيم هون هون هون" if path.name == "1-1.wav" else "بدنا نخيم هون"
+        calls, takes = self.generate(converter, transcribe=transcribe)
+        self.assertEqual(calls, [("t1", 1), ("t1", 2), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
+                         ["conversion seed: 2", "conversion seed: 0", "conversion seed: 0"])
+
     def test_each_take_becomes_the_actor_and_is_marked(self):
         converter = self.wrap("ok")
         self.assertEqual(self.take(converter, "one"), 9)

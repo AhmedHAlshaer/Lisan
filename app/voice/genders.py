@@ -6,7 +6,7 @@ import wave
 from array import array
 from pathlib import Path
 
-from .designed import speaker_genders
+from .designed import design_gender, speaker_genders
 from .local import CACHE, load_gender_classifier
 from .manifest import read_json
 
@@ -71,9 +71,20 @@ def speaker_pitches(signal, rate, turns):
     return {speaker: median(values) for speaker, values in pitches.items() if len(values) >= PITCH_MIN_FRAMES}
 
 
-def classify_speakers(source_wav, review, classify):
+def dialogue_pitches(path, review):
+    signal, rate = read_mono_pcm16(path)
+    return speaker_pitches(signal, rate, review["turns"])
+
+
+def classify_speakers(source_wav, review, classify, *, separated_dialogue=False):
     signal, rate = read_mono_pcm16(source_wav)
-    return speaker_genders(signal, rate, review["turns"], classify)
+    turns = review["turns"]
+    labels = speaker_genders(signal, rate, turns, classify)
+    if not separated_dialogue:
+        return labels
+    pitches = speaker_pitches(signal, rate, turns)
+    return {speaker: gender for speaker in labels.keys() | pitches.keys()
+            if (gender := design_gender(labels.get(speaker), pitches.get(speaker))) is not None}
 
 
 def main():
@@ -81,13 +92,14 @@ def main():
     parser.add_argument("source_wav", type=Path)
     parser.add_argument("review", type=Path)
     parser.add_argument("--cache", type=Path, default=CACHE)
+    parser.add_argument("--separated-dialogue", action="store_true", help="Enable pitch inference on a dialogue stem")
     args = parser.parse_args()
     try:
         review = read_json(args.review)
         classify = load_gender_classifier(args.cache)
         if classify is None:
             raise ValueError("Voice gender classifier unavailable.")
-        genders = classify_speakers(args.source_wav, review, classify)
+        genders = classify_speakers(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
     except Exception as error:  # an optional model init or inference failure is reported to the caller
         parser.exit(1, f"{error}\n")
     print(json.dumps(genders))

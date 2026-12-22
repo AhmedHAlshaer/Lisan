@@ -128,10 +128,13 @@ class ConvertToActor:
         return getattr(self.provider, name)  # design, use_voices and the rest stay the provider's
 
     def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
+        return self.synthesize_screened(line, reference, dialect, attempt, path, strategy=strategy)
+
+    def synthesize_screened(self, line, reference, dialect, attempt, path, *, strategy, eligible=None):
+        self.converted = False
         stop = self.provider.synthesize(line, reference, dialect, attempt, path, strategy=strategy)
         path = Path(path)
-        self.converted = False
-        if reference is not None and path.is_file():
+        if self.can_convert(reference) and path.is_file() and (eligible is None or eligible(path, stop)):
             for retry in range(CONVERSION_ATTEMPTS):
                 if not self.running():
                     break
@@ -144,6 +147,9 @@ class ConvertToActor:
     @property
     def voice_not_matched(self):
         return not self.converted
+
+    def can_convert(self, reference):
+        return reference is not None and self.running()
 
     def running(self):
         return self.worker is not None and self.worker.poll() is None

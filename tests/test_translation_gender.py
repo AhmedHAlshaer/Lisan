@@ -174,6 +174,42 @@ class GenderPipelineTest(unittest.TestCase):
                               {"turn-0"}, stages.voice_python, stages.voice_provider)
             self.assertEqual(run.call_count, 2)
 
+    def test_dialogue_pitch_decides_both_translation_and_voice_descriptions(self):
+        import numpy as np
+        from app.voice import genders
+        from app.voice.designed import voice_descriptions
+
+        dialogue = self.wav.with_name("dialogue.wav")
+        rate = 8000
+        time = np.arange(rate) / rate
+        low_voice = 0.12 * np.sin(2 * np.pi * 115 * time)
+        chord = sum(0.24 * np.sin(2 * np.pi * hz * time) for hz in (262, 330, 392))
+        high_voice = 0.2 * np.sin(2 * np.pi * 260 * time)
+        for path, low in ((self.wav, low_voice + chord), (dialogue, low_voice)):
+            with wave.open(str(path), "wb") as stream:
+                stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                stream.writeframes((32767 * np.r_[low, high_voice]).astype("<i2").tobytes())
+
+        def run(_python, stage, audio, transcript, *flags, timeout):
+            self.assertEqual(stage, "voice.genders")
+            self.assertEqual(audio, dialogue)
+            model = lambda samples, rate: {"female": 1} if samples[1] < 0.015 else {"male": 1}
+            with patch("sys.argv", [stage, str(audio), str(transcript), *flags]), \
+                    patch.object(genders, "load_gender_classifier", return_value=model), \
+                    redirect_stdout(StringIO()) as output:
+                genders.main()
+            return output.getvalue()
+
+        with patch.object(LocalStages, "run", side_effect=run), \
+                patch.object(LocalStages, "names", return_value={}), \
+                patch("app.dub_jobs.translate", side_effect=self.translate):
+            stages = self.stages()
+            self.adapt_job(stages, "egyptian")
+            decided = stages.find_genders(self.wav, self.review)
+        self.assertEqual(gender_fields(self.contexts[0]), [("male", "female"), ("female", "male")])
+        self.assertEqual({s: d.split(",")[0] for s, d in voice_descriptions(decided, self.review["turns"]).items()},
+                         {"a": "male", "b": "female"})
+
     def test_failed_classification_is_not_saved_and_a_restart_classifies_again(self):
         failure = subprocess.CalledProcessError(1, ["python"], stderr="classifier failed")
         success = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))

@@ -113,6 +113,23 @@ def transcribe_once(transcribe):
     return transcribed
 
 
+def screen_take(path, line, stop, transcribe, available_frames, matches_voice):
+    count, rate = decoded_pcm(path)
+    result = review_take(line["text"], transcribe(path), stop)
+    issues = list(result.issues)
+    if not fits_export_frames(count, rate, available_frames):
+        issues.append("take_exceeds_cue")
+    if matches_voice is not None and not matches_voice(path, line["speakerId"]):
+        issues.append("wrong_voice")
+    return count, rate, result, issues
+
+
+def is_soft(result, issues, attempt):
+    return (bool(issues) and set(issues).issubset(SOFT_SCREENING_ISSUES)
+            and not result.changes_negation and result.similarity >= BEST_EFFORT_SIMILARITY
+            and (attempt <= MAX_ATTEMPTS or issues == [ENDING_UNCONFIRMED]))
+
+
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
                    alternate_references=(), voiced_speakers=(), matches_voice=None, conversion_unavailable=False):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
@@ -179,25 +196,35 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             # Providers may use the silence before the next line.
                             args = (dict(line, end=slots[line["turnId"]]), choices[reference_index],
                                     dialect, attempts, path)
-                            stop = provider.synthesize(*args, strategy=strategy)
+                            def screen(candidate, stop):
+                                return screen_take(candidate, line, stop, transcribe, available_frames, matches_voice)
+
+                            plain_screen = None
+
+                            def eligible(candidate, stop):
+                                nonlocal plain_screen
+                                if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
+                                    return False
+                                plain_screen = screen(candidate, stop)
+                                _, _, result, issues = plain_screen
+                                return not issues or is_soft(result, issues, attempts)
+
+                            synthesize_screened = getattr(provider, "synthesize_screened", None)
+                            stop = (synthesize_screened(*args, strategy=strategy, eligible=eligible)
+                                    if synthesize_screened else provider.synthesize(*args, strategy=strategy))
                             if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
                                 last_issues = [stop.value if isinstance(stop, StopReason) else "unknown"]
                             else:
-                                count, rate = decoded_pcm(path)
-                                result = review_take(line["text"], transcribe(path), stop)
-                                last_issues = list(result.issues)
-                                if not fits_export_frames(count, rate, available_frames):
-                                    last_issues.append("take_exceeds_cue")
-                                if matches_voice is not None and not matches_voice(path, speaker):
-                                    last_issues.append("wrong_voice")
+                                unmatched = conversion_unavailable or getattr(provider, "voice_not_matched", False)
+                                can_retry_voice = (unmatched and not conversion_unavailable
+                                                   and getattr(provider, "can_convert", lambda _: False)(args[1]))
+                                count, rate, result, last_issues = (plain_screen if unmatched and plain_screen
+                                                                   else screen(path, stop))
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
-                                unmatched = conversion_unavailable or getattr(provider, "voice_not_matched", False)
-                                soft = (last_issues and set(last_issues).issubset(SOFT_SCREENING_ISSUES)
-                                        and not result.changes_negation
-                                        and result.similarity >= BEST_EFFORT_SIMILARITY
-                                        and (attempts <= MAX_ATTEMPTS or last_issues == [ENDING_UNCONFIRMED]))
-                                rank = (not unmatched, not last_issues, result.similarity)
+                                soft = is_soft(result, last_issues, attempts)
+                                rank = (not unmatched or (not can_retry_voice and not last_issues),
+                                        not last_issues, result.similarity)
                                 checks = ["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue"]
                                 if not last_issues:
                                     checks.extend(CHECKS)
@@ -206,7 +233,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     if unmatched:
                                         notes.append(VOICE_NOT_MATCHED)
                                     best = (rank, path, count / rate, provider.name, checks + notes)
-                                if unmatched:
+                                if can_retry_voice:
                                     last_issues.append(VOICE_NOT_MATCHED)
                         except TakeError as failure:
                             last_issues = [str(failure)]

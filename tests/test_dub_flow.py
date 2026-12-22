@@ -284,6 +284,14 @@ class DubFlowTest(unittest.TestCase):
             self.assertEqual(calls[4], ["turn-3"])
             self.assertEqual(validate_takes(repaired, review, dialect, job)[2]["audioPath"], "5-turn-3.wav")
 
+            checkpoint = job / "screened.json"
+            prior = json.loads(checkpoint.read_text())
+            prior["voice"]["takes"][0]["checks"].append("voice not matched")
+            checkpoint.write_text(json.dumps(prior))
+            rematched = runtime.voice(job, job / "source.wav", review, dialect, edited)
+            self.assertEqual(calls[5:], [["turn-1"]])
+            self.assertNotIn("voice not matched", rematched["takes"][0]["checks"])
+
     def test_overlap_flag_is_a_note_and_only_crossing_timings_refuse_the_dub(self):
         route = f"/media/{UPLOAD_ID}/dub"
         for intersecting in (False, True):

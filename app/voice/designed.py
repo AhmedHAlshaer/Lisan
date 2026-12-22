@@ -19,6 +19,7 @@ _STYLES = {
                ("elderly", "moderate"), ("middle-aged", "low"), ("young adult", "low"), ("middle-aged", "high"),
                ("elderly", "low"), ("elderly", "high")],
 }
+_PITCH_ORDER = ("very low", "low", "moderate", "high")
 # Every description differs, so no two speakers of one gender share one.
 VARIANTS = {gender: tuple(f"{gender}, {age}, {pitch} pitch" for age, pitch in styles)
             for gender, styles in _STYLES.items()}
@@ -96,20 +97,15 @@ def voice_descriptions(genders, turns, pitches=None):
     descriptions = {}
     for speaker in sorted(genders, key=lambda s: (-talk.get(s, 0.0), s)):
         pitch = pitches.get(speaker)
-        gender = design_gender(genders[speaker], pitch)
+        gender = genders[speaker]
         choices = unused[gender]
         if not choices:
             continue
         choice = choices[0]
         if pitch is not None:
-            suffix = f", {pitch_band(gender, pitch)} pitch"
-            matching = next((variant for variant in choices if variant.endswith(suffix)), None)
-            if matching is None:
-                # Prefer the actor's pitch even when we've used every age in that band.
-                descriptions[speaker] = next(variant for variant in VARIANTS[gender] if variant.endswith(suffix))
-                choices.remove(choices[-1])
-                continue
-            choice = matching
+            preferred = _PITCH_ORDER.index(pitch_band(gender, pitch))
+            bands = sorted(_PITCH_ORDER, key=lambda band: abs(_PITCH_ORDER.index(band) - preferred))
+            choice = next(variant for band in bands for variant in choices if variant.endswith(f", {band} pitch"))
         descriptions[speaker] = choice
         choices.remove(choice)
     return descriptions

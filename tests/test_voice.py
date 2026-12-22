@@ -321,6 +321,9 @@ class VoiceStageTests(unittest.TestCase):
         class Provider:
             name = "test"
 
+            def can_convert(self, reference):
+                return reference is not None
+
             def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
                 calls.append((reference.name, strategy))
                 result, _, *named = outcomes[attempt - 1]
@@ -377,7 +380,7 @@ class VoiceStageTests(unittest.TestCase):
 
     def test_actor_pitch_overrules_wrong_design_gender(self):
         import numpy as np
-        from app.voice.designed import voice_descriptions
+        from app.voice.designed import design_gender, voice_descriptions
         from app.voice.genders import speaker_pitches
 
         rate = 8000
@@ -385,7 +388,31 @@ class VoiceStageTests(unittest.TestCase):
         turns = [{"speakerId": "a", "start": 0, "end": 1}]
         pitches = speaker_pitches(signal, rate, turns)
         self.assertAlmostEqual(pitches["a"], 260, delta=5)
-        self.assertRegex(voice_descriptions({"a": "male"}, turns, pitches)["a"], r"^female, .*high pitch$")
+        self.assertRegex(voice_descriptions({"a": design_gender("male", pitches["a"])}, turns, pitches)["a"], r"^female, .*high pitch$")
+
+    def test_low_pitch_descriptions_use_every_variant_at_most_once(self):
+        from app.voice.designed import VARIANTS, voice_descriptions
+
+        genders = dict.fromkeys("abcdefghi", "male")
+        pitches = dict.fromkeys("abcd", 95)
+        descriptions = voice_descriptions(genders, [], pitches)
+        self.assertEqual(len(set(descriptions[s] for s in "abcd")), 4)
+        self.assertEqual(set(descriptions.values()), set(VARIANTS["male"]))
+        self.assertTrue(descriptions["d"].endswith("very low pitch"))
+
+    def test_speaker_levels_are_anchored_to_original_dialogue(self):
+        import numpy as np
+        from app.export import render
+
+        tone = np.tile([[1., 1.], [-1., -1.]], (2400, 1))
+        bed = tone * 0.25
+        original = bed + tone * 10 ** (-29.9 / 20)
+        anchor = render.dialogue_level(original, bed, [(0, len(tone) / render.RATE)])
+        takes = [({"speakerId": speaker}, tone * 10 ** (db / 20))
+                 for speaker, db in [("a", -12.1), ("a", -11.7), ("a", -12.6), ("b", -20.1)]]
+        for _, samples in render.match_speaker_levels(takes, anchor):
+            self.assertAlmostEqual(20 * np.log10(render.speech_level(samples)), -29.9,
+                                   delta=render.LOUDNESS_TOLERANCE_DB)
 
     def test_final_takes_match_speaker_median_loudness(self):
         import numpy as np

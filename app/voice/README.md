@@ -143,8 +143,9 @@ past recognition. Each converted take is therefore transcribed and screened like
 take, but judged against its own unconverted take, not a perfect transcript.
 A best-effort take can stay converted. A conversion that loses words or negations,
 introduces hard issues, or drops similarity by more than 0.05 is rejected.
-Seed-VC gets two attempts with different seeds per take. If neither works,
-generation can try a fresh take within the line's retry budget.
+Plain takes with hard screening failures skip conversion. Other takes get up to
+two Seed-VC attempts with different seeds. A failed conversion can trigger fresh
+synthesis only while the worker is running and an actor sample is available.
 
 Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
 (`--seedvc-python`), from a Seed-VC checkout in `$voice_home/seed-vc-src`
@@ -153,7 +154,8 @@ doesn't start within 10 minutes, or a conversion takes longer than 2 minutes,
 the stage stops waiting for Seed-VC. Any accepted take left unconverted when
 conversion was requested (including missing actor samples) has the
 `voice not matched` manifest check and appears under “Check this line” in the
-dub. The run summary counts these exceptions. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
+dub. The run summary counts these exceptions, and a rerun screens flagged
+lines again rather than reusing them. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
 ear over both plain designed voices and copied actors, on two Egyptian clips.
 
 ### Comparing the approaches by ear
@@ -184,11 +186,15 @@ With `--voices designed` (the default) every speaker is voiced from a clean desi
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
-chosen only when at least 65% of the vote agrees. When periodic speech frames
-yield a median F0 above 200 Hz or below 135 Hz, the design trusts that
-measurement over a conflicting label. The measured pitch also selects a low,
-moderate, or high pitch variant within the chosen gender. OmniVoice then designs
-one sample per speaker from that description, and every line is spoken from it.
+chosen only when at least 65% of the vote agrees. On separated dialogue only,
+median F0 above 200 Hz chooses female and below 135 Hz chooses male, overriding
+a conflicting vote. The inclusive 135–200 Hz band keeps the classifier label
+(or leaves it unknown if the vote was inconclusive). With no dialogue stem, the
+classifier alone decides. Translation and voice design use the same gender
+decision; pitch also helps select a distinct description within that gender.
+For standalone voice runs, pass `--separated-dialogue` only when the source WAV
+is a dialogue stem. OmniVoice designs one sample per description, reused across
+that speaker's lines.
 
 The first voice pass of a job settles its voices once in `designed-voices.json`
 (created only if absent, never replaced; a pass that loses a race uses the winner's voices) with each pass's samples in a fresh folder under `designed-voices/`; those
