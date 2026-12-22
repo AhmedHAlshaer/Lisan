@@ -51,6 +51,12 @@ retry with more conservative sampling on the primary clip. Once a line has
 overrun, later attempts keep the shorter cue target. With explicit `--references`, a retry
 uses the supplied reference.
 
+OmniVoice uses a syllable-based duration floor for short Arabic lines, even on
+cue-fit retries, unless the available room is shorter. If speech stays loud
+right before the decoder padding, screening reports `cut_ending` and retries
+with more speech time when the cue has room. Cut endings are never kept as
+best-effort takes.
+
 Each attempt screens decoded mono PCM, word coverage, unexpected
 repetition and the ending from the Arabic transcript. Chatterbox also requires a
 natural EOS without a forced stop. OmniVoice checks that its fixed-length

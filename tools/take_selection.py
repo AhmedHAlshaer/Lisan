@@ -7,6 +7,31 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 
+from app.audio.activity import active_frames, frame_length, frame_power
+
+OMNIVOICE_PADDING_SECONDS = 0.1  # The provider appends this much padding even without postprocessing.
+_END_FRAME_SECONDS = 0.02  # 20 ms measures speech energy without tracking individual pitch cycles.
+_END_WINDOW_FRAMES = 3  # Inspect 40 ms before padding plus one frame for boundary drift.
+_END_RANGE_DB = 15  # Fixture cuts retain speech near the take peak; clean endings decay below it.
+
+
+def ending_powers(samples, rate):
+    """Return frame powers ending at the nominal padding boundary and its tail slice."""
+    stop = len(samples) - frame_length(rate, OMNIVOICE_PADDING_SECONDS)
+    hop = frame_length(rate, _END_FRAME_SECONDS)
+    if stop < (_END_WINDOW_FRAMES + 1) * hop:
+        return frame_power(samples[:0], rate, _END_FRAME_SECONDS), slice(0, 0)
+    power = frame_power(samples[stop % hop:stop], rate, _END_FRAME_SECONDS)
+    return power, slice(-_END_WINDOW_FRAMES, None)
+
+
+def has_cut_ending(samples, rate):
+    power, tail = ending_powers(samples, rate)
+    active = active_frames(power, _END_RANGE_DB)
+    # An isolated loud frame may be a stop release; require sustained speech.
+    return bool((active[1:] & active[:-1])[tail].any())
+
+
 _ARABIC_VARIANTS = str.maketrans("أإآٱىؤئگة", "اااايويکه")
 _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
 _FILLERS = {

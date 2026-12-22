@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from tools.take_selection import COMPLETION_CHECKS, StopReason, normalized_words, review_take
+from tools.take_selection import COMPLETION_CHECKS, StopReason, has_cut_ending, normalized_words, review_take
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
@@ -19,7 +19,7 @@ MAX_ATTEMPTS = 3
 BEST_EFFORT_SIMILARITY = 0.55
 # A recognized omission can drop a word such as a negation and reverse the meaning.
 BEST_EFFORT_BLOCKERS = {"take_exceeds_cue", "unexpected_repeat", "unexpected_filler",
-                        "no_verified_speech", "missing_words", "ending_unconfirmed", "wrong_voice"}
+                        "no_verified_speech", "missing_words", "ending_unconfirmed", "wrong_voice", "cut_ending"}
 EXPORT_RATE = 48_000
 CHECKS = ("asr_similarity", "asr_word_coverage",
           "asr_no_unexpected_repeat", "asr_confirmed_ending")
@@ -32,6 +32,7 @@ class TakeError(Exception):
 class Strategy(Enum):
     DEFAULT = "default"
     FIT_CUE = "fit_cue"
+    EXTEND_ENDING = "extend_ending"
     CLEAR_SPEECH = "clear_speech"
     STABLE_DECODE = "stable_decode"
 
@@ -43,6 +44,8 @@ SPEECH_ISSUES = {"transcript_mismatch", "ending_unconfirmed", "missing_words",
 def retry_strategy(issues):
     if "take_exceeds_cue" in issues:
         return Strategy.FIT_CUE
+    if "cut_ending" in issues:
+        return Strategy.EXTEND_ENDING
     if set(issues) == {"wrong_voice"}:
         return Strategy.DEFAULT
     if SPEECH_ISSUES.intersection(issues):
@@ -90,6 +93,15 @@ def decoded_pcm(path):
     except (wave.Error, EOFError, OSError):
         raise TakeError("unreadable_pcm") from None
 
+
+
+def decoded_cut_ending(path):
+    """Inspect an already validated mono PCM16 take."""
+    import numpy
+
+    with wave.open(str(path), "rb") as stream:
+        return has_cut_ending(numpy.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2"),
+                              stream.getframerate())
 
 
 def decoded_duration(path):
@@ -189,6 +201,9 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 count, rate = decoded_pcm(path)
                                 result = review_take(line["text"], transcribe(path), stop)
                                 last_issues = list(result.issues)
+                                if (stop is StopReason.FIXED_LENGTH_COMPLETE
+                                        and getattr(provider, "checks_cut_ending", False) and decoded_cut_ending(path)):
+                                    last_issues.append("cut_ending")
                                 if not fits_export_frames(count, rate, available_frames):
                                     last_issues.append("take_exceeds_cue")
                                 if matches_voice is not None and not matches_voice(path, speaker):

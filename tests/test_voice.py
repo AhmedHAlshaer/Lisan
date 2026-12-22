@@ -454,7 +454,8 @@ class VoiceStageTests(unittest.TestCase):
 
     def test_a_short_line_keeps_its_natural_length_in_a_long_cue(self):
         line = {"start": 0, "end": 3.03, "text": "عندنا"}
-        self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], 0.35 + 5 / 13)
+        self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], local.natural_seconds(line["text"]))
+        self.assertLess(local.natural_seconds(line["text"]), 1.5)
 
     def test_screening_reads_digits_as_number_words(self):
         from tools.take_selection import review_take
