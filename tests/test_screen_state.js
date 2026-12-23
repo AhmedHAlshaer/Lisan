@@ -4,9 +4,11 @@ const {
   decideScreenState,
   effectiveStep,
   failedStepIndex,
+  genderUnknownSummary,
   linePresentation,
   nextLastActiveStep,
   pollErrorMessage,
+  reviewNoteText,
   stepStates,
 } = require("../app/static/screen-state.js");
 
@@ -386,3 +388,16 @@ runTest("R20: 404 poll asks to prepare the video again and stops re-polling", ()
 if (!process.exitCode) {
   console.log("screen-state tests passed");
 }
+
+runTest("gender review reason is included in visible note text", () => {
+  const reason = "gender unknown, Arabic may use masculine forms";
+  assert.equal(reviewNoteText([reason, "voice not matched"]),
+    "Check this line: gender unknown, Arabic may use masculine forms; voice not matched");
+});
+
+runTest("result summary reports the active run's unknown-gender line count", () => {
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 2 }), "2 lines with unknown gender");
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 1 }), "1 line with unknown gender");
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 0 }), "0 lines with unknown gender");
+  assert.equal(genderUnknownSummary({}), "");
+});
