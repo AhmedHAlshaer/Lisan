@@ -123,6 +123,15 @@
     };
   }
 
+  function reviewNoteText(reasons) {
+    return `Check this line: ${reasons.join("; ")}`;
+  }
+
+  function genderUnknownSummary(run) {
+    const count = run?.genderUnknownCount;
+    return Number.isInteger(count) ? `${count} ${count === 1 ? "line" : "lines"} with unknown gender` : "";
+  }
+
   const api = Object.freeze({
     STEPS,
     effectiveStep,
@@ -132,6 +141,8 @@
     stepStates,
     decideScreenState,
     linePresentation,
+    reviewNoteText,
+    genderUnknownSummary,
   });
 
   if (typeof module !== "undefined" && module.exports) {

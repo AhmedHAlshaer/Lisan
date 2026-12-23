@@ -6,7 +6,9 @@ import wave
 from array import array
 from pathlib import Path
 
-from .designed import (MIN_GENDER_SHARE, design_gender, gender_vote, speaker_gender_shares)
+from .designed import (
+    FEMALE_OVERRIDE_HZ, MALE_OVERRIDE_HZ, MIN_GENDER_SHARE, design_gender, gender_vote, speaker_gender_shares,
+)
 from .local import CACHE, load_gender_classifier
 from .manifest import read_json
 
@@ -80,17 +82,22 @@ def dialogue_pitches(path, review):
 MIN_GENDER_LEAN_SHARE = 0.55
 # Require clear pitch separation before inferring gender relative to a decided speaker.
 RELATIVE_GENDER_PITCH_RATIO = 1.5
+UNDECIDED_PITCH_MIDPOINT_HZ = (MALE_OVERRIDE_HZ + FEMALE_OVERRIDE_HZ) / 2
 
 
 def relative_pitch_genders(pitches, decided):
     """Suggest labels from decisive anchors only, never from other inferred speakers."""
     anchors = {gender: [pitches[s] for s in decided if decided[s] == gender and s in pitches]
                for gender in ("male", "female")}
-    high = min(anchors["male"], default=float("inf")) * RELATIVE_GENDER_PITCH_RATIO
-    low = max(anchors["female"], default=0) / RELATIVE_GENDER_PITCH_RATIO
+    high = max(anchors["male"], default=float("inf")) * RELATIVE_GENDER_PITCH_RATIO
+    low = min(anchors["female"], default=0) / RELATIVE_GENDER_PITCH_RATIO
     for speaker, pitch in pitches.items():
-        if speaker not in decided and (pitch >= high) != (pitch <= low):
-            yield speaker, "female" if pitch >= high else "male"
+        if speaker in decided:
+            continue
+        if pitch > UNDECIDED_PITCH_MIDPOINT_HZ and pitch >= high:
+            yield speaker, "female"
+        elif pitch < UNDECIDED_PITCH_MIDPOINT_HZ and pitch <= low:
+            yield speaker, "male"
 
 
 def classify_speakers(source_wav, review, classify, *, separated_dialogue=False):

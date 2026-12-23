@@ -29,7 +29,7 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 3  # Relative pitch can resolve previously unknown speakers.
+GENDER_CACHE_VERSION = 4  # Relative pitch must satisfy every opposite-gender anchor and the midpoint.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.

@@ -85,13 +85,6 @@ def gender_vote(shares, minimum):
     return None
 
 
-def speaker_genders(signal, rate, turns, classify):
-    """Return only decisive labels; leave other speakers to their copied actor voice."""
-    shares = speaker_gender_shares(signal, rate, turns, classify)
-    return {speaker: label for speaker, scores in shares.items()
-            if (label := gender_vote(scores, MIN_GENDER_SHARE)) is not None}
-
-
 def voice_descriptions(genders, turns, pitches=None):
     """Give each speaker a distinct description; whoever talks most gets their gender's first.
 

@@ -3,6 +3,8 @@ const {
   STEPS,
   decideScreenState,
   linePresentation,
+  reviewNoteText,
+  genderUnknownSummary,
   nextLastActiveStep,
   pollErrorMessage,
   stepStates,
@@ -484,8 +486,7 @@ function renderResultScript(script, speakers, needsReview = []) {
     button.append(top, makeEnglish(line.english), makeLineArabic(line));
     if (flagged.has(line.turnId)) {
       const note = document.createElement("small");
-      note.textContent = "Check this line";
-      note.title = flagged.get(line.turnId).join("; ");
+      note.textContent = reviewNoteText(flagged.get(line.turnId));
       button.append(note);
     }
     button.addEventListener("click", () => seekTo(line.start));
@@ -629,6 +630,8 @@ function renderResultDetails(snapshot, screenState) {
   const metaParts = [stripExtension(clipName)];
   if (duration > 0) metaParts.push(window.LC.formatSeconds(duration));
   if (voiceCount > 0) metaParts.push(`${voiceCount} ${voiceCount === 1 ? "voice" : "voices"}`);
+  const unknownGender = genderUnknownSummary(run);
+  if (unknownGender) metaParts.push(unknownGender);
   metaParts.push("made on this Mac");
   resultMeta.textContent = metaParts.join(" · ");
 
