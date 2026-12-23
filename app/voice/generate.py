@@ -9,7 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from tools.take_selection import COMPLETION_CHECKS, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES, StopReason, normalized_words, review_take
+from tools.take_selection import (
+    COMPLETION_CHECKS, CUT_ENDING, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES,
+    StopReason, has_cut_ending, normalized_words, review_take,
+)
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
@@ -30,6 +33,7 @@ class TakeError(Exception):
 class Strategy(Enum):
     DEFAULT = "default"
     FIT_CUE = "fit_cue"
+    EXTEND_ENDING = "extend_ending"
     CLEAR_SPEECH = "clear_speech"
     STABLE_DECODE = "stable_decode"
 
@@ -41,6 +45,8 @@ SPEECH_ISSUES = {"transcript_mismatch", ENDING_UNCONFIRMED, "missing_words",
 def retry_strategy(issues):
     if "take_exceeds_cue" in issues:
         return Strategy.FIT_CUE
+    if CUT_ENDING in issues:
+        return Strategy.EXTEND_ENDING
     if set(issues) == {"wrong_voice"}:
         return Strategy.DEFAULT
     if SPEECH_ISSUES.intersection(issues):
@@ -88,6 +94,14 @@ def decoded_pcm(path):
     except (wave.Error, EOFError, OSError):
         raise TakeError("unreadable_pcm") from None
 
+
+def decoded_cut_ending(path, *, has_fade):
+    """Inspect an already validated mono PCM16 take."""
+    import numpy
+
+    with wave.open(str(path), "rb") as stream:
+        return has_cut_ending(numpy.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2"),
+                              stream.getframerate(), has_fade=has_fade)
 
 
 def decoded_duration(path):
@@ -196,8 +210,15 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             # Providers may use the silence before the next line.
                             args = (dict(line, end=slots[line["turnId"]]), choices[reference_index],
                                     dialect, attempts, path)
-                            def screen(candidate, stop):
-                                return screen_take(candidate, line, stop, transcribe, available_frames, matches_voice)
+
+                            def screen(candidate, stop, *, has_fade):
+                                count, rate, result, issues = screen_take(
+                                    candidate, line, stop, transcribe, available_frames, matches_voice)
+                                if (stop is StopReason.FIXED_LENGTH_COMPLETE
+                                        and getattr(provider, "checks_cut_ending", False)
+                                        and decoded_cut_ending(candidate, has_fade=has_fade)):
+                                    issues.append(CUT_ENDING)
+                                return count, rate, result, issues
 
                             plain_screen = None
 
@@ -205,7 +226,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 nonlocal plain_screen
                                 if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
                                     return False
-                                plain_screen = screen(candidate, stop)
+                                plain_screen = screen(candidate, stop, has_fade=True)
                                 _, _, result, issues = plain_screen
                                 return not issues or is_soft(result, issues, attempts)
 
@@ -218,8 +239,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 unmatched = conversion_unavailable or getattr(provider, "voice_not_matched", False)
                                 can_retry_voice = (unmatched and not conversion_unavailable
                                                    and getattr(provider, "can_convert", lambda _: False)(args[1]))
-                                count, rate, result, last_issues = (plain_screen if unmatched and plain_screen
-                                                                   else screen(path, stop))
+                                # Only a successfully converted take loses the provider's fade.
+                                has_fade = unmatched or not synthesize_screened
+                                count, rate, result, last_issues = (
+                                    plain_screen if unmatched and plain_screen is not None
+                                    else screen(path, stop, has_fade=has_fade)
+                                )
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
                                 soft = is_soft(result, last_issues, attempts)
