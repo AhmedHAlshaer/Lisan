@@ -29,14 +29,15 @@ class TimingReviewTests(unittest.TestCase):
         self.assertFalse(budget.allows_tts())
 
     def improve(self, *, length=2, english_end=1.96, text="مرحبا بكم",
-                checks=("fixed_length_decode",), original_length=None, quota=1):
+                checks=("fixed_length_decode_complete",), original_length=None, quota=1, designed_without_conversion=()):
         audio = tone(length)
         english = [(0.1, english_end)]
         before = measure.compare_runs(english, measure.detect_runs(audio))
         original = measure.compare_runs(english, measure.detect_runs(tone(original_length or length)))
         provider = Provider(audio)
         line = dict(text=text, start=0, end=4, speakerId="s")
-        voice = retake.Voice(provider, lambda _: text, None, "egyptian", {"t": (line, None)})
+        voice = retake.Voice(provider, lambda _: text, None, "egyptian", {"t": (line, None)},
+                             designed_without_conversion=designed_without_conversion)
         def stretch(samples, speed, path, **_):
             fit.write_take(path, tone(length / speed, lead=.1 / speed))
         with tempfile.TemporaryDirectory() as tmp, patch.object(retake, "stretch", side_effect=stretch) as edit:
@@ -67,13 +68,23 @@ class TimingReviewTests(unittest.TestCase):
         _, calls, _ = self.improve(length=1.83, english_end=1.55, text="ب" * 31, quota=4)
         self.assertEqual(calls, [])
 
+    def test_no_paid_attempt_for_designed_speaker_without_conversion(self):
+        _, calls, _ = self.improve(english_end=1.7, quota=4, designed_without_conversion={"s"})
+        self.assertEqual(calls, [])
+
+    def test_small_cost_in_sync_placement_is_accepted(self):
+        original = tone(1, lead=.23)
+        _, after, rungs = fit.fit_take(original, [(0.1, 1.1)], 144000, 0, 3)
+        self.assertTrue(after["inSync"])
+        self.assertEqual(rungs, ["timing_placed"])
+
     def test_provider_crash_does_not_drop_other_lines_or_free_edits(self):
         def line(i):
             return fit.TimedLine(dict(turnId=str(i), audioPath="a.wav", start=i * 4, duration=1),
                                  {}, {"cost": 3-i}, ["timing_placed"], (192000, 0, 4))
         lines = [line(0), line(1)]
         budget = retake.Budget(4, 20, lambda: 0)
-        with patch.object(fit, "read_take"), patch.object(retake, "improve", side_effect=[
+        with patch.object(fit, "read_take"), patch.object(fit, "job_file"), patch.object(retake, "improve", side_effect=[
                 RuntimeError("provider"), (tone(1), {"inSync": True}, ["timing_retake"], [])]), \
                 patch.object(fit, "publish") as publish:
             fit.spend_budget(".", lines, Path("."), None, budget)
