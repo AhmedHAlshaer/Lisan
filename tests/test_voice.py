@@ -308,7 +308,7 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t2"])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1", "t3"])
 
-    def run_line_attempts(self, outcomes, *, expected=None):
+    def run_line_attempts(self, outcomes, *, expected=None, retake_inputs=None):
         """Run t1 alone; each outcome is (seconds of audio or a StopReason, heard text[, provider name])."""
         review, adapted, refs = inputs()
         if expected is not None:
@@ -345,7 +345,8 @@ class VoiceStageTests(unittest.TestCase):
             alternate = [{"speakerId": "a", "start": 5, "end": 6, "audioPath": "a-alt.wav"}]
             # Screening hears the text of the attempt that wrote this file.
             manifest = generate_takes(root, review, "palestinian", adapted, refs, Provider(),
-                                      lambda path: outcomes[len(calls) - 1][1], alternate_references=alternate)
+                                      lambda path: outcomes[len(calls) - 1][1], alternate_references=alternate,
+                                      retake_inputs=retake_inputs)
         return calls, manifest
 
     def test_overrun_keeps_fitting_the_cue_after_a_token_limit(self):
@@ -372,6 +373,19 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.CLEAR_SPEECH),
                                  ("a.wav", Strategy.CLEAR_SPEECH)])
         self.assertEqual(len(manifest["takes"]), 1)
+
+    def test_retake_inputs_use_the_reference_of_the_kept_attempt(self):
+        error = TakeError("unconfirmed_reference_speech")
+        for heard, soft in [("بدنا نخيم هون", False), ("بدنا نخيم", True)]:
+            with self.subTest(soft=soft):
+                retake_inputs = {}
+                outcomes = [(error, None), (1.0, heard), (StopReason.REPETITION_GUARD, None)]
+                _, manifest = self.run_line_attempts(outcomes, retake_inputs=retake_inputs)
+                self.assertEqual("best_effort" in manifest["takes"][0]["checks"], soft)
+                line, reference = retake_inputs["t1"]
+                self.assertEqual(reference.name, "a-alt.wav")
+                self.assertEqual(line["text"], "بدنا نخيّم هون.")
+                self.assertEqual(line["end"], 2)
 
     def test_unmatched_take_gets_fresh_attempts_then_review_flag(self):
         calls, manifest = self.run_line_attempts([(1.0, "بدنا نخيم هون", "unmatched")] * 3)

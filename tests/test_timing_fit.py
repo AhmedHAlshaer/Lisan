@@ -47,7 +47,7 @@ class TimingFitTests(unittest.TestCase):
         self.assertEqual(checks, [])
 
     def test_no_stem_abstains_without_reading_audio(self):
-        fitted, before, after, checks = fit.fit_line({}, [], None, None, None, ())
+        fitted, before, after, checks, _ = fit.measured_line({}, [], None, None, None, ())
         self.assertIsNone(fitted)
         self.assertEqual(before, {"abstain": measure.NO_STEM})
         self.assertEqual(before, after)
@@ -71,7 +71,8 @@ class TimingFitTests(unittest.TestCase):
         before = measure.compare_runs(english, arabic)
         edited = fit.moved_pauses(audio, english, arabic, before, lambda _: True, 0)
         self.assertEqual(len(edited) - len(audio.samples), 400)
-        self.assertTrue(np.all(edited[330:1030] != 0))
+        self.assertGreater(np.count_nonzero(edited[330:1030]), 650)
+        self.assertLessEqual(np.max(np.abs(edited[330:1030])), 2)
         self.assertEqual(edited[-300:].tobytes(), (-speech).tobytes())
         self.assertIs(fit.moved_pauses(audio, english, arabic, before, lambda _: False, 0), audio.samples)
 

@@ -3,13 +3,14 @@
 import argparse
 import logging
 import os
+import signal
 import tempfile
 import wave
 from pathlib import Path
 from time import perf_counter
 
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
-from app.timing.policy import DISABLE_ENV, SIDECAR_NAME
+from app.timing.policy import DISABLE_ENV, EXTRA_WALL_FRACTION, SIDECAR_NAME, STAGE_MARGIN_SECONDS
 
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        validate_genders, voice_descriptions, voices_decided)
@@ -36,6 +37,7 @@ def make_parser():
     references.add_argument("--source-wav", type=Path, help="Extract references from this source PCM16 WAV")
     parser.add_argument("--separated-dialogue", action="store_true", help="The source WAV is a separated dialogue stem")
     parser.add_argument("--speaker-genders", type=Path, help="Saved JSON speaker genders ({} means unknown)")
+    parser.add_argument("--stage-timeout", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--no-timing-fit", action="store_true", help="Leave screened takes unchanged")
     parser.add_argument("--provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
     parser.add_argument("--output", default="voice.json", help="manifest path relative to the job directory")
@@ -61,6 +63,8 @@ def make_parser():
 
 def main():
     stage_started = perf_counter()
+    logging.basicConfig()
+    logging.getLogger("app.timing").setLevel(logging.INFO)
     parser = make_parser()
     args = parser.parse_args()
     try:
@@ -132,15 +136,32 @@ def main():
         enabled = not timing_disabled(args)
         retake_inputs = {} if enabled else None
         try:
+            generation_started = perf_counter()
             manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                       transcribe, alternate_references=alternates,
                                       voiced_speakers=set(voices), matches_voice=matches_voice,
                                       conversion_unavailable=args.convert_to_actor and converter is None,
                                       retake_inputs=retake_inputs)
+            screened_at = perf_counter()
+            first_pass = screened_at - stage_started
             if manifest["takes"] and enabled:
-                manifest = fit_screened_takes(args.job_dir, review, manifest, provider=provider,
-                                              transcribe=transcribe, matches_voice=matches_voice,
-                                              inputs=retake_inputs, first_pass=perf_counter() - stage_started)
+                managed = args.stage_timeout is not None
+                if managed:
+                    # The parent can recover this even if inference never returns to Python.
+                    write_manifest(output.with_name("screened.json"), manifest, review,
+                                   args.dialect, adapted, args.job_dir)
+                elapsed = perf_counter() - stage_started
+                allowance = fit_allowance(first_pass, args.stage_timeout, elapsed)
+                if allowance > 0:
+                    screened_lines = len(manifest["takes"]) + len(manifest["failures"])
+                    manifest = fit_screened_takes(
+                        args.job_dir, review, manifest, provider=provider, transcribe=transcribe,
+                        matches_voice=matches_voice, inputs=retake_inputs, first_pass=first_pass,
+                        deadline=stage_started + elapsed + allowance, hard_stop=managed,
+                        folder=args.job_dir / ("timing-" + output.parent.name) if managed else None,
+                        sidecar_path=output.with_name(SIDECAR_NAME) if managed else None,
+                        designed_without_conversion=frozenset(voices) if converter is None else frozenset(),
+                        initial_take_seconds=(screened_at - generation_started) / screened_lines)
         finally:
             if converter is not None:
                 converter.close()
@@ -156,17 +177,51 @@ def timing_disabled(args):
     return args.no_timing_fit or os.environ.get(DISABLE_ENV) == "1"
 
 
+def fit_allowance(first_pass, stage_timeout, elapsed):
+    limit = EXTRA_WALL_FRACTION * first_pass
+    if stage_timeout is not None:
+        limit = min(limit, stage_timeout - elapsed - STAGE_MARGIN_SECONDS)
+    return max(0, limit)
+
+
+class FitDeadline(BaseException):
+    """Bypass provider and per-line exception handlers."""
+
+    def __init__(self):
+        super().__init__("deadline reached")
+
+
+def interrupt_fit(_signal, _frame):
+    raise FitDeadline()
+
+
 def fit_screened_takes(job, review, manifest, *, provider=None, transcribe=None, matches_voice=None,
-                       inputs=None, first_pass=0):
+                       inputs=None, first_pass=0, deadline=None, hard_stop=False, folder=None,
+                       sidecar_path=None, designed_without_conversion=frozenset(), initial_take_seconds=0):
+    previous = None
     try:
+        if deadline is not None:
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                return manifest
+            # In the managed process, the kernel stops even a native model call that
+            # never yields to a Python signal handler. dub_jobs reads the checkpoint.
+            previous = signal.signal(signal.SIGALRM, signal.SIG_DFL if hard_stop else interrupt_fit)
+            signal.setitimer(signal.ITIMER_REAL, max(1e-6, deadline - perf_counter()))
         from app.timing.fit import fit_timing
         from app.timing.retake import Voice
 
-        voice = Voice(provider, transcribe, matches_voice, manifest["dialect"], inputs) if inputs else None
-        return fit_timing(job, review, manifest, voice=voice, first_pass=first_pass)
-    except Exception as error:  # an optional fit must not stop the dub
+        voice = (Voice(provider, transcribe, matches_voice, manifest["dialect"], inputs,
+                       designed_without_conversion) if inputs else None)
+        return fit_timing(job, review, manifest, voice=voice, first_pass=first_pass, deadline=deadline,
+                          folder=folder, sidecar_path=sidecar_path, initial_take_seconds=initial_take_seconds)
+    except (FitDeadline, Exception) as error:  # an optional fit must not stop the dub
         logging.warning("Timing fit unavailable (%s); keeping screened takes.", error)
         return manifest
+    finally:
+        if previous is not None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def saved_genders(path, review):

@@ -8,7 +8,7 @@ import numpy as np
 
 from app.timing import fit, measure
 from app.timing import retake
-from app.voice.generate import StopReason, Strategy
+from app.voice.generate import StopReason, Strategy, fits_export_frames
 
 
 def tone(length, lead=0.1, rate=8000):
@@ -64,7 +64,13 @@ class TimingRetakeTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 result, calls, _ = self.run_retake(candidate, **kwargs)
                 self.assertIsNone(result)
-                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(calls), 0 if "words" in kwargs else 2)
+
+    def test_small_cost_paid_attempt_allowed_when_target_can_sync(self):
+        result, calls, _ = self.run_retake(tone(1.56), original=tone(1.69))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result[2], ["timing_retake"])
+        self.assertTrue(result[1]["inSync"])
 
     def test_pilot_three_refuses_pause_regression(self):
         rate = 8000
@@ -97,7 +103,7 @@ class TimingRetakeTests(unittest.TestCase):
             return np.argmax(abs(np.fft.rfft(audio.samples))) * audio.rate / len(audio.samples)
         self.assertAlmostEqual(f0(original), f0(changed), delta=1)
         self.assertAlmostEqual(len(changed.samples) / 8000, 3 / 1.08, delta=.04)
-        self.assertTrue(retake.fits_export_frames(len(changed.samples), changed.rate, 134400))
+        self.assertTrue(fits_export_frames(len(changed.samples), changed.rate, 134400))
 
     def test_worst_cost_first_and_unresolved_when_quota_spent(self):
         english = [(0.1, 1.6)]
@@ -154,8 +160,8 @@ class TimingRetakeTests(unittest.TestCase):
         audio = tone(3)
         english = [(0.1, 2.86)]
         before = measure.compare_runs(english, measure.detect_runs(audio))
-        # CPS floor makes a faster synthesis request ineligible.
-        text = "مرحبا " * 10
+        # One line gives no paid synthesis quota; the stretch still fits the CPS cap.
+        text = ("مرحبا " * 8).strip()
         line = dict(text=text, speakerId="s", start=0, end=4)
         for transcript in (text, "مرحبا"):
             heard = []

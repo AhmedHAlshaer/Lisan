@@ -18,10 +18,13 @@ from app.voice.generate import MIN_DECODED_SECONDS, TakeError, cue_frames, decod
 from . import measure, policy
 from .report import STEM_NAME, read_audio
 
+logger = logging.getLogger(__name__)
+
 
 def accepts(before, after):
     """A cost win cannot trade away any previously satisfied constraint."""
-    if not reaches(before["cost"] - after["cost"], policy.MIN_COST_DROP_SECONDS):
+    if not (after["inSync"] and not before["inSync"]) and not reaches(
+            before["cost"] - after["cost"], policy.MIN_COST_DROP_SECONDS):
         return False
     if before["pausesMatched"] and not after["pausesMatched"]:
         return False
@@ -39,7 +42,7 @@ def splice(samples, start, delta, room=None):
 
     if delta < 0:
         return np.concatenate((samples[:start], samples[start - delta:]))
-    return np.concatenate((samples[:start], np.resize(room, delta) if room is not None else np.zeros(delta, dtype=samples.dtype), samples[start:]))
+    return np.concatenate((samples[:start], room if room is not None else np.zeros(delta, dtype=samples.dtype), samples[start:]))
 
 
 def placed(audio, english, arabic, before, valid, left):
@@ -99,8 +102,29 @@ def pause_splice(samples, begin, end, delta, hop):
     cut = int(candidates[energy.argmin()])
     if delta < 0:
         return cut, None
-    room = samples[cut:min(end, cut + hop)]
-    return cut, np.concatenate((room, room[::-1]))
+    return cut, room_tone(samples[begin + hop:end - hop], delta, hop)
+
+
+def room_tone(gap, length, hop):
+    """Use a long excerpt; crossfade varied offsets if the gap is too short."""
+    import numpy as np
+
+    if len(gap) >= length:
+        offset = (len(gap) - length) // 2
+        return gap[offset:offset + length]
+    if len(gap) < 4:
+        return np.zeros(length, dtype=gap.dtype)
+    rng = np.random.default_rng(0)  # reproducible offline and during dubbing
+    chunk = len(gap) * 3 // 4
+    overlap = min(hop, chunk // 2)
+    fade = np.linspace(0, 1, overlap + 2)[1:-1]
+    output = gap[:chunk].copy()
+    while len(output) < length:
+        offset = rng.integers(0, len(gap) - chunk + 1)
+        excerpt = gap[offset:offset + chunk]
+        output[-overlap:] = np.rint(output[-overlap:] * (1 - fade) + excerpt[:overlap] * fade)
+        output = np.concatenate((output, excerpt[overlap:]))
+    return output[:length]
 
 
 def moved_pauses(audio, english, arabic, before, valid, left):
@@ -157,11 +181,6 @@ def write_take(path, audio):
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, audio.rate, 0, "NONE", "not compressed"))
         stream.writeframes(audio.samples.astype("<i2", copy=False).tobytes())
-
-
-def fit_line(turn, turns, audio, stem, noise_floor, bounds):
-    fitted, before, after, checks, _ = measured_line(turn, turns, audio, stem, noise_floor, bounds)
-    return fitted, before, after, checks
 
 
 def measured_line(turn, turns, audio, stem, noise_floor, bounds):
@@ -241,23 +260,34 @@ def spend_budget(job, lines, folder, voice, budget):
     for index, line in ranked:
         if not line.after.get("cost") or budget.remaining() <= 0:
             break
-        take = line.take
-        audio = read_take(job_file(job, take["audioPath"]))
-        # Initial bounds are conservative; a prior take may now occupy more of its slot.
-        available, left, right = line.bounds
-        if index:
-            previous = lines[index - 1].take
-            left = max(left, previous["start"] + previous["duration"]
-                       + policy.NEIGHBOUR_GAP_SECONDS - take["start"])
-        result = improve(voice, budget, take, audio, line.after, line.english,
-                         (available, left, right), folder, original=line.before)
-        if result is not None:
-            audio, line.after, rungs, checks = result
-            line.rungs.extend(rungs)
-            publish(line, audio, folder / f"paid-{index + 1}.wav", checks)
+        try:
+            take = line.take
+            audio = read_take(job_file(job, take["audioPath"]))
+            # Initial bounds are conservative; a prior take may now occupy more of its slot.
+            available, left, right = line.bounds
+            if index:
+                previous = lines[index - 1].take
+                left = max(left, previous["start"] + previous["duration"]
+                           + policy.NEIGHBOUR_GAP_SECONDS - take["start"])
+            result = improve(voice, budget, take, audio, line.after, line.english,
+                             (available, left, right), folder, original=line.before)
+            if result is not None:
+                audio, after, rungs, checks = result
+                updated = TimedLine(line.take, line.before, after, [*line.rungs, *rungs],
+                                    line.bounds, line.english)
+                path = folder / f"paid-{index + 1}.wav"
+                try:
+                    publish(updated, audio, path, checks)
+                except Exception:
+                    path.unlink(missing_ok=True)
+                    raise
+                line.take, line.after, line.rungs = updated.take, updated.after, updated.rungs
+        except Exception as error:  # optional model work must not discard other lines
+            logger.warning("Timing fit skipped %s (%s)", line.take["turnId"], error)
 
 
-def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clock=perf_counter):
+def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clock=perf_counter,
+               deadline=None, folder=None, sidecar_path=None, initial_take_seconds=0):
     """Fit screened takes, optionally using the resident voice runtime."""
     started = clock()
     job = Path(job).resolve()
@@ -268,34 +298,42 @@ def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clo
         target.mkdir(parents=True, exist_ok=False)
         if (job / "screened.json").is_file():
             shutil.copyfile(job / "screened.json", target / "screened.json")
-    folder = Path(tempfile.mkdtemp(prefix="timing-", dir=target))
-    positions = {turn["id"]: index for index, turn in enumerate(review["turns"])}
-    originals = sorted(manifest["takes"], key=lambda take: positions[take["turnId"]])
-    lines = list(timed_lines(job, review, originals, stem, folder))
-    budget_data = {}
-    if voice is not None and out is None:
-        from .retake import Budget
-        budget = Budget(len(originals), first_pass, clock, started)
-        spend_budget(job, lines, folder, voice, budget)
-        budget_data = dict(extraTtsCalls=budget.tts_calls, attempts=budget.attempts,
-                           budget=dict(maxTtsCalls=budget.tts_limit, maxExtraSeconds=budget.seconds_limit,
-                                       firstPassSeconds=first_pass))
-    if out is not None:
-        for line in lines:
-            if not line.rungs:
-                path = target / line.take["audioPath"]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(job_file(job, line.take["audioPath"]), path)
-    if not any(line.rungs for line in lines):
-        folder.rmdir()
-    elapsed = clock() - started
-    sidecar = {key: manifest[key] for key in ("sourceId", "reviewRevision", "dialect")}
-    details = dict(sidecar, version=1, lines=[line.row() for line in lines],
-                   extraSeconds=elapsed, extraTtsCalls=0, attempts=[])
-    details.update(budget_data)
-    write_json(target / policy.SIDECAR_NAME, details)
-    logging.info("Timing fit: %.3f extra seconds, %s", elapsed, json.dumps(budget_data))
-    return dict(manifest, takes=[line.take for line in lines])
+    if folder is None:
+        folder = Path(tempfile.mkdtemp(prefix="timing-", dir=target))
+    else:
+        folder.mkdir()
+    try:
+        positions = {turn["id"]: index for index, turn in enumerate(review["turns"])}
+        originals = sorted(manifest["takes"], key=lambda take: positions[take["turnId"]])
+        lines = list(timed_lines(job, review, originals, stem, folder))
+        budget_data = {}
+        if voice is not None and out is None:
+            from .retake import Budget
+            budget = Budget(len(originals), first_pass, clock, started, deadline=deadline,
+                            initial_take_seconds=initial_take_seconds)
+            spend_budget(job, lines, folder, voice, budget)
+            budget_data = dict(extraTtsCalls=budget.tts_calls, attempts=budget.attempts,
+                               budget=dict(maxTtsCalls=budget.tts_limit, maxExtraSeconds=budget.seconds_limit,
+                                           firstPassSeconds=first_pass))
+        if out is not None:
+            for line in lines:
+                if not line.rungs:
+                    path = target / line.take["audioPath"]
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(job_file(job, line.take["audioPath"]), path)
+        if not any(line.rungs for line in lines):
+            folder.rmdir()
+        elapsed = clock() - started
+        sidecar = {key: manifest[key] for key in ("sourceId", "reviewRevision", "dialect")}
+        details = dict(sidecar, version=1, lines=[line.row() for line in lines],
+                       extraSeconds=elapsed, extraTtsCalls=0, attempts=[])
+        details.update(budget_data)
+        write_json(sidecar_path or target / policy.SIDECAR_NAME, details)
+        logger.info("Timing fit: %.3f extra seconds, %s", elapsed, json.dumps(budget_data))
+        return dict(manifest, takes=[line.take for line in lines])
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def write_json(path, value):

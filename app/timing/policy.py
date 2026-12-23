@@ -42,6 +42,7 @@ MAX_STRETCH_FACTOR = 1.08  # preserve natural delivery
 MAX_SPEEDUP = 1.30  # bound combined acceleration against the original
 EXTRA_TAKES_PER_LINE = 0.75  # bound additional synthesis across the dub
 EXTRA_WALL_FRACTION = 0.50  # limit fitting overhead relative to the first pass
+STAGE_MARGIN_SECONDS = 45  # reserve worker shutdown and manifest publication
 TARGET_SPEECH_KEY = "targetSpeechSeconds"  # optional measured target carried on provider input
 RUNG_ORDER = ["timing_placed", "timing_pauses", "timing_retake", "timing_stretch"]  # cheapest fixes first
 SIDECAR_NAME = "timing.json"  # diagnostic artifact, independent of export

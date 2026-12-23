@@ -1,5 +1,6 @@
 """Regressions for the timing fit review; no installed voice models needed."""
 
+import logging
 import sys
 import tempfile
 import unittest
@@ -27,6 +28,8 @@ class TimingReviewTests(unittest.TestCase):
             now[0] = 15
         self.assertIn("15.000 seconds", logs.output[0])
         self.assertFalse(budget.allows_tts())
+        cold = retake.Budget(8, 40, lambda: 19, started=0, initial_take_seconds=2)
+        self.assertFalse(cold.allows_tts())
 
     def improve(self, *, length=2, english_end=1.96, text="مرحبا بكم",
                 checks=("fixed_length_decode_complete",), original_length=None, quota=1, designed_without_conversion=()):
@@ -53,6 +56,7 @@ class TimingReviewTests(unittest.TestCase):
         self.assertTrue(result[1]["inSync"])
         self.assertEqual(result[2], ["timing_stretch"])
         self.assertNotIn("natural_eos", result[3])
+        self.assertIn("fixed_length_decode_complete", result[3])
 
     def test_stretch_combined_speed_and_cps_caps(self):
         _, _, edit = self.improve(original_length=2.44)
@@ -105,6 +109,8 @@ class TimingReviewTests(unittest.TestCase):
         self.assertFalse(np.array_equal(room[:20], room[20:40]))
 
     def test_main_skips_fit_when_disabled(self):
+        logger = logging.getLogger("app.timing")
+        self.addCleanup(logger.setLevel, logger.level)
         argv = ["voice", "/tmp/job", "review", "egyptian", "adapted", "--references", "refs",
                 "--no-timing-fit"]
         manifest = {"takes": [{"checks": []}], "failures": []}
