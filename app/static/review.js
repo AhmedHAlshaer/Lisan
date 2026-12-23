@@ -186,7 +186,7 @@ function speakerCheckNotice(turn, check, speakers, canEdit, originalSpeakers = n
   const notice = document.createElement("span");
   const previous = speakers.find(({ id }) => id === check.from);
   const previousName = previous?.name ?? originalSpeakers.get(check.from) ?? check.from;
-  notice.textContent = check.kind === "move" ? `Moved from ${previousName}` : "Check speaker";
+  notice.textContent = check.kind === "move" ? `Moved from ${previousName}` : (check.reason ?? "Check speaker");
   if (check.kind === "move" && canEdit && previous) {
     const undo = document.createElement("button");
     undo.type = "button";
@@ -206,7 +206,11 @@ function showDraft(draft, message, focusTarget) {
   const canEdit = Boolean(reviewUrl && draft.originalDraft);
   showSpeakers(draft.speakers, canEdit);
   analyzeButton.hidden = canEdit;
-  const checks = new Map(draft.speakerChecks?.map((check) => [check.turnId, check]));
+  const checks = new Map();
+  for (const check of draft.speakerChecks ?? []) {
+    if (!checks.has(check.turnId)) checks.set(check.turnId, []);
+    checks.get(check.turnId).push(check);
+  }
   const originals = new Map(draft.originalDraft?.turns.map((turn) => [turn.id, turn]));
   const originalSpeakers = new Map(draft.originalDraft?.speakers.map((speaker) => [speaker.id, speaker.name]));
   for (const [index, turn] of draft.turns.entries()) {
@@ -278,8 +282,10 @@ function showDraft(draft, message, focusTarget) {
       saveReview({ turnId: turn.id, text: text.value }, text.id, "Dialogue edit saved on this Mac.");
     });
     dialogue.append(speaker, caption);
-    const checkNotice = speakerCheckNotice(turn, checks.get(turn.id), draft.speakers, canEdit, originalSpeakers);
-    if (checkNotice) dialogue.append(checkNotice);
+    for (const check of checks.get(turn.id) ?? []) {
+      const notice = speakerCheckNotice(turn, check, draft.speakers, canEdit, originalSpeakers);
+      if (notice) dialogue.append(notice);
+    }
     const original = originals.get(turn.originalTurnId ?? turn.id);
     if (turn.overlap || original?.overlap) {
       const overlap = document.createElement("button");

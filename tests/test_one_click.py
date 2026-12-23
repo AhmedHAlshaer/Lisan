@@ -35,6 +35,83 @@ class AutoCleanTests(unittest.TestCase):
         self.assertEqual(turns[3]["speakerId"], "speaker-2")
         self.assertTrue(turns[1]["overlap"], "the overlap flag stays a note")
 
+    def test_sintel_fragment_uses_spoken_duration_not_the_slot(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 43.2, "end": 43.5, "text": "A"},
+            {"speakerId": "speaker-1", "start": 44.1, "end": 46.0, "text": "dangerous quest…"},
+        ])
+
+        self.assertEqual(auto_clean(review), 1)
+
+        turn, = review["turns"]
+        self.assertEqual((turn["id"], turn["start"], turn["end"], turn["text"]),
+                         ("turn-1", 43.2, 46.0, "A dangerous quest…"))
+        self.assertEqual(review["revision"], 1)
+        self.assertEqual([t["text"] for t in review["originalDraft"]["turns"]], ["A", "dangerous quest…"])
+        self.assert_clean_again(review)
+
+    def test_short_replies_and_other_nonfragments_are_kept(self):
+        for text, end, next_start, next_speaker in (
+            ("Thank you.", 0.2, 0.4, "speaker-1"),
+            ("Yes?", 0.2, 0.4, "speaker-1"),
+            ("Yes!", 0.2, 0.4, "speaker-1"),
+            ("A dragon.", 0.2, 0.4, "speaker-1"),
+            ("Hi…", 0.2, 0.4, "speaker-1"),
+            ("نعم؟", 0.2, 0.4, "speaker-1"),
+            ("Hi", 0.2, 0.4, "speaker-2"),
+            ("Hi", 0.2, 1.0, "speaker-1"),  # Exactly the gap limit.
+            ("Hi", 0.2, 1.5, "speaker-1"),
+            ("Hi", 1.0, 1.1, "speaker-1"),  # Exactly the speech limit.
+            ("I can go", 0.7, 0.8, "speaker-1"),
+        ):
+            with self.subTest(text=text, end=end, next_start=next_start, next_speaker=next_speaker):
+                self.assert_clean_again(review_with([
+                    {"speakerId": "speaker-1", "start": 0.0, "end": end, "text": text},
+                    {"speakerId": next_speaker, "start": next_start, "end": 3.0, "text": "Let's go."},
+                ]))
+
+    def test_fragment_before_a_different_speaker_does_not_join_backwards(self):
+        self.assert_clean_again(review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 2.0, "text": "Wait."},
+            {"speakerId": "speaker-1", "start": 2.0, "end": 2.3, "text": "Hi"},
+            {"speakerId": "speaker-2", "start": 2.4, "end": 4.0, "text": "Come back."},
+        ]))
+
+    def test_sandwiched_fragment_gets_only_a_non_blocking_speaker_note(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 2.0, "text": "Listen to"},
+            {"speakerId": "speaker-2", "start": 2.0, "end": 2.4, "text": "the"},
+            {"speakerId": "speaker-1", "start": 2.5, "end": 4.0, "text": "wind."},
+        ])
+        turns = copy.deepcopy(review["turns"])
+
+        self.assertTrue(clean_and_approve(review))
+
+        self.assertTrue(review["approved"])
+        self.assertEqual(review["turns"], turns)
+        note, = review["speakerChecks"]
+        self.assertEqual((note["turnId"], note["kind"], note["reason"]),
+                         ("turn-2", "note", "speaker changed mid-sentence"))
+        self.assert_clean_again(review)
+
+    def test_cleanup_reaches_a_fixed_point_after_assigning_speakers(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 0.2, "text": "A"},
+            {"speakerId": None, "start": 0.4, "end": 0.7, "text": "very"},
+            {"speakerId": "speaker-1", "start": 0.9, "end": 2.5, "text": "dangerous quest."},
+        ])
+
+        auto_clean(review)
+
+        turn, = review["turns"]
+        self.assertEqual(turn["text"], "A very dangerous quest.")
+        self.assert_clean_again(review)
+
+    def assert_clean_again(self, review):
+        before = copy.deepcopy(review)
+        self.assertEqual(auto_clean(review), 0)
+        self.assertEqual(review, before)
+
     def test_crossing_and_empty_lines_are_joined_into_their_neighbour(self):
         review = review_with([
             {"speakerId": "speaker-1", "start": 0.0, "end": 3.0, "text": "First"},
