@@ -23,11 +23,12 @@ print("loading models")  # stray text the caller must skip
 print(json.dumps({"ready": True}), flush=True)
 for count, request in enumerate(sys.stdin):
     job = json.loads(request)
-    if mode == "hang" and count == 1:
+    if (mode, count) in {("hang", 1), ("hang-first", 0)}:
         time.sleep(60)
     if mode == "error":
         print(json.dumps({"error": "RuntimeError: bad"}), flush=True)
         continue
+    print(f"conversion seed: {job['seed']}", file=sys.stderr, flush=True)
     shutil.copyfile(job["target"], job["output"])
     print(json.dumps({"ok": True}), flush=True)
 '''
@@ -84,6 +85,58 @@ class ConversionTests(unittest.TestCase):
         converter.synthesize({"speakerId": "a"}, reference and self.actor, "saudi", 1, path, strategy=None)
         return first_byte(path)
 
+    def generate(self, converter, *, references=True, unavailable=False, transcribe=None):
+        from test_voice import audio, inputs
+        from app.voice.generate import generate_takes
+
+        review, adapted, refs = inputs()
+        for ref in refs:
+            audio(self.root / ref["audioPath"])
+        calls = []
+
+        def synthesize(line, reference, dialect, attempt, path, *, strategy):
+            calls.append((line["turnId"], attempt))
+            audio(path)
+            return StopReason.COMPLETE
+
+        provider = converter.provider if isinstance(converter, ConvertToActor) else converter
+        provider.synthesize = synthesize
+        manifest = generate_takes(self.root, review, "palestinian", adapted, refs if references else [],
+                                  converter, transcribe or (lambda _: "بدنا نخيم هون"),
+                                  voiced_speakers={"a", "b"}, conversion_unavailable=unavailable)
+        return calls, manifest["takes"]
+
+    def test_unavailable_conversion_does_not_resynthesize(self):
+        calls, takes = self.generate(Provider(), unavailable=True)
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
+
+    def test_generation_after_a_worker_timeout_does_not_resynthesize(self):
+        converter = self.wrap("hang-first", take_timeout=1)
+        with self.assertLogs(level="WARNING"):
+            calls, takes = self.generate(converter)
+        self.assertFalse(converter.running())
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
+
+    def test_missing_references_do_not_resynthesize(self):
+        calls, takes = self.generate(self.wrap("ok"), references=False)
+        self.assertEqual(calls, [("t1", 1), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertTrue(all("voice not matched" in take["checks"] for take in takes))
+
+    def test_conversion_skips_hard_rejected_plain_takes(self):
+        converter = self.wrap("ok", convert=lambda *_: None)
+        def transcribe(path):
+            return "بدنا نخيم هون هون هون" if path.name == "1-1.wav" else "بدنا نخيم هون"
+        calls, takes = self.generate(converter, transcribe=transcribe)
+        self.assertEqual(calls, [("t1", 1), ("t1", 2), ("t2", 1), ("t3", 1)])
+        self.assertEqual(len(takes), 3)
+        self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
+                         ["conversion seed: 2", "conversion seed: 0", "conversion seed: 0"])
+
     def test_each_take_becomes_the_actor_and_is_marked(self):
         converter = self.wrap("ok")
         self.assertEqual(self.take(converter, "one"), 9)
@@ -91,17 +144,17 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob("*-actor.wav")), [])
 
     def test_a_conversion_that_loses_the_words_keeps_the_unconverted_take(self):
-        heard = []
-
-        def keeps_words(path, line, stop):
-            heard.append((first_byte(path), line, stop))
-            return False
-        converter = self.wrap("ok", keeps_words=keeps_words)
+        converter = self.wrap("ok", keeps_words=says_its_line(
+            lambda path: "أهلا يا فيصل" if first_byte(path) == 1 else "أهلا يا"))
+        path = self.root / "rejected.wav"
         with self.assertLogs(level="WARNING"):
-            self.assertEqual(self.take(converter, "one"), 1)
-        self.assertEqual(heard, [(9, {"speakerId": "a"}, "complete")])  # it judged the converted take
+            converter.synthesize({"text": "أهلا يا فيصل"}, self.actor, "saudi", 1, path, strategy=None)
+        self.assertEqual(first_byte(path), 1)
+        self.assertTrue(converter.voice_not_matched)
         self.assertEqual(converter.name, "omnivoice")
         self.assertEqual(list(self.root.glob("*-plain.wav")), [])
+        self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
+                         ["conversion seed: 0", "conversion seed: 1"])
 
     def test_an_unwritable_conversion_restores_the_take(self):
         def broken(source, target, rate):
@@ -114,16 +167,21 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob("*-plain.wav")), [])
 
     def test_a_conversion_that_keeps_the_words_is_kept(self):
-        converter = self.wrap("ok", keeps_words=lambda path, line, stop: True)
+        converter = self.wrap("ok", keeps_words=lambda plain, path, line, stop: True)
         self.assertEqual(self.take(converter, "one"), 9)
         self.assertEqual(converter.name, "omnivoice+seed-vc")
         self.assertEqual(list(self.root.glob("*-plain.wav")), [])
 
-    def test_the_word_check_screens_the_line_as_heard(self):
-        check = says_its_line(lambda path: {"said": "أهلا يا فيصل", "blurred": "أهلا يا"}[path])
+    def test_best_effort_conversion_can_keep_its_own_words(self):
+        check = says_its_line(lambda path: {"said": "أهلا يا", "blurred": "أهلا"}[path])
         line = {"text": "أهلا يا فيصل"}
-        self.assertTrue(check("said", line, StopReason.COMPLETE))
-        self.assertFalse(check("blurred", line, StopReason.COMPLETE))
+        self.assertTrue(check("said", "said", line, StopReason.COMPLETE))
+        self.assertFalse(check("said", "blurred", line, StopReason.COMPLETE))
+        converter = self.wrap("ok", keeps_words=says_its_line(lambda path: "أهلا يا"))
+        take = self.root / "best-effort.wav"
+        converter.synthesize(line, self.actor, "saudi", 1, take, strategy=None)
+        self.assertEqual(first_byte(take), 9)
+        self.assertFalse(converter.voice_not_matched)
 
     def test_a_speaker_without_an_actor_sample_is_left_alone(self):
         converter = self.wrap("ok")
@@ -222,10 +280,12 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             take = Path(tmp) / "take.wav"
             write_wav(take, 9)
-            self.assertTrue(wrap.call_args.kwargs["keeps_words"](take, {"text": "أهلا يا فيصل"},
+            plain = Path(tmp) / "plain.wav"
+            write_wav(plain, 1)
+            self.assertTrue(wrap.call_args.kwargs["keeps_words"](plain, take, {"text": "أهلا يا فيصل"},
                                                                  StopReason.COMPLETE))
             self.assertEqual(self.screened_with(take), "أهلا يا فيصل")
-        self.assertEqual(len(heard), 1, "the converted take was transcribed twice")
+        self.assertEqual(heard, [plain, take], "the converted take was transcribed twice")
 
     def test_the_worker_is_closed_even_when_generation_fails(self):
         class Converter:
@@ -239,10 +299,10 @@ class CliTests(unittest.TestCase):
         self.run_cli("--convert-to-actor", converter=Converter)
         self.assertTrue(Converter.closed)
 
-    def test_an_unavailable_converter_keeps_the_plain_voices(self):
+    def test_an_unavailable_converter_announces_the_review_flag(self):
         broken = mock.Mock(side_effect=RuntimeError("Seed-VC could not start"))
         _, _, printed = self.run_cli("--convert-to-actor", converter=broken)
-        self.assertIn("using the unconverted voices", printed.call_args.args[0])
+        self.assertIn("unconverted takes will be marked voice not matched", printed.call_args.args[0])
 
 
 class SpeechGateTests(unittest.TestCase):

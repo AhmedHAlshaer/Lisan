@@ -19,9 +19,28 @@ _STYLES = {
                ("elderly", "moderate"), ("middle-aged", "low"), ("young adult", "low"), ("middle-aged", "high"),
                ("elderly", "low"), ("elderly", "high")],
 }
+_PITCH_ORDER = ("very low", "low", "moderate", "high")
 # Every description differs, so no two speakers of one gender share one.
 VARIANTS = {gender: tuple(f"{gender}, {age}, {pitch} pitch" for age, pitch in styles)
             for gender, styles in _STYLES.items()}
+FEMALE_OVERRIDE_HZ = 200
+MALE_OVERRIDE_HZ = 135
+PITCH_BANDS_HZ = {"male": (105, 155), "female": (185, 235)}
+
+
+def design_gender(label, pitch):
+    if pitch is not None and pitch > FEMALE_OVERRIDE_HZ:
+        return "female"
+    if pitch is not None and pitch < MALE_OVERRIDE_HZ:
+        return "male"
+    return label
+
+
+def pitch_band(gender, pitch):
+    low, high = PITCH_BANDS_HZ[gender]
+    return "low" if pitch < low else "high" if pitch > high else "moderate"
+
+
 # A gender is chosen only when at least this share of the weighted vote agrees.
 MIN_GENDER_SHARE = 0.65
 # A dialect-neutral greeting long enough (about 5 s) to carry a voice.
@@ -65,7 +84,7 @@ def speaker_genders(signal, rate, turns, classify):
     return genders
 
 
-def voice_descriptions(genders, turns):
+def voice_descriptions(genders, turns, pitches=None):
     """Give each speaker a distinct description; whoever talks most gets their gender's first.
 
     Speakers beyond the available descriptions are left out and keep their copied actor voice.
@@ -73,13 +92,22 @@ def voice_descriptions(genders, turns):
     talk = {}
     for turn in turns:
         talk[turn["speakerId"]] = talk.get(turn["speakerId"], 0.0) + turn["end"] - turn["start"]
-    used = {"male": 0, "female": 0}
+    pitches = pitches or {}
+    unused = {gender: list(variants) for gender, variants in VARIANTS.items()}
     descriptions = {}
     for speaker in sorted(genders, key=lambda s: (-talk.get(s, 0.0), s)):
+        pitch = pitches.get(speaker)
         gender = genders[speaker]
-        if used[gender] < len(VARIANTS[gender]):
-            descriptions[speaker] = VARIANTS[gender][used[gender]]
-            used[gender] += 1
+        choices = unused[gender]
+        if not choices:
+            continue
+        choice = choices[0]
+        if pitch is not None:
+            preferred = _PITCH_ORDER.index(pitch_band(gender, pitch))
+            bands = sorted(_PITCH_ORDER, key=lambda band: abs(_PITCH_ORDER.index(band) - preferred))
+            choice = next(variant for band in bands for variant in choices if variant.endswith(f", {band} pitch"))
+        descriptions[speaker] = choice
+        choices.remove(choice)
     return descriptions
 
 

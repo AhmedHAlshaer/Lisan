@@ -6,7 +6,7 @@ import wave
 from array import array
 from pathlib import Path
 
-from .designed import speaker_genders
+from .designed import design_gender, speaker_genders
 from .local import CACHE, load_gender_classifier
 from .manifest import read_json
 
@@ -20,9 +20,71 @@ def read_mono_pcm16(path):
         return [value / 32768 for value in samples], stream.getframerate()
 
 
-def classify_speakers(source_wav, review, classify):
+# Restrict autocorrelation to speech F0 and reject weakly periodic frames.
+PITCH_RATE = 4000
+PITCH_FRAME_SECONDS = 0.04
+PITCH_MIN_HZ, PITCH_MAX_HZ = 65, 400
+PITCH_MIN_RMS = 0.005
+PITCH_MIN_PERIODICITY = 0.75
+PITCH_PEAK_FRACTION = 0.9
+PITCH_MIN_FRAMES = 5
+
+
+def frame_pitches(samples, rate):
+    import numpy as np
+
+    stride = max(1, rate // PITCH_RATE)
+    rate = rate / stride
+    signal = np.asarray(samples[::stride])
+    size = round(rate * PITCH_FRAME_SECONDS)
+    lo, hi = max(1, int(rate / PITCH_MAX_HZ)), round(rate / PITCH_MIN_HZ)
+    for start in range(0, len(signal) - size + 1, size):
+        frame = signal[start:start + size]
+        frame = frame - frame.mean()
+        if np.mean(frame ** 2) < PITCH_MIN_RMS ** 2:
+            continue
+        power = np.r_[0, np.cumsum(frame ** 2)]
+        corr = np.correlate(frame, frame, "full")[size - 1:size + hi + 1]
+        lags = np.arange(len(corr))
+        corr /= np.sqrt((power[size - lags] * (power[-1] - power[lags])).clip(1e-12))
+        candidates = np.flatnonzero((corr[lo:hi + 1] > corr[lo - 1:hi])
+                                    & (corr[lo:hi + 1] >= corr[lo + 1:hi + 2])) + lo
+        if candidates.size:
+            threshold = max(PITCH_MIN_PERIODICITY, PITCH_PEAK_FRACTION * max(corr[candidates]))
+            for lag in candidates:
+                if corr[lag] >= threshold:
+                    left, peak, right = corr[lag - 1:lag + 2]
+                    offset = 0.5 * (left - right) / (left - 2 * peak + right)
+                    yield float(rate / (lag + offset))
+                    break
+
+
+def speaker_pitches(signal, rate, turns):
+    """Median F0 over periodic frames from each speaker's non-overlapping speech."""
+    from statistics import median
+
+    pitches = {}
+    for turn in turns:
+        if not turn.get("overlap"):
+            start, end = (round(turn[key] * rate) for key in ("start", "end"))
+            pitches.setdefault(turn["speakerId"], []).extend(frame_pitches(signal[start:end], rate))
+    return {speaker: median(values) for speaker, values in pitches.items() if len(values) >= PITCH_MIN_FRAMES}
+
+
+def dialogue_pitches(path, review):
+    signal, rate = read_mono_pcm16(path)
+    return speaker_pitches(signal, rate, review["turns"])
+
+
+def classify_speakers(source_wav, review, classify, *, separated_dialogue=False):
     signal, rate = read_mono_pcm16(source_wav)
-    return speaker_genders(signal, rate, review["turns"], classify)
+    turns = review["turns"]
+    labels = speaker_genders(signal, rate, turns, classify)
+    if not separated_dialogue:
+        return labels
+    pitches = speaker_pitches(signal, rate, turns)
+    return {speaker: gender for speaker in labels.keys() | pitches.keys()
+            if (gender := design_gender(labels.get(speaker), pitches.get(speaker))) is not None}
 
 
 def main():
@@ -30,13 +92,14 @@ def main():
     parser.add_argument("source_wav", type=Path)
     parser.add_argument("review", type=Path)
     parser.add_argument("--cache", type=Path, default=CACHE)
+    parser.add_argument("--separated-dialogue", action="store_true", help="Enable pitch inference on a dialogue stem")
     args = parser.parse_args()
     try:
         review = read_json(args.review)
         classify = load_gender_classifier(args.cache)
         if classify is None:
             raise ValueError("Voice gender classifier unavailable.")
-        genders = classify_speakers(args.source_wav, review, classify)
+        genders = classify_speakers(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
     except Exception as error:  # an optional model init or inference failure is reported to the caller
         parser.exit(1, f"{error}\n")
     print(json.dumps(genders))
