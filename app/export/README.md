@@ -34,10 +34,12 @@ the transcript missed (a line that starts late, an unlisted word, a trailing
 take keeps its source audio, crossfaded in and out. Non-speech vocal sounds such
 as grunts are part of the speech estimate and are removed with it.
 
-Each take is set to the original dialogue's speaking level: the RMS of the
-frames within 30 dB of the loudest, measured on the source minus the background
-inside the reviewed lines. Takes may be turned down by up to 30 dB but up by
-at most 12 dB, since a boost also raises noise. Loud cues can receive up to
+Each speaker's median take loudness is anchored to the original dialogue in the
+reviewed windows. Individual takes are corrected toward that anchored median
+when they differ by more than 0.5 dB, subject to the gain limits and peak headroom. Loudness is measured as RMS
+over frames within 30 dB of the take's loudest frame. Takes may be turned down
+by up to 30 dB but up by at most 12 dB, since a boost also raises noise.
+Peak headroom can further limit a boost. Loud cues can receive up to
 1.5 dB of gain reduction, eased in and out over the soundtrack just outside the
 cue, to leave room for AAC overshoot. When the mix still reaches the peak limit,
 as with an already clipped film soundtrack, the whole mix is lowered evenly

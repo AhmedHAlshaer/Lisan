@@ -1,6 +1,6 @@
 """Convert spoken takes to an actor's voice with Seed-VC; runs in the Seed-VC runtime.
 
-Reads one JSON request per line on stdin: {"source", "target", "output"}. Converts the
+Reads one JSON request per line on stdin: {"source", "target", "output", "seed"}. Converts the
 source speech's timbre to the target speaker's (wording, timing and Arabic
 pronunciation stay) and writes a 22.05 kHz WAV. Answers one JSON line per request.
 """
@@ -63,6 +63,7 @@ def main():
     for request in sys.stdin:
         try:
             job = json.loads(request)
+            torch.manual_seed(job["seed"])
             audio = run_to_end(model.convert_voice(job["source"], job["target"], diffusion_steps=DIFFUSION_STEPS,
                                                    length_adjust=1.0, inference_cfg_rate=CFG_RATE,
                                                    f0_condition=False, stream_output=False))

@@ -15,8 +15,8 @@ from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, l
                        validate_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
 from .conversion import ConvertToActor, says_its_line
-from .generate import TakeError, generate_takes, transcribe_once
-from .genders import classify_speakers, read_mono_pcm16
+from .generate import VOICE_NOT_MATCHED, TakeError, generate_takes, transcribe_once
+from .genders import classify_speakers, dialogue_pitches, read_mono_pcm16
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
 from .references import MIN_ACTOR_SECONDS, extract_reference_sets, join_references
@@ -34,6 +34,7 @@ def make_parser():
     references = parser.add_mutually_exclusive_group(required=True)
     references.add_argument("--references", type=Path, help="JSON array of v1 speaker references")
     references.add_argument("--source-wav", type=Path, help="Extract references from this source PCM16 WAV")
+    parser.add_argument("--separated-dialogue", action="store_true", help="The source WAV is a separated dialogue stem")
     parser.add_argument("--speaker-genders", type=Path, help="Saved JSON speaker genders ({} means unknown)")
     parser.add_argument("--no-timing-fit", action="store_true", help="Leave screened takes unchanged")
     parser.add_argument("--provider", choices=("chatterbox", "omnivoice"), default="chatterbox")
@@ -59,10 +60,9 @@ def make_parser():
 
 
 def main():
+    stage_started = perf_counter()
     parser = make_parser()
     args = parser.parse_args()
-    stage_started = perf_counter()
-    logging.getLogger("app.timing").setLevel(logging.INFO)
     try:
         review = read_json(args.review)
         adapted = read_adapted(args.adapted, review, args.dialect)
@@ -104,7 +104,7 @@ def main():
             classify = optional_classifier(args.cache)
             if genders is None:
                 # Standalone invocations without a cache still classify once for both uses.
-                genders = source_genders(args.source_wav, review, classify)
+                genders = source_genders(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
         voices = designed_voices(args, review, provider,
                                  only=None if args.voices == "designed" else too_little, genders=genders)
         if not hasattr(provider, "use_voices"):
@@ -128,26 +128,28 @@ def main():
                                                       job_path(args.job_dir, "conversion.log"),
                                                       keeps_words=says_its_line(transcribe))
             except (OSError, RuntimeError) as error:
-                print(f"Voice conversion unavailable ({error}); using the unconverted voices.")
+                print(f"Voice conversion unavailable ({error}); unconverted takes will be marked voice not matched.")
         enabled = not timing_disabled(args)
         retake_inputs = {} if enabled else None
         try:
             manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                       transcribe, alternate_references=alternates,
                                       voiced_speakers=set(voices), matches_voice=matches_voice,
+                                      conversion_unavailable=args.convert_to_actor and converter is None,
                                       retake_inputs=retake_inputs)
-            first_pass = perf_counter() - stage_started
             if manifest["takes"] and enabled:
                 manifest = fit_screened_takes(args.job_dir, review, manifest, provider=provider,
                                               transcribe=transcribe, matches_voice=matches_voice,
-                                              inputs=retake_inputs, first_pass=first_pass)
+                                              inputs=retake_inputs, first_pass=perf_counter() - stage_started)
         finally:
             if converter is not None:
                 converter.close()
         write_manifest(output, manifest, review, args.dialect, adapted, args.job_dir)
     except (OSError, ValueError, KeyError, TypeError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")
-    print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention.")
+    unmatched = sum(VOICE_NOT_MATCHED in take["checks"] for take in manifest["takes"])
+    print(f"{len(manifest['takes'])} accepted, {len(manifest['failures'])} need attention, "
+          f"{unmatched} voice not matched.")
 
 
 def timing_disabled(args):
@@ -185,11 +187,11 @@ def optional_classifier(cache):
         return None
 
 
-def source_genders(source_wav, review, classify):
+def source_genders(source_wav, review, classify, *, separated_dialogue=False):
     if classify is None:
         return {}
     try:
-        return classify_speakers(source_wav, review, classify)
+        return classify_speakers(source_wav, review, classify, separated_dialogue=separated_dialogue)
     except Exception as error:  # allow the dub to proceed with copied actors
         logging.warning("Speaker genders could not be found: %s", error)
         return {}
@@ -212,7 +214,8 @@ def designed_voices(args, review, provider, *, only=None, classify=None, genders
     if not hasattr(provider, "design") or args.source_wav is None:
         return settle(args.job_dir, {})
     if genders is None:
-        genders = source_genders(args.source_wav, review, classify or optional_classifier(args.cache))
+        genders = source_genders(args.source_wav, review, classify or optional_classifier(args.cache),
+                                 separated_dialogue=getattr(args, "separated_dialogue", False))
     if only is not None:
         genders = {speaker: gender for speaker, gender in genders.items() if speaker in only}
     if not genders:
@@ -220,15 +223,21 @@ def designed_voices(args, review, provider, *, only=None, classify=None, genders
     (Path(args.job_dir) / VOICES_DIR).mkdir(exist_ok=True)
     # A fresh folder per design pass, so no existing sample is ever overwritten.
     folder = Path(tempfile.mkdtemp(prefix="pass-", dir=Path(args.job_dir) / VOICES_DIR))
+    try:
+        pitches = dialogue_pitches(args.source_wav, review) if getattr(args, "separated_dialogue", False) else {}
+    except (OSError, ValueError, wave.Error, EOFError) as error:
+        logging.warning("Actor pitch could not be measured: %s", error)
+        pitches = {}
     saved = {}
-    for index, (speaker, description) in enumerate(voice_descriptions(genders, review["turns"]).items()):
+    descriptions = voice_descriptions(genders, review["turns"], pitches)
+    for index, (speaker, description) in enumerate(descriptions.items()):
         path = folder / f"voice-{index + 1}.wav"
         try:
             provider.design(description, SAMPLE_TEXT, args.dialect, path, seed=1000 + index)
         except TakeError:
             continue  # this speaker keeps the copied actor voice
         saved[speaker] = {"audioPath": path.relative_to(args.job_dir).as_posix(), "text": SAMPLE_TEXT,
-                          "description": description, "gender": genders[speaker]}
+                          "description": description, "gender": description.split(",", 1)[0]}
     return settle(args.job_dir, saved)
 
 
