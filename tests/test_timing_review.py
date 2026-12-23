@@ -39,7 +39,7 @@ class TimingReviewTests(unittest.TestCase):
         original = measure.compare_runs(english, measure.detect_runs(tone(original_length or length)))
         provider = Provider(audio)
         line = dict(text=text, start=0, end=4, speakerId="s")
-        voice = retake.Voice(provider, lambda _: text, None, "egyptian", {"t": (line, None)},
+        voice = retake.Voice(provider, lambda _: text, None, "egyptian", {"t": (line, None, True)},
                              designed_without_conversion=designed_without_conversion)
         def stretch(samples, speed, path, **_):
             fit.write_take(path, tone(length / speed, lead=.1 / speed))

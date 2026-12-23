@@ -3,12 +3,15 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from app.timing import fit, measure
 from app.timing import retake
-from app.voice.generate import StopReason, Strategy, fits_export_frames
+from app.voice.generate import COMPLETION_CHECKS, StopReason, Strategy, cue_frames, fits_export_frames
+from app.voice.local import OmniVoice, omnivoice_options, syllable_floor
+from tools.take_selection import OMNIVOICE_PADDING_SECONDS
 
 
 def tone(length, lead=0.1, rate=8000):
@@ -29,19 +32,38 @@ class Provider:
         return StopReason.COMPLETE
 
 
+class FixedLengthProvider(Provider):
+    checks_cut_ending = True
+    clamp_retake_duration = staticmethod(OmniVoice.clamp_retake_duration)
+
+    def synthesize(self, *args, **kwargs):
+        super().synthesize(*args, **kwargs)
+        return StopReason.FIXED_LENGTH_COMPLETE
+
+
+class ConvertingProvider(FixedLengthProvider):
+    name = "fake+seed-vc"
+
+    def synthesize_screened(self, *args, strategy, eligible):
+        stop = self.synthesize(*args, strategy=strategy)
+        self.voice_not_matched = not eligible(args[-1], stop)
+        return stop
+
+
 class TimingRetakeTests(unittest.TestCase):
     def run_retake(self, candidate, *, transcript="مرحبا بكم", words="مرحبا بكم", matcher=None,
-                   english=((0.1, 1.6),), original=None):
+                   english=((0.1, 1.6),), original=None, provider_type=Provider,
+                   slot=3, has_fade=True, checks=(), quota=4):
         original = original if original is not None else tone(1.8)
         before = measure.compare_runs(english, measure.detect_runs(original))
-        provider = Provider(candidate)
-        line = dict(text=words, speakerId="s", turnId="t", start=0, end=3)
+        provider = provider_type(candidate)
+        line = dict(text=words, speakerId="s", turnId="t", start=0, end=slot)
         voice = retake.Voice(provider, lambda _: transcript, matcher, "egyptian",
-                             {"t": (line, "same reference")})
-        budget = retake.Budget(4, 20, lambda: 0)
+                             {"t": (line, "same reference", has_fade)})
+        budget = retake.Budget(quota, 20, lambda: 0)
         with tempfile.TemporaryDirectory() as tmp:
-            result = retake.improve(voice, budget, {"turnId": "t", "provider": "fake"},
-                                    original, before, english, (144000, 0, 3), Path(tmp))
+            result = retake.improve(voice, budget, dict(turnId="t", provider=provider.name, checks=checks),
+                                    original, before, english, (cue_frames(line), 0, slot), Path(tmp))
         return result, provider.calls, budget
 
     def test_pilot_one_kept_two_accepted(self):
@@ -71,6 +93,67 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(result[2], ["timing_retake"])
         self.assertTrue(result[1]["inSync"])
+
+    def test_omnivoice_target_clamped_to_cue_room_before_pay(self):
+        _, calls, _ = self.run_retake(tone(1.7), original=tone(1.87, lead=.03),
+                                      english=((.03, 1.76),), slot=1.9, provider_type=FixedLengthProvider)
+        self.assertTrue(calls)
+        line, _, strategy = calls[0]
+        self.assertAlmostEqual(line["targetSpeechSeconds"], 1.7)
+        target = omnivoice_options(dict(line, targetSpeechSeconds=1.73), 1, strategy)["duration"]
+        self.assertAlmostEqual(target, line["targetSpeechSeconds"])
+        self.assertAlmostEqual(target + 2 * OMNIVOICE_PADDING_SECONDS, 1.9)
+
+    def test_omnivoice_floor_skips_small_improvement_unless_target_can_sync(self):
+        for english_end, expected_calls in ((1.32, 0), (1.39, 2)):
+            with self.subTest(english_end=english_end), patch.object(retake, "try_stretch", return_value=None):
+                _, calls, budget = self.run_retake(tone(1.5), original=tone(1.56),
+                                                   english=((.1, english_end),),
+                                                   provider_type=FixedLengthProvider)
+                self.assertEqual(len(calls), expected_calls)
+                self.assertEqual(budget.tts_calls, expected_calls)
+                if calls:
+                    line, _, strategy = calls[0]
+                    self.assertAlmostEqual(line["targetSpeechSeconds"], syllable_floor(line["text"]))
+                    self.assertAlmostEqual(omnivoice_options(dict(line, targetSpeechSeconds=1.29),
+                                                             1, strategy)["duration"], 1.5)
+
+    def test_cut_fixed_length_retake_refused_with_perfect_asr(self):
+        result, calls, _ = self.run_retake(tone(1.5), provider_type=FixedLengthProvider)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(result)
+
+    def test_converted_retake_rechecks_ending_without_fade(self):
+        with patch("app.voice.generate.decoded_cut_ending", side_effect=lambda _, has_fade: not has_fade) as cut:
+            result, calls, _ = self.run_retake(tone(1.5), provider_type=ConvertingProvider)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(result)
+        self.assertEqual([call.kwargs["has_fade"] for call in cut.call_args_list], [True, False] * 2)
+
+    def test_stretched_fixed_length_take_inherits_source_fade_and_rejects_cut(self):
+        for has_fade, provider in ((True, FixedLengthProvider), (False, ConvertingProvider)):
+            with self.subTest(has_fade=has_fade), patch.object(retake, "stretch") as stretch, \
+                    patch("app.voice.generate.decoded_cut_ending", return_value=True) as cut:
+                stretch.side_effect = lambda _, speed, path, **kw: fit.write_take(path, tone(3 / speed))
+                result, calls, _ = self.run_retake(tone(3), original=tone(3), english=((.1, 2.86),),
+                                                   slot=4, provider_type=provider, has_fade=has_fade,
+                                                   checks=(COMPLETION_CHECKS[StopReason.FIXED_LENGTH_COMPLETE],),
+                                                   quota=1)
+                self.assertEqual(calls, [])
+                self.assertIsNone(result)
+                cut.assert_called_once()
+                self.assertIs(cut.call_args.kwargs["has_fade"], has_fade)
+
+    def test_stretch_of_accepted_converted_retake_is_screened_again(self):
+        with patch.object(retake, "stretch") as stretch, \
+                patch("app.voice.generate.decoded_cut_ending", side_effect=[False, False, True]) as cut:
+            stretch.side_effect = lambda _, speed, path, **kw: fit.write_take(path, tone(1.99 / speed))
+            result, calls, _ = self.run_retake(tone(1.99), original=tone(2.4), english=((.1, 1.86),),
+                                               provider_type=ConvertingProvider, has_fade=False)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result[2], ["timing_retake"])
+        stretch.assert_called_once()
+        self.assertEqual([call.kwargs["has_fade"] for call in cut.call_args_list], [True, False, False])
 
     def test_pilot_three_refuses_pause_regression(self):
         rate = 8000
@@ -123,7 +206,7 @@ class TimingRetakeTests(unittest.TestCase):
                             start=index * 4, duration=len(audio.samples) / audio.rate)
                 metrics = measure.compare_runs(english, measure.detect_runs(audio))
                 lines.append(fit.TimedLine(take, metrics, metrics, [], (144000, 0, 3), english))
-                inputs[turn] = dict(take, end=3, text="مرحبا بكم", speakerId="s"), None
+                inputs[turn] = dict(take, end=3, text="مرحبا بكم", speakerId="s"), None, True
             voice = retake.Voice(provider, lambda _: "مرحبا بكم", None, "egyptian", inputs)
             budget = retake.Budget(2, 20, lambda: 0)
             fit.spend_budget(job, lines, folder, voice, budget)
@@ -132,8 +215,6 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertFalse(lines[1].row()["unresolved"])
 
     def test_over_deadline_candidate_not_published(self):
-        from unittest.mock import patch
-
         now = [0]
         attempt = retake.Voice.faster
 
@@ -147,7 +228,7 @@ class TimingRetakeTests(unittest.TestCase):
         metrics = measure.compare_runs(english, measure.detect_runs(audio))
         provider = Provider(tone(1.5))
         line = dict(text="مرحبا بكم", speakerId="s", start=0, end=3)
-        voice = retake.Voice(provider, lambda _: line["text"], None, "egyptian", {"t": (line, None)})
+        voice = retake.Voice(provider, lambda _: line["text"], None, "egyptian", {"t": (line, None, True)})
         budget = retake.Budget(4, 10, lambda: now[0])
         with tempfile.TemporaryDirectory() as tmp, patch.object(retake.Voice, "faster", slow):
             result = retake.improve(voice, budget, dict(turnId="t", provider="fake"),
@@ -168,7 +249,7 @@ class TimingRetakeTests(unittest.TestCase):
             def transcribe(path):
                 heard.append(len(fit.read_take(path).samples))
                 return transcript
-            voice = retake.Voice(Provider(audio), transcribe, None, "egyptian", {"t": (line, None)})
+            voice = retake.Voice(Provider(audio), transcribe, None, "egyptian", {"t": (line, None, True)})
             budget = retake.Budget(1, 20, lambda: 0)
             with tempfile.TemporaryDirectory() as tmp:
                 result = retake.improve(voice, budget, dict(turnId="t", provider="fake"),

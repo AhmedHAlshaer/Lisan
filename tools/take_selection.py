@@ -7,6 +7,65 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import Enum
 
+from app.audio.activity import active_frames, frame_length, frame_power
+
+OMNIVOICE_PADDING_SECONDS = 0.1  # The provider appends this much padding even without postprocessing.
+_END_FRAME_SECONDS = 0.02  # 20 ms measures speech energy without tracking individual pitch cycles.
+_END_WINDOW_FRAMES = 3  # Inspect 40 ms before padding plus one frame for boundary drift.
+_END_RANGE_DB = 20  # Midpoint of the peak-relative gap between fixture cuts and clean tails.
+_OMNIVOICE_FADE_SECONDS = 0.1  # Raw output fades linearly over this much speech before padding.
+_FADED_END_RANGE_DB = 8  # Allow the linear fade's loss without accepting the clean fixture decays.
+_FADE_REFERENCE_RANGE_DB = 35  # Reject references too quiet relative to the loudest word.
+_NOISE_FLOOR_PERCENTILE = 10  # Quiet pre-fade frames estimate the bed without using padding.
+_FADE_REFERENCE_SNR_DB = 15  # Require the reference to stand above steady room tone or music.
+
+
+def ending_powers(samples, rate):
+    """Return frame powers ending at the nominal padding boundary and its tail slice."""
+    stop = len(samples) - frame_length(rate, OMNIVOICE_PADDING_SECONDS)
+    hop = frame_length(rate, _END_FRAME_SECONDS)
+    if stop < (_END_WINDOW_FRAMES + 1) * hop:
+        return frame_power(samples[:0], rate, _END_FRAME_SECONDS), slice(0, 0)
+    power = frame_power(samples[stop % hop:stop], rate, _END_FRAME_SECONDS)
+    return power, slice(-_END_WINDOW_FRAMES, None)
+
+
+def has_cut_ending(samples, rate, *, has_fade):
+    """Detect a sustained cut, compensating for the decoder fade only when present."""
+    import numpy
+
+    power, tail = ending_powers(samples, rate)
+    active = active_frames(power, _END_RANGE_DB)
+    # An isolated loud frame may be a stop release; require sustained speech.
+    if (active[1:] & active[:-1])[tail].any():
+        return True
+
+    if not has_fade:
+        return False
+
+    # Compare against the two frames immediately before the decoder fade, not a
+    # louder word elsewhere in the take. Keep a peak-relative guard against noise.
+    fade_frames = round(_OMNIVOICE_FADE_SECONDS / _END_FRAME_SECONDS)
+    if len(power) < fade_frames + 2:
+        return False
+    reference = power[-fade_frames - 2:-fade_frames].max()
+    if reference <= 0 or reference < power.max() * 10 ** (-_FADE_REFERENCE_RANGE_DB / 10):
+        return False
+    # Skip frames touching the leading pad as well as the trailing fade.
+    hop = frame_length(rate, _END_FRAME_SECONDS)
+    pad = frame_length(rate, OMNIVOICE_PADDING_SECONDS)
+    stop = len(samples) - pad
+    first = (pad - stop % hop + hop - 1) // hop
+    floor_frames = power[first:-fade_frames]
+    if not len(floor_frames):
+        return False
+    noise_floor = numpy.percentile(floor_frames, _NOISE_FLOOR_PERCENTILE)
+    if reference < noise_floor * 10 ** (_FADE_REFERENCE_SNR_DB / 10):
+        return False
+    active = power >= reference * 10 ** (-_FADED_END_RANGE_DB / 10)
+    return bool((active[1:] & active[:-1])[tail].any())
+
+
 _ARABIC_VARIANTS = str.maketrans("أإآٱىؤئگة", "اااايويکه")
 _HELD_LETTER = re.compile(r"(.)\1{2,}")
 _WORDS = re.compile(r"[^\W\d_]+|\d+", re.UNICODE)
@@ -28,6 +87,7 @@ class StopReason(str, Enum):
     UNKNOWN = "unknown"
 
 
+CUT_ENDING = "cut_ending"
 ENDING_UNCONFIRMED = "ending_unconfirmed"
 SOFT_SCREENING_ISSUES = ("missing_words", "transcript_mismatch", ENDING_UNCONFIRMED)
 _NEGATION_PARTICLES = frozenset(("مش", "لا", "ما", "مفيش", "لم", "لن", "ليس"))

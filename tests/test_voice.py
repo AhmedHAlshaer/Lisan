@@ -382,7 +382,8 @@ class VoiceStageTests(unittest.TestCase):
                 outcomes = [(error, None), (1.0, heard), (StopReason.REPETITION_GUARD, None)]
                 _, manifest = self.run_line_attempts(outcomes, retake_inputs=retake_inputs)
                 self.assertEqual("best_effort" in manifest["takes"][0]["checks"], soft)
-                line, reference = retake_inputs["t1"]
+                line, reference, has_fade = retake_inputs["t1"]
+                self.assertTrue(has_fade)
                 self.assertEqual(reference.name, "a-alt.wav")
                 self.assertEqual(line["text"], "بدنا نخيّم هون.")
                 self.assertEqual(line["end"], 2)
@@ -927,7 +928,8 @@ class VoiceStageTests(unittest.TestCase):
 
     def test_a_short_line_keeps_its_natural_length_in_a_long_cue(self):
         line = {"start": 0, "end": 3.03, "text": "عندنا"}
-        self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], 0.35 + 5 / 13)
+        self.assertAlmostEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], local.natural_seconds(line["text"]))
+        self.assertLess(local.natural_seconds(line["text"]), 1.5)
 
     def test_screening_finds_word_loss_even_with_spelling_changes(self):
         # A long matching line can hide an omitted word when another word changes spelling.
