@@ -459,7 +459,12 @@ function renderResultScript(script, speakers, needsReview = []) {
   scriptSpeakerCount.textContent = `${voiceCount} ${voiceCount === 1 ? "speaker" : "speakers"}`;
   scriptSpeakerCount.hidden = voiceCount === 0;
 
-  const flagged = new Set(needsReview.map((item) => item.turnId));
+  const flagged = new Map();
+  for (const { turnId, reason } of needsReview) {
+    const reasons = flagged.get(turnId) ?? [];
+    reasons.push(reason);
+    flagged.set(turnId, reasons);
+  }
   resultScript.replaceChildren(...script.map((line, index) => {
     const badge = speakerBadge(line, order);
     const item = document.createElement("li");
@@ -480,6 +485,7 @@ function renderResultScript(script, speakers, needsReview = []) {
     if (flagged.has(line.turnId)) {
       const note = document.createElement("small");
       note.textContent = "Check this line";
+      note.title = flagged.get(line.turnId).join("; ");
       button.append(note);
     }
     button.addEventListener("click", () => seekTo(line.start));

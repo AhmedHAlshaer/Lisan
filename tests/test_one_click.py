@@ -161,12 +161,14 @@ class QuickDubTests(unittest.TestCase):
         self.assertEqual(saudi_updates, [("update", "saudi", "t1"), ("update", "saudi", None),
                                          ("update", "saudi", None)])
 
-    def test_ending_review_flags_reach_the_script_without_triggering_an_english_retry(self):
-        flags = [{"turnId": "t1", "reason": "ending_unconfirmed"}]
-        jobs = FakeJobs({"egyptian": [dict(done("egyptian"), needsReview=flags)]})
+    def test_review_flags_and_unknown_count_reach_the_run_without_triggering_an_english_retry(self):
+        flags = [{"turnId": "t1", "reason": "ending_unconfirmed"},
+                 {"turnId": "t1", "reason": "gender unknown, Arabic may use masculine forms"}]
+        jobs = FakeJobs({"egyptian": [dict(done("egyptian"), needsReview=flags, genderUnknownCount=1)]})
         snapshot = self.run_quick(jobs, ["egyptian"])
         run, = snapshot["dialects"]
         self.assertEqual(run["needsReview"], flags)
+        self.assertEqual(run["genderUnknownCount"], 1)
         self.assertEqual(run["keptOriginal"], [])
         self.assertFalse(any(call[0] == "update" for call in jobs.calls))
 

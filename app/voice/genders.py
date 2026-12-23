@@ -6,7 +6,7 @@ import wave
 from array import array
 from pathlib import Path
 
-from .designed import design_gender, speaker_genders
+from .designed import (MIN_GENDER_SHARE, design_gender, gender_vote, speaker_gender_shares)
 from .local import CACHE, load_gender_classifier
 from .manifest import read_json
 
@@ -76,15 +76,36 @@ def dialogue_pitches(path, review):
     return speaker_pitches(signal, rate, review["turns"])
 
 
+# Near-even classifier scores are noise, not evidence against a relative pitch decision.
+MIN_GENDER_LEAN_SHARE = 0.55
+# Require clear pitch separation before inferring gender relative to a decided speaker.
+RELATIVE_GENDER_PITCH_RATIO = 1.5
+
+
+def relative_pitch_genders(pitches, decided):
+    """Suggest labels from decisive anchors only, never from other inferred speakers."""
+    anchors = {gender: [pitches[s] for s in decided if decided[s] == gender and s in pitches]
+               for gender in ("male", "female")}
+    high = min(anchors["male"], default=float("inf")) * RELATIVE_GENDER_PITCH_RATIO
+    low = max(anchors["female"], default=0) / RELATIVE_GENDER_PITCH_RATIO
+    for speaker, pitch in pitches.items():
+        if speaker not in decided and (pitch >= high) != (pitch <= low):
+            yield speaker, "female" if pitch >= high else "male"
+
+
 def classify_speakers(source_wav, review, classify, *, separated_dialogue=False):
     signal, rate = read_mono_pcm16(source_wav)
     turns = review["turns"]
-    labels = speaker_genders(signal, rate, turns, classify)
-    if not separated_dialogue:
-        return labels
-    pitches = speaker_pitches(signal, rate, turns)
-    return {speaker: gender for speaker in labels.keys() | pitches.keys()
-            if (gender := design_gender(labels.get(speaker), pitches.get(speaker))) is not None}
+    shares = speaker_gender_shares(signal, rate, turns, classify)
+    pitches = speaker_pitches(signal, rate, turns) if separated_dialogue else {}
+    decided = {
+        speaker: gender for speaker in shares.keys() | pitches.keys()
+        if (gender := design_gender(gender_vote(shares.get(speaker), MIN_GENDER_SHARE),
+                                    pitches.get(speaker))) is not None
+    }
+    inferred = {speaker: gender for speaker, gender in relative_pitch_genders(pitches, decided)
+                if gender_vote(shares.get(speaker), MIN_GENDER_LEAN_SHARE) in (None, gender)}
+    return decided | inferred
 
 
 def main():

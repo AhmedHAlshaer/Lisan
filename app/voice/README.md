@@ -185,13 +185,17 @@ least two clips.
 With `--voices designed` (the default) every speaker is voiced from a clean designed
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
-speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
-chosen only when at least 65% of the vote agrees. On separated dialogue only,
+speaker's non-overlapping turns of at least 0.5 s, weighted by length; a
+decisive vote needs at least 65% agreement. On separated dialogue only,
 median F0 above 200 Hz chooses female and below 135 Hz chooses male, overriding
-a conflicting vote. The inclusive 135–200 Hz band keeps the classifier label
-(or leaves it unknown if the vote was inconclusive). With no dialogue stem, the
-classifier alone decides. Translation and voice design use the same gender
-decision; pitch also helps select a distinct description within that gender.
+a conflicting vote. Within the inclusive 135–200 Hz band, a decisive vote stands.
+Otherwise, a pitch at least 1.5× that of a decided male suggests female, and
+a pitch at most 1/1.5× that of a decided female suggests male. This only settles
+the decision when the relative evidence is unambiguous and a classifier leaning
+(at least 55%) agrees or is absent. With no dialogue stem, the classifier alone
+decides. Unknown speakers' lines get a non-blocking review note and count toward
+`genderUnknownCount`. Translation and voice design use the same gender decision;
+pitch also helps select a distinct description within that gender.
 For standalone voice runs, pass `--separated-dialogue` only when the source WAV
 is a dialogue stem. OmniVoice designs one sample per description, reused across
 that speaker's lines.
