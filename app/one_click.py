@@ -49,6 +49,11 @@ def _join_target(turns, index):
 
     if index > 0 and turn["start"] < turns[index - 1]["end"]:
         return index - 1 if compatible(turns[index - 1]) else None
+    if speaker is None and 0 < index < len(turns) - 1 and _is_fragment(turn):
+        before, after = turns[index - 1]["speakerId"], turns[index + 1]["speakerId"]
+        if before is not None and after is not None and before != after:
+            # Even mandatory slot repair cannot safely place these words.
+            return None
     if index + 1 < len(turns) and compatible(turns[index + 1]):
         return index
     if index > 0 and compatible(turns[index - 1]):
@@ -56,17 +61,26 @@ def _join_target(turns, index):
     return None
 
 
-def _is_fragment(turn):
+def _ends_sentence(text):
+    return text.rstrip("\"'”’»)] ").endswith(SENTENCE_ENDINGS)
+
+
+def _is_fragment(turn, chain_seconds=None):
     text = turn["text"].strip()
-    return (turn["end"] < turn["start"] + FRAGMENT_SECONDS
-            and 0 < len(text.split()) <= FRAGMENT_MAX_WORDS
-            and not text.endswith(SENTENCE_ENDINGS))
+    if chain_seconds is not None:
+        # The word limit starts a chain, not each continuation of that chain.
+        short = chain_seconds < FRAGMENT_SECONDS
+    else:
+        short = (turn["end"] < turn["start"] + FRAGMENT_SECONDS
+                 and 0 < len(text.split()) <= FRAGMENT_MAX_WORDS)
+    return short and not _ends_sentence(text)
 
 
-def _fragment_join(turn, following):
-    return (turn["speakerId"] == following["speakerId"]
+def _fragment_join(turn, following, chain_seconds):
+    return (not turn.get("speakerSuggested") and not following.get("speakerSuggested")
+            and turn["speakerId"] == following["speakerId"]
             and following["start"] < turn["end"] + FRAGMENT_MAX_GAP_SECONDS
-            and _is_fragment(turn))
+            and _is_fragment(turn, chain_seconds))
 
 
 def _note_speaker_changes(review):
@@ -89,13 +103,19 @@ def _repair_error(turn):
                        "another speaker. Open Edit, fix it, then press Dub it again.")
 
 
+def _needs_join(turns, index):
+    turn = turns[index]
+    crosses = index > 0 and turn["start"] < turns[index - 1]["end"]
+    too_short = round(_slot(turns, index) * 1000) < round(MIN_VOICE_SECONDS * 1000)
+    return crosses or too_short or not turn["text"].strip()
+
+
 def _repair_structure(review):
-    # Empty lines and crossing timings still need repair independently of speech length.
+    # Mandatory timeline repairs are independent of fragment eligibility.
     turns = review["turns"]
     edits = 0
     while True:
-        index = next((i for i, turn in enumerate(turns) if not turn["text"].strip()
-                      or (i > 0 and turn["start"] < turns[i - 1]["end"])), None)
+        index = next((i for i in range(len(turns)) if _needs_join(turns, i)), None)
         if index is None:
             return edits
         target = _join_target(turns, index)
@@ -118,6 +138,8 @@ def _assign_speakers(review):
         else:
             speaker = new_speaker or "new"
         apply_edit(review, {"turnId": turn["id"], "speakerId": speaker})
+        # Keep the guess visible and out of optional joins even on later cleanups.
+        turn["speakerSuggested"] = True
         if speaker == "new":
             new_speaker = turn["speakerId"]
         edits += 1
@@ -129,17 +151,19 @@ def auto_clean(review):
     edits = _repair_structure(review) + _assign_speakers(review)
     turns = review["turns"]
     index = 0
+    chain_seconds = None
     while index + 1 < len(turns):
-        if _fragment_join(turns[index], turns[index + 1]):
-            apply_edit(review, {"turnId": turns[index]["id"], "joinNext": True})
+        turn, following = turns[index:index + 2]
+        if _fragment_join(turn, following, chain_seconds):
+            if chain_seconds is None:
+                chain_seconds = turn["end"] - turn["start"]
+            chain_seconds += following["end"] - following["start"]
+            apply_edit(review, {"turnId": turn["id"], "joinNext": True})
             edits += 1
         else:
+            chain_seconds = None
             index += 1
     _note_speaker_changes(review)
-    # A protected reply can still be physically too short for the dub timeline.
-    for index, turn in enumerate(turns):
-        if round(_slot(turns, index) * 1000) < round(MIN_VOICE_SECONDS * 1000):
-            raise _repair_error(turn)
     return edits
 
 

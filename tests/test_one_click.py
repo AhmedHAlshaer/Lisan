@@ -35,6 +35,66 @@ class AutoCleanTests(unittest.TestCase):
         self.assertEqual(turns[3]["speakerId"], "speaker-2")
         self.assertTrue(turns[1]["overlap"], "the overlap flag stays a note")
 
+    def test_subminimum_slots_are_repaired_and_approved_as_on_main(self):
+        for rows, expected in (
+            ([(1, 0, 3, "Here it"), (1, 3.2, 3.4, "comes")], ["Here it comes"]),
+            ([(1, 0, .2, "Yes."), (1, .25, 2, "I will.")], ["Yes. I will."]),
+            ([(1, 0, .2, "No!"), (1, .25, 2, "I won't.")], ["No! I won't."]),
+            ([(1, 0, 1.5, "Wait."), (1, 2, 2.2, "Hi"), (2, 2.25, 4, "Go.")],
+             ["Wait. Hi", "Go."]),
+            ([(2, 2, 2.2, "Yes."), (2, 2.25, 4, "We are.")], ["Yes. We are."]),
+            ([(1, 0, .25, "I am here"), (1, .28, 2, "Let's go.")], ["I am here Let's go."]),
+        ):
+            with self.subTest(rows=rows):
+                review = review_with([
+                    dict(speakerId=f"speaker-{speaker}", start=start, end=end, text=text)
+                    for speaker, start, end, text in rows
+                ])
+                self.assertTrue(clean_and_approve(review))
+                self.assertTrue(review["approved"])
+                self.assertEqual([turn["text"] for turn in review["turns"]], expected)
+                self.assert_clean_again(review)
+
+    def test_fragment_chain_does_not_stop_at_the_initial_word_limit(self):
+        review = review_with([
+            dict(speakerId="speaker-1", start=start, end=end, text=text)
+            for start, end, text in (
+                (0, .2, "A"), (.3, .5, "very"), (.6, .8, "long"),
+                (.9, 1.1, "and"), (1.2, 3, "winding road."),
+            )
+        ])
+        self.assertTrue(clean_and_approve(review))
+        self.assertEqual([(t["start"], t["end"], t["text"]) for t in review["turns"]],
+                         [(0, 3, "A very long and winding road.")])
+        self.assert_clean_again(review)
+
+    def test_a_guessed_fragment_does_not_join_a_known_speaker(self):
+        for next_start in (2.39, 2.4):
+            with self.subTest(next_start=next_start):
+                review = review_with([
+                    dict(speakerId="speaker-1", start=0, end=2, text="Hello"),
+                    dict(speakerId=None, start=2.1, end=2.3, text="you"),
+                    dict(speakerId="speaker-2", start=next_start, end=4, text="Hi there."),
+                ])
+                if next_start == 2.39:
+                    # An ambiguous, unvoiceable slot needs a human edit, not a forced guess.
+                    with self.assertRaisesRegex(ReviewError, "2.10 s"):
+                        clean_and_approve(review)
+                else:
+                    self.assertTrue(clean_and_approve(review))
+                    self.assertEqual([t["speakerId"] for t in review["turns"]],
+                                     ["speaker-1", "speaker-2", "speaker-2"])
+                    self.assert_clean_again(review)
+                self.assertEqual([t["text"] for t in review["turns"]], ["Hello", "you", "Hi there."])
+
+    def test_sentence_endings_before_closing_quotes_and_brackets_are_kept(self):
+        for reply in ('"Yes."', "Yes.'", "Yes?”", "Yes!’", "Yes.…»", "Yes.)", "Yes.]", '("Yes.")'):
+            with self.subTest(reply=reply):
+                self.assert_clean_again(review_with([
+                    dict(speakerId="speaker-1", start=0, end=.2, text=reply),
+                    dict(speakerId="speaker-1", start=.4, end=2, text="Go."),
+                ]))
+
     def test_sintel_fragment_uses_spoken_duration_not_the_slot(self):
         review = review_with([
             {"speakerId": "speaker-1", "start": 43.2, "end": 43.5, "text": "A"},
@@ -103,8 +163,8 @@ class AutoCleanTests(unittest.TestCase):
 
         auto_clean(review)
 
-        turn, = review["turns"]
-        self.assertEqual(turn["text"], "A very dangerous quest.")
+        self.assertEqual([turn["text"] for turn in review["turns"]], ["A", "very", "dangerous quest."])
+        self.assertTrue(review["turns"][1]["speakerSuggested"])
         self.assert_clean_again(review)
 
     def assert_clean_again(self, review):
