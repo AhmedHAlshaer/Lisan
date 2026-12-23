@@ -24,9 +24,12 @@ from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, w
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
 from app.voice.designed import validate_genders
+from app.voice.generate import VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
+DIALOGUE_STEM_NAME = "dialogue.wav"
+GENDER_CACHE_VERSION = 2
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.
 # Transcripts whose name lookup failed this session; every dialect then translates without names.
@@ -94,7 +97,7 @@ class LocalStages:
         # Text edits, name substitutions and dialect choices cannot change an audio vote.
         # Retime or reassign a speaker and the old votes no longer apply.
         cues = [(turn["speakerId"], turn["start"], turn["end"], turn["overlap"]) for turn in review["turns"]]
-        digest = hashlib.sha256(json.dumps(cues).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([GENDER_CACHE_VERSION, cues]).encode()).hexdigest()
         root = self.names_dir.parent if self.names_dir is not None else wav.parent
         return root / "speaker-genders" / f"{review['sourceId']}-{digest}.json"
 
@@ -139,7 +142,8 @@ class LocalStages:
         with TemporaryDirectory(prefix="speaker-genders-") as work:
             transcript = Path(work) / "review.json"
             save_review(transcript, review)
-            result = self.run(self.voice_runtime()[0], "voice.genders", audio, transcript, timeout=900)
+            pitch_options = ("--separated-dialogue",) if audio != wav else ()
+            result = self.run(self.voice_runtime()[0], "voice.genders", audio, transcript, *pitch_options, timeout=900)
         return validate_genders(json.loads(result), review)
 
     def names(self, review):
@@ -204,7 +208,11 @@ class LocalStages:
         else:
             for take in voice["takes"]:
                 turn_id = take["turnId"]
-                if (turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
+                # Older checkpoints may contain a silent conversion fallback.
+                conversion_tracked = ("--convert-to-actor" not in self.voice_options
+                                      or take["provider"].endswith("+seed-vc"))
+                if (conversion_tracked and VOICE_NOT_MATCHED not in take["checks"]
+                        and turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
                         and manifest.job_path(job, take["audioPath"]).is_file()):
                     reusable[turn_id] = take
 
@@ -286,15 +294,16 @@ class LocalStages:
                 logging.warning("No saved speaker genders for this dub; copying actors where needed.")
             save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
+            pitch_options = ("--separated-dialogue",) if wav.name == DIALOGUE_STEM_NAME else ()
             self.run(python, "voice", job, job / "review.json", dialect, adaptation,
                      "--source-wav", wav, "--provider", provider,
                      "--speaker-genders", gender_input,
-                     "--output", str(output.relative_to(job)), *self.voice_options, timeout=3600)
+                     "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options, timeout=3600)
             return manifest.read_manifest(output, review, dialect, pending, job)
 
     def dialogue_stem(self, wav):
         """Clone voices from separated dialogue when the separator is installed; else the mix."""
-        stem = wav.with_name("dialogue.wav")
+        stem = wav.with_name(DIALOGUE_STEM_NAME)
         if stem.is_file():
             return stem
         if self.separator_model is None or not self.separator_model.is_file():
@@ -396,6 +405,8 @@ class DubJob:
             result.update(videoUrl=self.url + "/preview" + version,
                           downloadUrl=self.url + "/download" + version, keptOriginal=self.kept,
                           needsReview=self.needs_review)
+            result["voiceNotMatchedCount"] = sum(
+                row["reason"] == VOICE_NOT_MATCHED for row in self.needs_review)
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.error:
@@ -555,8 +566,8 @@ class DubJobs:
             job.kept = kept
             job.needs_review = [
                 {"turnId": take["turnId"], "reason": next(
-                    (issue for issue in SOFT_SCREENING_ISSUES if issue in take["checks"]), "best_effort")}
-                for take in voice["takes"] if "best_effort" in take["checks"]
+                    (issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in take["checks"]), "best_effort")}
+                for take in voice["takes"] if {"best_effort", VOICE_NOT_MATCHED}.intersection(take["checks"])
             ]
             job.published += 1
             next_stage = "done"

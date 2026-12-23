@@ -6,7 +6,7 @@ import unittest
 import wave
 from pathlib import Path
 
-from app.voice.generate import Strategy, generate_takes, transcribe_once
+from app.voice.generate import TakeError, Strategy, generate_takes, transcribe_once
 from unittest import mock
 
 from app.voice import local
@@ -201,8 +201,8 @@ class VoiceStageTests(unittest.TestCase):
                                     alternate_references=alternate)
             self.assertEqual(screened, ["1-1.wav", "1-2.wav", "1-3.wav"])
             self.assertEqual(provider.calls, [("a.wav", Strategy.DEFAULT),
-                                              ("a-alt.wav", Strategy.CLEAR_SPEECH),
-                                              ("a-alt.wav", Strategy.CLEAR_SPEECH)])
+                                              ("a.wav", Strategy.CLEAR_SPEECH),
+                                              ("a.wav", Strategy.CLEAR_SPEECH)])
             self.assertEqual(len(result["takes"]), 1)
             self.assertEqual(result["failures"], [])
             self.assertIn("fixed_length_decode_complete", result["takes"][0]["checks"])
@@ -321,10 +321,16 @@ class VoiceStageTests(unittest.TestCase):
         class Provider:
             name = "test"
 
+            def can_convert(self, reference):
+                return reference is not None
+
             def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
                 calls.append((reference.name, strategy))
                 result, _, *named = outcomes[attempt - 1]
                 self.name = named[0] if named else "test"
+                if isinstance(result, TakeError):
+                    raise result
+                self.voice_not_matched = self.name == "unmatched"
                 if isinstance(result, StopReason):
                     return result
                 with wave.open(str(path), "wb") as stream:
@@ -349,16 +355,76 @@ class VoiceStageTests(unittest.TestCase):
                                  ("a.wav", Strategy.FIT_CUE)])
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
 
-    def test_overrun_with_wrong_words_fits_the_cue_on_the_alternate(self):
+    def test_overrun_with_wrong_words_fits_the_cue_on_the_primary(self):
         calls, _ = self.run_line_attempts([(3.0, "كلام تاني خالص"), (1.0, "بدنا نخيم هون")])
-        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.FIT_CUE)])
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a.wav", Strategy.FIT_CUE)])
 
-    def test_decoder_failure_on_the_alternate_returns_to_the_primary(self):
+    def test_decoder_failure_keeps_the_primary(self):
         calls, manifest = self.run_line_attempts([
             (1.0, "كلام تاني خالص"), (StopReason.REPETITION_GUARD, None), (1.0, "بدنا نخيم")])
-        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.CLEAR_SPEECH),
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a.wav", Strategy.CLEAR_SPEECH),
                                  ("a.wav", Strategy.STABLE_DECODE)])
         self.assertIn("best_effort", manifest["takes"][0]["checks"])
+
+    def test_unconfirmed_reference_tries_alternate_then_returns_to_primary(self):
+        error = TakeError("unconfirmed_reference_speech")
+        calls, manifest = self.run_line_attempts([(error, None), (error, None), (1.0, "بدنا نخيم هون")])
+        self.assertEqual(calls, [("a.wav", Strategy.DEFAULT), ("a-alt.wav", Strategy.CLEAR_SPEECH),
+                                 ("a.wav", Strategy.CLEAR_SPEECH)])
+        self.assertEqual(len(manifest["takes"]), 1)
+
+    def test_unmatched_take_gets_fresh_attempts_then_review_flag(self):
+        calls, manifest = self.run_line_attempts([(1.0, "بدنا نخيم هون", "unmatched")] * 3)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("voice not matched", manifest["takes"][0]["checks"])
+
+    def test_actor_pitch_overrules_wrong_design_gender(self):
+        import numpy as np
+        from app.voice.designed import design_gender, voice_descriptions
+        from app.voice.genders import speaker_pitches
+
+        rate = 8000
+        signal = 0.3 * np.sin(2 * np.pi * 260 * np.arange(rate) / rate)
+        turns = [{"speakerId": "a", "start": 0, "end": 1}]
+        pitches = speaker_pitches(signal, rate, turns)
+        self.assertAlmostEqual(pitches["a"], 260, delta=5)
+        self.assertRegex(voice_descriptions({"a": design_gender("male", pitches["a"])}, turns, pitches)["a"], r"^female, .*high pitch$")
+
+    def test_low_pitch_descriptions_use_every_variant_at_most_once(self):
+        from app.voice.designed import VARIANTS, voice_descriptions
+
+        genders = dict.fromkeys("abcdefghi", "male")
+        pitches = dict.fromkeys("abcd", 95)
+        descriptions = voice_descriptions(genders, [], pitches)
+        self.assertEqual(len(set(descriptions[s] for s in "abcd")), 4)
+        self.assertEqual(set(descriptions.values()), set(VARIANTS["male"]))
+        self.assertTrue(descriptions["d"].endswith("very low pitch"))
+
+    def test_speaker_levels_are_anchored_to_original_dialogue(self):
+        import numpy as np
+        from app.export import render
+
+        tone = np.tile([[1., 1.], [-1., -1.]], (2400, 1))
+        bed = tone * 0.25
+        original = bed + tone * 10 ** (-29.9 / 20)
+        anchor = render.dialogue_level(original, bed, [(0, len(tone) / render.RATE)])
+        takes = [({"speakerId": speaker}, tone * 10 ** (db / 20))
+                 for speaker, db in [("a", -12.1), ("a", -11.7), ("a", -12.6), ("b", -20.1)]]
+        for _, samples in render.match_speaker_levels(takes, anchor):
+            self.assertAlmostEqual(20 * np.log10(render.speech_level(samples)), -29.9,
+                                   delta=render.LOUDNESS_TOLERANCE_DB)
+
+    def test_final_takes_match_speaker_median_loudness(self):
+        import numpy as np
+        from app.export.render import LOUDNESS_TOLERANCE_DB, match_speaker_levels, speech_level
+
+        cue = {"speakerId": "a"}
+        signal = np.tile([[0.1, 0.1], [-0.1, -0.1]], (2400, 1))
+        matched = match_speaker_levels([(cue, signal * gain) for gain in (0.5, 1, 2)])
+        target = speech_level(signal)
+        for _, samples in matched:
+            self.assertLessEqual(abs(20 * np.log10(speech_level(samples) / target)), LOUDNESS_TOLERANCE_DB)
+            self.assertLess(np.max(np.abs(samples)), 1)
 
     def test_close_take_is_kept_as_best_effort_after_every_attempt_fails(self):
         _, manifest = self.run_line_attempts([(1.0, "بدنا نخييييييييييم هون"), (1.0, "بدنا"), (1.0, "كلام تاني")])
@@ -378,7 +444,7 @@ class VoiceStageTests(unittest.TestCase):
         calls, manifest = self.run_line_attempts(
             [(1.0, "بدنا نخيم هون س")] * 3 + [(1.0, "بدنا نخيم هون")])
         self.assertEqual(calls, [("a.wav", Strategy.DEFAULT)] +
-                         [("a-alt.wav", Strategy.CLEAR_SPEECH)] * 3)
+                         [("a.wav", Strategy.CLEAR_SPEECH)] * 3)
         self.assertNotIn("best_effort", manifest["takes"][0]["checks"])
 
     def test_ending_only_failures_keep_the_best_take_for_review_after_two_extra_attempts(self):

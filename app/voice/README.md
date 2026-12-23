@@ -45,9 +45,9 @@ dropped from what is voiced and screened.
 
 The stage tries each confirmed line up to three times with the same approved
 words and speaker. On a cue overrun, OmniVoice targets a shorter duration and
-Chatterbox uses a smaller token budget. A transcript or ending failure can
-switch to the alternate clip of the same speaker. Decoder and stop failures
-retry with more conservative sampling on the primary clip. Once a line has
+Chatterbox uses a smaller token budget. Retries keep the primary reference and
+vary seed and sampling strategy. Only unconfirmed reference speech triggers a
+switch to the alternate; the same error there switches back to the primary. Once a line has
 overrun, later attempts keep the shorter cue target. With explicit `--references`, a retry
 uses the supplied reference.
 
@@ -114,8 +114,7 @@ designed voice, so `{}` there means every speaker copies their actor.
 
 The gender classifier also screens each take of a copied actor. A take is rejected
 as `wrong_voice` when the classifier is at least 80% sure it has the other gender's
-voice. The retry uses the speaker's alternate reference, and such a take is never
-kept as best effort. Speakers whose gender is unclear, designed voices and takes
+voice. The retry keeps the reference, and such a take is never kept as best effort. Speakers whose gender is unclear, designed voices and takes
 under 0.5 s are not screened.
 
 ### Cleaning the actors' samples
@@ -140,23 +139,29 @@ once by running the voice stage with `--clean-references` from a terminal.
 the wording, timing and pronunciation the voice model gave it. Screening checks the
 converted take, and its `provider` reads, for example, `omnivoice+seed-vc`. The voice
 CLI leaves it off unless asked; the server turns it on (`--no-convert-to-actor` turns
-it off). A speaker without an actor sample is left as voiced.
+it off).
 
 Seed-VC invents sound where a take is silent, such as a burst just after the last
 word, so a converted take keeps the original's length and only sounds within 40 ms
 of the original's speech (10 ms frames within 50 dB of its loudest, with 10 ms
 fades). Seed-VC can also blur a short line, such as a one-word greeting or a name,
 past recognition. Each converted take is therefore transcribed and screened like any
-take; one that no longer says its line keeps the provider's voice, and its
-`provider` has no `+seed-vc`.
+take, but judged against its own unconverted take, not a perfect transcript.
+A best-effort take can stay converted. A conversion that loses words or negations,
+introduces hard issues, or drops similarity by more than 0.05 is rejected.
+Plain takes with hard screening failures skip conversion. Other takes get up to
+two Seed-VC attempts with different seeds. A failed conversion can trigger fresh
+synthesis only while the worker is running and an actor sample is available.
 
 Seed-VC runs in its own runtime, `$voice_home/seedvc-venv` by default
 (`--seedvc-python`), from a Seed-VC checkout in `$voice_home/seed-vc-src`
 (`--seed-vc`), and writes its log to `conversion.log` in the job directory. If it
-doesn't start within 10 minutes, the stage uses the unconverted voices. A take that
-fails to convert stays as voiced. If one take takes longer than 2 minutes, the stage
-stops Seed-VC and every later take stays as voiced, so a stuck worker can't hold up
-the dub. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
+doesn't start within 10 minutes, or a conversion takes longer than 2 minutes,
+the stage stops waiting for Seed-VC. Any accepted take left unconverted when
+conversion was requested (including missing actor samples) has the
+`voice not matched` manifest check and appears under “Check this line” in the
+dub. The run summary counts these exceptions, and a rerun screens flagged
+lines again rather than reusing them. On 2026-12-20, Replica Harf EG takes converted this way were preferred by
 ear over both plain designed voices and copied actors, on two Egyptian clips.
 
 ### Comparing the approaches by ear
@@ -187,9 +192,15 @@ With `--voices designed` (the default) every speaker is voiced from a clean desi
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
-chosen only when at least 65% of the vote agrees. OmniVoice then designs one sample
-per speaker from a distinct description of that gender ("male, middle-aged, low
-pitch"; the speaker who talks most gets the first) and every line is spoken from it.
+chosen only when at least 65% of the vote agrees. On separated dialogue only,
+median F0 above 200 Hz chooses female and below 135 Hz chooses male, overriding
+a conflicting vote. The inclusive 135–200 Hz band keeps the classifier label
+(or leaves it unknown if the vote was inconclusive). With no dialogue stem, the
+classifier alone decides. Translation and voice design use the same gender
+decision; pitch also helps select a distinct description within that gender.
+For standalone voice runs, pass `--separated-dialogue` only when the source WAV
+is a dialogue stem. OmniVoice designs one sample per description, reused across
+that speaker's lines.
 
 The first voice pass of a job settles its voices once in `designed-voices.json`
 (created only if absent, never replaced; a pass that loses a race uses the winner's voices) with each pass's samples in a fresh folder under `designed-voices/`; those

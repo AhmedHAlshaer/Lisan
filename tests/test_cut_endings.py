@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy
 
 from app.voice import local
-from app.voice.generate import Strategy, generate_takes, retry_strategy
+from app.voice.generate import Strategy, VOICE_NOT_MATCHED, generate_takes, retry_strategy
 from tools import take_selection
 from test_voice import audio, inputs
 
@@ -64,12 +64,32 @@ class CutEndingTests(unittest.TestCase):
                     self.assertFalse(take_selection.has_cut_ending(
                         numpy.pad(take, (800, 800)), rate, has_fade=True))
 
+    def test_cut_plain_take_is_rejected_before_conversion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result, strategies, conversions = self.generate_cut_then_retry(
+                Path(folder), True, conversion="quiet", quiet_cut=True)
+        self.assertEqual(strategies, [Strategy.DEFAULT, Strategy.EXTEND_ENDING])
+        self.assertEqual(conversions, [2])
+        self.assertEqual(len(result["takes"]), 1)
+
     def test_converted_take_uses_only_peak_rule(self):
-        for converted in (False, True):
-            with self.subTest(converted=converted), tempfile.TemporaryDirectory() as folder:
-                result, _ = self.generate_cut_then_retry(
-                    Path(folder), False, converted=converted, quiet_cut=True)
-                self.assertEqual(len(result["takes"]), int(converted))
+        for ending in ("quiet", "loud"):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as folder:
+                result, _, conversions = self.generate_cut_then_retry(
+                    Path(folder), False, conversion=ending, clean_plain=True)
+                self.assertEqual(conversions, [1] if ending == "quiet" else [1, 2, 3])
+                self.assertEqual(len(result["takes"]), int(ending == "quiet"))
+                if ending == "loud":
+                    self.assertIn("cut_ending", result["failures"][0]["reason"])
+
+    def test_conversion_unavailable_still_screens_kept_plain_audio_with_fade_rule(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result, strategies, _ = self.generate_cut_then_retry(
+                Path(folder), True, conversion_unavailable=True, quiet_cut=True)
+        self.assertEqual(strategies, [Strategy.DEFAULT, Strategy.EXTEND_ENDING])
+        self.assertEqual(len(result["takes"]), 1)
+        self.assertIn(VOICE_NOT_MATCHED, result["takes"][0]["checks"])
+        self.assertNotIn("best_effort", result["takes"][0]["checks"])
 
     def test_cut_threshold_has_margin(self):
         rate = 8000
@@ -95,7 +115,7 @@ class CutEndingTests(unittest.TestCase):
     def test_screening_retries_even_with_perfect_text_and_never_keeps_a_cut(self):
         for clean_retry in (True, False):
             with self.subTest(clean_retry=clean_retry), tempfile.TemporaryDirectory() as folder:
-                result, strategies = self.generate_cut_then_retry(Path(folder), clean_retry)
+                result, strategies, _ = self.generate_cut_then_retry(Path(folder), clean_retry)
                 expected = [Strategy.DEFAULT, Strategy.EXTEND_ENDING]
                 if not clean_retry:
                     expected.append(Strategy.EXTEND_ENDING)
@@ -105,34 +125,52 @@ class CutEndingTests(unittest.TestCase):
                     self.assertIn("cut_ending", result["failures"][0]["reason"])
 
     @staticmethod
-    def generate_cut_then_retry(root, clean_retry, *, converted=False, quiet_cut=False):
-        was_converted = converted
+    def generate_cut_then_retry(root, clean_retry, *, conversion=None, conversion_unavailable=False,
+                                quiet_cut=False, clean_plain=False):
         review, adapted, refs = inputs()
         for line in adapted["lines"][1:]:
             line["issues"] = ["uncertain"]
         audio(root / "a.wav")
         script = adapted["lines"][0]["text"]
         strategies = []
+        conversions = []
+
+        def write_take(path, *, quiet=False, clean=False):
+            speech = 12000 * numpy.sin(numpy.arange(4000) * numpy.pi / 20)
+            if quiet:
+                speech[800:1600] = 0  # Pause between words.
+                speech[-1600:] *= 0.1
+                speech[-800:] *= numpy.linspace(1, 0, 800)
+            if clean:
+                speech[-960:] *= numpy.linspace(1, 0, 960) ** 4
+            with wave.open(str(path), "wb") as stream:
+                stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                stream.writeframes(numpy.pad(speech, (800, 800)).astype("<i2").tobytes())
 
         class Provider:
             name = "test"
             checks_cut_ending = True
-            converted = was_converted
 
             def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
                 strategies.append(strategy)
-                speech = 12000 * numpy.sin(numpy.arange(4000) * numpy.pi / 20)
-                if quiet_cut:
-                    speech[800:1600] = 0  # Pause between words.
-                    speech[-1600:] *= 0.1
-                    if not self.converted:
-                        speech[-800:] *= numpy.linspace(1, 0, 800)
-                if clean_retry and attempt > 1:
-                    speech[-960:] *= numpy.linspace(1, 0, 960) ** 4
-                with wave.open(str(path), "wb") as stream:
-                    stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-                    stream.writeframes(numpy.pad(speech, (800, 800)).astype("<i2").tobytes())
+                write_take(path, quiet=quiet_cut, clean=clean_plain or (clean_retry and attempt > 1))
                 return take_selection.StopReason.FIXED_LENGTH_COMPLETE
 
-        return generate_takes(root, review, "palestinian", adapted, refs[:1], Provider(),
-                              lambda _: script), strategies
+        class ConvertingProvider(Provider):
+            def can_convert(self, reference):
+                return reference is not None
+
+            def synthesize_screened(self, line, reference, dialect, attempt, path, *, strategy, eligible):
+                stop = self.synthesize(line, reference, dialect, attempt, path, strategy=strategy)
+                self.voice_not_matched = not eligible(path, stop)
+                if not self.voice_not_matched:
+                    conversions.append(attempt)
+                    # The quiet ending triggers only the fade rule; the loud
+                    # ending triggers the peak rule even after conversion.
+                    write_take(path, quiet=conversion == "quiet")
+                return stop
+
+        provider = ConvertingProvider() if conversion else Provider()
+        result = generate_takes(root, review, "palestinian", adapted, refs[:1], provider, lambda _: script,
+                                conversion_unavailable=conversion_unavailable)
+        return result, strategies, conversions
