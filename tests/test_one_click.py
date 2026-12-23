@@ -78,7 +78,7 @@ class AutoCleanTests(unittest.TestCase):
                 ])
                 if next_start == 2.39:
                     # An ambiguous, unvoiceable slot needs a human edit, not a forced guess.
-                    with self.assertRaisesRegex(ReviewError, "2.10 s"):
+                    with self.assertRaisesRegex(ReviewError, r"2\.10 s.*Open Edit, fix it, then press Dub it again"):
                         clean_and_approve(review)
                 else:
                     self.assertTrue(clean_and_approve(review))

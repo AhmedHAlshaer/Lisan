@@ -77,7 +77,7 @@ def _is_fragment(turn, chain_seconds=None):
 
 
 def _fragment_join(turn, following, chain_seconds):
-    return (not turn.get("speakerSuggested") and not following.get("speakerSuggested")
+    return (not turn.get("speakerGuessedByCleanup") and not following.get("speakerGuessedByCleanup")
             and turn["speakerId"] == following["speakerId"]
             and following["start"] < turn["end"] + FRAGMENT_MAX_GAP_SECONDS
             and _is_fragment(turn, chain_seconds))
@@ -138,8 +138,9 @@ def _assign_speakers(review):
         else:
             speaker = new_speaker or "new"
         apply_edit(review, {"turnId": turn["id"], "speakerId": speaker})
-        # Keep the guess visible and out of optional joins even on later cleanups.
+        # Keep the guess visible, but distinguish it from analyzer suggestions.
         turn["speakerSuggested"] = True
+        turn["speakerGuessedByCleanup"] = True
         if speaker == "new":
             new_speaker = turn["speakerId"]
         edits += 1
