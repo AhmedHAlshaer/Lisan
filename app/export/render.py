@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
+from ..pacing import slot_ends
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
 
 RATE = 48_000
@@ -69,7 +70,7 @@ def _decode(path, wav, message, *, soundtrack=False):
     return samples, duration
 
 
-def end_cues_with_clip(takes, slot_ends, duration, review_end=None):
+def end_cues_with_clip(takes, slots, duration, review_end=None):
     """End the last cue with the clip when it overruns by decode slack; refuse a real overrun.
 
     Decoded AAC can run a few milliseconds past the container, so the reviewed
@@ -80,10 +81,10 @@ def end_cues_with_clip(takes, slot_ends, duration, review_end=None):
     if any(end is not None and duration + CUE_END_TOLERANCE < end for end in (takes[-1]["end"], review_end)):
         raise ValueError("A reviewed cue extends beyond the original MP4. Check the approved timeline.")
     if takes[-1]["end"] <= duration:
-        return takes, slot_ends
+        return takes, slots
     last = takes[-1]["turnId"]
     return ([*takes[:-1], dict(takes[-1], end=duration)],
-            {**slot_ends, last: min(slot_ends[last], duration)})
+            {**slots, last: min(slots[last], duration)})
 
 
 def fit_take(samples, room, turn_id, *, is_last):
@@ -271,9 +272,6 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
     source = Path(source).resolve()
     takes = validate_takes(takes_manifest, review, dialect, job_dir)
     turns = review["turns"]
-    # A take may run into silence, never into the next reviewed line, voiced or not.
-    slot_ends = {turn["id"]: turns[i + 1]["start"] if i + 1 < len(turns) else turn["end"]
-                 for i, turn in enumerate(turns)}
     target = job_dir / OUTPUT_NAME
     output_path = target.resolve()
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
@@ -303,7 +301,9 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
              "The export helper could not compile. Check the installed Swift tools.")
         source_error = "The original MP4 is unreadable or has no playable audio and video."
         info = _inspect(helper, source, source_error)
-        takes, slot_ends = end_cues_with_clip(takes, slot_ends, info["duration"], turns[-1]["end"])
+        # A take may run into silence, never into the next reviewed line, voiced or not; the last to the clip end.
+        takes, slots = end_cues_with_clip(takes, slot_ends(turns, info["duration"]), info["duration"],
+                                          turns[-1]["end"])
         decoded, _ = _decode(source, work / "decoded.wav", source_error, soundtrack=True)
         original = _source_audio(decoded, info)
 
@@ -313,7 +313,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
                                         f"Cannot decode audio for {cue['turnId']}. Retry voice generation.")
             if abs(duration - cue["duration"]) > 1 / RATE:
                 raise ValueError(f"Decoded audio duration changed for {cue['turnId']}. Retry voice generation.")
-            following = slot_ends[cue["turnId"]]
+            following = slots[cue["turnId"]]
             room = round(max(cue["end"], following) * RATE) - round(cue["start"] * RATE)
             samples = fit_take(samples, room, cue["turnId"], is_last=index + 1 == len(takes))
             dialogue.append((dict(cue, slotEnd=following), samples))

@@ -242,7 +242,7 @@ class TimingRetakeTests(unittest.TestCase):
         english = [(0.1, 2.86)]
         before = measure.compare_runs(english, measure.detect_runs(audio))
         # One line gives no paid synthesis quota; the stretch still fits the CPS cap.
-        text = ("مرحبا " * 8).strip()
+        text = ("مرحبا " * 5).strip()  # natural pace leaves room to stretch without passing MAX_SQUEEZE
         line = dict(text=text, speakerId="s", start=0, end=4)
         for transcript in (text, "مرحبا"):
             heard = []

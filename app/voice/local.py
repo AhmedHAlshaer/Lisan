@@ -7,9 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
-from tools.take_selection import OMNIVOICE_PADDING_SECONDS, StopReason, generation_stop
+from tools.take_selection import StopReason, generation_stop
 
-from app.pacing import natural_seconds, syllable_floor
+from app.pacing import PHRASE_SEED_KEY, natural_seconds, speech_room, squeeze_floor, syllable_floor
 from app.timing.policy import TARGET_SPEECH_KEY
 
 from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
@@ -68,9 +68,13 @@ def chatterbox_settings(line, strategy):
 
 
 def omnivoice_duration(line, requested):
-    """Clamp any requested speech duration (including a timing retake) to the same bounds."""
-    room = max(0.0, cue_frames(line) / EXPORT_RATE - 2 * OMNIVOICE_PADDING_SECONDS)
-    return min(room, max(syllable_floor(line["text"]), requested))
+    """Clamp any requested speech duration (including a timing retake) to the same bounds.
+
+    The room never wins over the squeeze floor: a line too long for its room is spoken at
+    the fastest natural pace and is left for screening and timing to report, never rushed.
+    """
+    room = speech_room(cue_frames(line) / EXPORT_RATE)
+    return max(squeeze_floor(line["text"]), min(room, max(syllable_floor(line["text"]), requested)))
 
 
 def omnivoice_options(line, attempt, strategy):
@@ -355,6 +359,8 @@ class OmniVoice:
                         (signal, rate), ref_text=prompt_text,
                     )
                 options = omnivoice_options(line, attempt, strategy)
+                if PHRASE_SEED_KEY in line:
+                    self.torch.manual_seed(line[PHRASE_SEED_KEY])  # every phrase of a line in one voice
                 signal, = model.generate(
                     text=line["text"], language=self.languages[dialect],
                     voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,

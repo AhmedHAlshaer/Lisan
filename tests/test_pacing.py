@@ -386,7 +386,7 @@ class ShorterLineTests(unittest.TestCase):
             local.translate("egyptian", plain, ["t1"])
         self.assertNotIn("maxArabicLetters", payloads[0]["prompt"].split("im_start|>user")[0])
 
-    def test_the_manifest_keeps_old_wording_and_a_human_edit_drops_it(self):
+    def test_the_manifest_keeps_old_wording_until_a_reviewer_rewrites_the_line(self):
         from app.dialect.adapt import review_line
 
         review = review_of((0.0, 1.0, "Hi."))
@@ -398,6 +398,8 @@ class ShorterLineTests(unittest.TestCase):
             broken["lines"][0]["oldWording"] = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_manifest(broken, review, "egyptian")
+        confirmed = review_line(adapted, review, "t1", SHORTER)  # as one-click confirms a flagged line
+        self.assertEqual(confirmed["lines"][0]["oldWording"], TOO_LONG)
         edited = review_line(adapted, review, "t1", FINE)
         self.assertNotIn("oldWording", edited["lines"][0])
 

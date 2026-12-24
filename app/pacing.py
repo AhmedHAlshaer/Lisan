@@ -6,6 +6,9 @@ translator is told fits is the line the voice stage can say in the same room.
 
 import re
 import unicodedata
+import wave
+
+from tools.take_selection import OMNIVOICE_PADDING_SECONDS
 
 NATURAL_LEAD_SECONDS = 0.35  # Allow for the start and release of the line.
 NATURAL_CHARS_PER_SECOND = 13  # Preserve the existing pace for longer scripts.
@@ -13,6 +16,19 @@ SYLLABLE_SECONDS = 0.28  # Give short Arabic syllables time to articulate.
 HEAVY_SYLLABLE_EXTRA = 0.35  # Long vowels, tanween and gemination take extra time.
 SHORT_LINE_FLOOR_LIMIT = 1.5  # Don't change normal pacing once the character budget reaches this.
 _ARABIC_WORD = re.compile(r"[ء-غف-يٱ][ء-غف-يٱً-ْٰ]*")  # Arabic letters plus vowel marks.
+# The owner's liked Sintel dub peaked at 1.25x on 1 line of 13 and the rushed Elephants line was 1.96x;
+# 1.15 keeps every line clearly below the liked dub's worst, leaving room for the estimate's error.
+MAX_SQUEEZE = 1.15
+HESITATION_PAUSE_SECONDS = 0.25  # The timing detector's own pause length: audible, yet no stall.
+PHRASES_KEY = "pausePhrases"  # provider input: Arabic phrases to voice with a pause between them
+PHRASE_SEED_KEY = "phraseSeed"  # provider input: one seed for every phrase of a line, so one voice
+_HESITATION = re.compile(
+    r",\s*I mean\b|\bI mean\s*,"  # a self-correction set off by commas
+    r"|\b(\w+)\s*(?:,|—|–|--?)\s*\1\b"  # a repeated word: "we, we", "I—I"
+    r"|\b(?:uh+|um+|uhm+)\b"  # spoken fillers
+    r"|\.\.\.|…|—|--",  # trailing off or breaking off
+    re.IGNORECASE)
+_ARABIC_PAUSE = re.compile(r"[،,…—–]|\.{2,}")  # Arabic and Latin commas, ellipses and dashes
 
 
 def spoken_script(text):
@@ -49,29 +65,50 @@ def natural_seconds(text):
     return max(syllable_floor(text), NATURAL_LEAD_SECONDS + len(text.strip()) / NATURAL_CHARS_PER_SECOND)
 
 
-def slot_ends(turns, media_end=None):
-    """A take may run on into the silence before the next reviewed line starts."""
-    return {turn["id"]: max(turn["end"], turns[index + 1]["start"]) if index + 1 < len(turns) else turn["end"]
-            for index, turn in enumerate(turns)}
-
-
-MAX_SQUEEZE = None
-HESITATION_PAUSE_SECONDS = None
-PHRASES_KEY = "pausePhrases"
-PHRASE_SEED_KEY = "phraseSeed"
-
-
 def squeeze_floor(text):
-    raise NotImplementedError
+    """The shortest time `text` may be given: its natural length spoken MAX_SQUEEZE times faster."""
+    return natural_seconds(text) / MAX_SQUEEZE
+
+
+def speech_room(seconds):
+    """Speech that fits a slot of `seconds` once the provider's padding is left at both ends."""
+    return max(0.0, seconds - 2 * OMNIVOICE_PADDING_SECONDS)
+
+
+def fits_room(text, seconds):
+    """True when `text` can be said within a slot of `seconds` without passing MAX_SQUEEZE."""
+    return squeeze_floor(spoken_script(text)) <= speech_room(seconds)
+
+
+def slot_ends(turns, media_end=None):
+    """Each line may run on into the silence before the next line, and the last to the media's end.
+
+    Without a known `media_end` the last line keeps its own end.
+    """
+    following = [turn["start"] for turn in turns[1:]] + [turns[-1]["end"] if media_end is None else media_end]
+    return {turn["id"]: max(turn["end"], end) for turn, end in zip(turns, following)}
 
 
 def media_seconds(path):
-    raise NotImplementedError
+    """The length of a PCM WAV in seconds, or None when it cannot be read (the last slot then keeps its cue)."""
+    try:
+        with wave.open(str(path), "rb") as stream:
+            return stream.getnframes() / stream.getframerate()
+    except (OSError, EOFError, wave.Error, ZeroDivisionError):
+        return None
 
 
 def hesitates(english):
-    raise NotImplementedError
+    """True when an English line hesitates or corrects itself ("You, I mean, we, we could...")."""
+    return bool(_HESITATION.search(english))
 
 
 def pause_phrases(english, arabic):
-    raise NotImplementedError
+    """The Arabic phrases to voice with a pause between them, or None for a line spoken in one go.
+
+    Pauses go only where the Arabic itself has pause punctuation, and only when the English hesitates.
+    """
+    if not hesitates(english):
+        return None
+    phrases = [phrase for phrase in _ARABIC_PAUSE.split(arabic) if phrase.strip()]
+    return [phrase.strip() for phrase in phrases] if len(phrases) > 1 else None

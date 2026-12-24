@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from app.pacing import squeeze_floor
 from app.timing import fit, measure, retake
 from app.voice import __main__ as cli
 from app.voice.generate import VOICE_NOT_MATCHED
@@ -61,9 +62,11 @@ class TimingReviewTests(unittest.TestCase):
     def test_stretch_combined_speed_and_cps_caps(self):
         _, _, edit = self.improve(original_length=2.44)
         self.assertLessEqual(edit.call_args.args[1], 1.30 * 2 / 2.44 + 1e-9)
-        _, _, edit = self.improve(text="ب" * 33)
-        self.assertLessEqual(edit.call_args.args[1], 17 * 2 / 33 + 1e-9)
-        _, _, edit = self.improve(text="ب" * 34)
+        # Natural Arabic pace is slower than the CPS cap, so MAX_SQUEEZE binds first on a 2.1 s take.
+        _, _, edit = self.improve(text="ب" * 25)
+        self.assertLessEqual(edit.call_args.args[1], 2.1 / squeeze_floor("ب" * 25) + 1e-9)
+        self.assertLess(edit.call_args.args[1], 17 * 2 / 25)
+        _, _, edit = self.improve(text="ب" * 27)
         edit.assert_not_called()
 
     def test_does_not_pay_for_known_voice_refusal_or_near_identical_target(self):

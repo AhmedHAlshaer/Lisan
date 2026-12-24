@@ -24,8 +24,9 @@ class CutEndingTests(unittest.TestCase):
                     self.assertGreater(local.omnivoice_options(line, attempt, Strategy.FIT_CUE)["duration"], old)
                 longer = local.omnivoice_options(line, 2, retry_strategy(["cut_ending"]))["duration"]
                 self.assertGreater(longer, local.natural_seconds(text))
+                # A 0.8 s cue cannot hold the line at a natural pace: the squeeze floor wins over the room.
                 self.assertAlmostEqual(local.omnivoice_options(dict(line, end=0.8), 3,
-                                                              Strategy.FIT_CUE)["duration"], 0.6)
+                                                              Strategy.FIT_CUE)["duration"], pacing.squeeze_floor(text))
 
     def test_closed_short_words_get_enough_time(self):
         self.assertGreaterEqual(local.natural_seconds("إنت كده"), 1.1)

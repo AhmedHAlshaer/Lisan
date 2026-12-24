@@ -63,12 +63,25 @@ natural EOS without a forced stop. OmniVoice checks that its fixed-length
 decoder filled the codec tokens. Its fixed-length check records decoder
 completion. The tests for spoken completeness are still based on ASR.
 The decoded take must fit between its cue start and the next line's start (the
-silence after a cue is usable; the last line keeps its own end), after rounding
-to 48 kHz frames and accounting for the export resampler's output length.
-An overlong take triggers a retry. OmniVoice targets the shorter of that room
-and an estimated natural length for the text (0.35 s plus 13 characters per
+silence after a cue is usable; the last line runs on to the end of the video),
+after rounding to 48 kHz frames and accounting for the export resampler's output
+length. An overlong take triggers a retry. OmniVoice targets the shorter of that
+room and an estimated natural length for the text (0.35 s plus 13 characters per
 second), so a one-word line is not stretched across a long cue, and budgets for
-its built-in padding. Screening compares digits 0 to 99 as Arabic number words.
+its built-in padding. A forced duration (first pass, cue-fit and ending retries,
+timing retakes) is never shorter than that natural length divided by
+`MAX_SQUEEZE` (`app/pacing.py`): a line too long for its room is spoken at that
+pace and fails screening as `take_exceeds_cue` rather than being rushed. The
+timing stretch obeys the same floor. Screening compares digits 0 to 99 as Arabic
+number words.
+
+When the English line hesitates or corrects itself (commas around "I mean", a
+repeated word, "uh"/"um", an ellipsis or a dash) and the Arabic has pause
+punctuation (، , … — –), OmniVoice and Chatterbox voice the line phrase by
+phrase with the same voice, reference and seed, joined with
+`HESITATION_PAUSE_SECONDS` of silence. The joined take is screened, converted
+and timed as one take. When the phrases cannot fit their share of the room at
+`MAX_SQUEEZE`, the line is voiced whole.
 
 When all attempts fail strict screening, the stage keeps the closest attempt
 whose only issues are missing words, transcript mismatch, or an unconfirmed

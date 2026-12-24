@@ -6,6 +6,8 @@ from difflib import SequenceMatcher
 from math import ceil
 from unicodedata import category, name
 
+from app.pacing import fits_room, slot_ends
+
 from .names import says_name
 from .manifest import line_identity, source_identity, validate_manifest
 
@@ -57,11 +59,16 @@ def adapted_text(candidate, turn):
     if not text:
         return None, ["missing"]
     issues = []
-    if sum(char.isalnum() for char in text) > character_budget(turn):
+    if letters(text) > character_budget(turn):
         issues.append("overlong")
     if candidate.get("uncertain") is not False or repeated_run(text, 3) or mechanical_failure(text):
         issues.append("uncertain")
     return text, issues
+
+
+def letters(text):
+    """Letters and digits, as characterBudget counts them."""
+    return sum(char.isalnum() for char in text)
 
 
 def spoken_words(text):
@@ -126,6 +133,8 @@ def review_line(manifest, review, turn_id, text):
             corrected, issues = adapted_text({"text": text, "uncertain": False}, turn)
             if corrected is None:
                 raise ValueError("Enter dialogue before confirming the line.")
+            if corrected != line["text"]:
+                line.pop("oldWording", None)  # a reviewer's own wording replaces any machine shortening
             # Confirming accepts a deliberate repeat; only text that is not Arabic stays flagged.
             line.update(text=corrected, issues=["uncertain"] if mechanical_failure(corrected) else [])
             return updated
@@ -176,6 +185,10 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
     its neighbouring line's translation (see `borrows_neighbour`). A later model's
     line replaces it only when usable (or when the earlier line had no text at all). Review
     flags such as `uncertain` and `overlong` stay on every line for confirmation.
+
+    A line that cannot be said in its slot without passing MAX_SQUEEZE then goes back once
+    to the model that wrote it for a shorter wording (see `shorten_overlong`); `media_end`
+    lets the last line's slot run to the end of the video.
     """
     required = required or {}
 
@@ -183,7 +196,7 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
         line = lines[index]
         return needs_fallback(line) or missing_names(line, required) or borrows_neighbour(lines, review["turns"], index)
 
-    manifest, failure = None, None
+    manifest, failure, writers = None, None, {}
     for name, translator in translators:
         flagged = [] if manifest is None else [
             line["turnId"] for index, line in enumerate(manifest["lines"]) if unusable(manifest["lines"], index)]
@@ -198,6 +211,7 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
             continue
         if manifest is None:
             manifest = candidate
+            writers = {line["turnId"]: name for line in candidate["lines"]}
             continue
         lines = []
         for index, (current, proposed) in enumerate(zip(manifest["lines"], candidate["lines"])):
@@ -205,10 +219,14 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
             better = unusable(manifest["lines"], index) and proposed["text"] is not None and (
                 not unusable(candidate["lines"], index) or current["text"] is None)
             lines.append(proposed if better else current)
+            if better:
+                writers[current["turnId"]] = name
         manifest = {**manifest, "lines": lines}
         log(f"Translation model {name} retried {len(flagged)} flagged line(s).")
     if manifest is None:
         raise failure or ValueError("No translation model is available.")
+    manifest = shorten_overlong(review, dialect, manifest, dict(translators), writers, unusable,
+                                genders=genders, media_end=media_end, log=log)
     lines = []
     for index, line in enumerate(manifest["lines"]):
         # Every model borrowed a neighbour's words: keep the line for screening as before, and say so.
@@ -219,4 +237,49 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
             log(f"Line {line['turnId']} lost the name {', '.join(required[line['turnId']])} in every model.")
             line = {**line, "issues": sorted({*line["issues"], "missing_name"})}
         lines.append(line)
+    return {**manifest, "lines": lines}
+
+
+def overlong(lines, turns, media_end):
+    """Turn IDs whose wording cannot be said in its slot without passing MAX_SQUEEZE."""
+    slots = slot_ends(turns, media_end)
+    return [line["turnId"] for line in lines
+            if line["text"] is not None and not fits_room(line["text"], slots[line["turnId"]] - line["start"])]
+
+
+def shorter_request(context, lines, targets):
+    """The scene again; each target carries its over-long wording and its character budget as a maximum."""
+    wording = {line["turnId"]: line["text"] for line in lines}
+    return [dict(row, maxArabicLetters=row["characterBudget"], tooLongArabic=wording[row["id"]])
+            if row["id"] in targets else row for row in context]
+
+
+def shorten_overlong(review, dialect, manifest, translators, writers, unusable, *, genders, media_end, log):
+    """Ask each over-long line's own model once for a shorter wording.
+
+    The answer replaces the line only when it is usable and has fewer letters; the replaced
+    wording stays on the line as `oldWording` for review. A line still too long is voiced at
+    natural pace and reported unresolved by the timing fit.
+    """
+    turns = review["turns"]
+    lines = list(manifest["lines"])
+    targets = overlong(lines, turns, media_end)
+    context = list(translation_context(turns, genders or {}))
+    positions = {line["turnId"]: index for index, line in enumerate(lines)}
+    for name in dict.fromkeys(writers[turn_id] for turn_id in targets):
+        wanted = [turn_id for turn_id in targets if writers[turn_id] == name]
+        try:
+            results = translators[name](dialect, shorter_request(context, lines, wanted), wanted)
+        except Exception as error:  # noqa: BLE001 - a model runtime may fail in many ways; keep the wording
+            log(f"Translation model {name} could not shorten {len(wanted)} line(s): {error}")
+            continue
+        for turn_id in wanted:
+            index = positions[turn_id]
+            old = lines[index]
+            text, issues = adapted_text(results.get(turn_id), turns[index])
+            trial = [*lines[:index], {**old, "text": text, "issues": issues, "oldWording": old["text"]},
+                     *lines[index + 1:]]
+            if text is not None and letters(text) < letters(old["text"]) and not unusable(trial, index):
+                lines = trial
+                log(f"Line {turn_id} was too long for its time; {name} shortened it.")
     return {**manifest, "lines": lines}

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from app.pacing import slot_ends, spoken_script
+from app.pacing import PHRASES_KEY, pause_phrases, slot_ends, spoken_script
 from tools.take_selection import (
     COMPLETION_CHECKS, CUT_ENDING, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES,
     StopReason, has_cut_ending, normalized_words, review_take,
@@ -66,6 +66,12 @@ def cue_frames(line):
 def fits_export_frames(count, rate, available_frames):
     """Export's polyphase resampler rounds output length up."""
     return (count * EXPORT_RATE + rate - 1) // rate <= available_frames
+
+
+def with_pauses(line, english):
+    """Mark a line whose English hesitates with the Arabic phrases to pause between."""
+    phrases = pause_phrases(english, line["text"])
+    return dict(line, **{PHRASES_KEY: phrases}) if phrases else line
 
 
 def decoded_pcm(path):
@@ -148,10 +154,13 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     reference; the provider then receives None as their reference.
     `retake_inputs` records the kept attempt's (request line, reference, has_fade).
     `matches_voice(path, speakerId)` returns False for a take clearly in the wrong voice.
+    `media_end` (seconds) lets the last line run on to the end of the video.
+    A line whose English hesitates carries its Arabic phrases for a provider that pauses between them.
     """
-    lines = {turn: dict(line, text=spoken_script(line["text"]))
+    english = {turn["id"]: turn.get("text", "") for turn in review["turns"]}
+    lines = {turn: with_pauses(dict(line, text=spoken_script(line["text"])), english[turn])
              for turn, line in confirmed_lines(adapted, review, dialect).items()}
-    slots = slot_ends(review["turns"])
+    slots = slot_ends(review["turns"], media_end)
     root = Path(job_dir).resolve(strict=True)
     refs = {}
     owners = {}

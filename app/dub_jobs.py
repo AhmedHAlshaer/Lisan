@@ -23,6 +23,7 @@ from app.dialect.names import (ask_model_for_names, cache_name, choose_names, ed
                                required_names, valid_names, with_arabic_names, with_overrides)
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
+from app.pacing import media_seconds
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
@@ -93,8 +94,10 @@ class LocalStages:
         required = required_names(review, names) if names else None
         if names:
             review = with_arabic_names(review, names)
+        # The last line may use the rest of the video, so it is only shortened when that is too little.
+        media_end = media_seconds(wav) if wav is not None else None
         return adapt_with_fallback(review, dialect, translators, log=logging.info,
-                                   required=required, genders=genders)
+                                   required=required, genders=genders, media_end=media_end)
 
     def genders_path(self, wav, review):
         # Text edits, name substitutions and dialect choices cannot change an audio vote.

@@ -27,6 +27,13 @@ DIALECT_LINES = {
 }
 
 
+def without_shortening(test):
+    """Isolate the translation chain; the one shorter-wording retry is proven in test_pacing."""
+    patcher = patch("app.dialect.adapt.overlong", return_value=[])
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class DialectTest(unittest.TestCase):
     def test_all_dialects_keep_context_and_ids_through_retry(self):
         for dialect, translations in DIALECT_LINES.items():
@@ -251,6 +258,9 @@ class JaisBatchTest(unittest.TestCase):
 
 
 class TranslationFallbackTest(unittest.TestCase):
+    def setUp(self):
+        without_shortening(self)
+
     def test_only_flagged_lines_go_to_the_next_model_until_clean(self):
         from app.dialect.adapt import adapt_with_fallback
         seen = []
@@ -296,6 +306,9 @@ class TranslationFallbackTest(unittest.TestCase):
 
 class NeighbourWordsTest(unittest.TestCase):
     """A line translates only its own words, never its neighbour's (#123)."""
+
+    def setUp(self):
+        without_shortening(self)
 
     def review(self, *texts):
         return {**REVIEW, "turns": [
@@ -374,6 +387,9 @@ class NeighbourWordsTest(unittest.TestCase):
 
 
 class TruncatedTransportTest(unittest.TestCase):
+    def setUp(self):
+        without_shortening(self)
+
     review = {
         "version": 1, "sourceId": "5" * 64, "revision": 2, "approved": True,
         "speakers": [{"id": "speaker-1"}],
@@ -431,6 +447,9 @@ class TruncatedTransportTest(unittest.TestCase):
 
 
 class TranslationChainThroughStagesTest(unittest.TestCase):
+    def setUp(self):
+        without_shortening(self)
+
     def ollama(self, replies):
         def request(endpoint, payload):
             text = replies[payload["model"]]

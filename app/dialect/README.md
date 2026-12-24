@@ -99,6 +99,14 @@ human look, not another model, and stays on the line for confirmation. A model t
 cannot run or crashes is skipped. Translation provenance per line is not recorded
 yet; the server log names each model that retried lines.
 
+After the chain, a line that cannot be said in its slot without speaking faster than
+`MAX_SQUEEZE` (`app/pacing.py`; the slot runs into the gap before the next line, and
+the last line's to the end of the video) goes back once to the model that wrote it,
+with the same scene and gender fields and its `characterBudget` stated as
+`maxArabicLetters`. The answer replaces the line only when it is usable and has fewer
+letters; the replaced wording stays on the line as `oldWording`. A line still too long
+is voiced at that pace and reported unresolved in `timing.json`.
+
 ## Character names
 
 Before translating, a local model (Qwen 3.5 4B) lists the people named in the English
