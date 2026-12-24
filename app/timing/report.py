@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 from app.export.manifest import job_file, read_json, validate_takes
-from app.voice.generate import spoken_script
+from app.pacing import spoken_script
 from app.voice.genders import read_mono_pcm16
 
 from . import measure

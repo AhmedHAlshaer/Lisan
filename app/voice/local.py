@@ -3,13 +3,13 @@
 import logging
 import os
 import re
-import unicodedata
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
 from tools.take_selection import OMNIVOICE_PADDING_SECONDS, StopReason, generation_stop
 
+from app.pacing import natural_seconds, syllable_floor
 from app.timing.policy import TARGET_SPEECH_KEY
 
 from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
@@ -48,14 +48,8 @@ class ForcedStop(logging.Handler):
                 self.guard = StopReason.TAIL_GUARD
 
 
-NATURAL_LEAD_SECONDS = 0.35  # Allow for the start and release of the line.
-NATURAL_CHARS_PER_SECOND = 13  # Preserve the existing pace for longer scripts.
-SYLLABLE_SECONDS = 0.28  # Give short Arabic syllables time to articulate.
-HEAVY_SYLLABLE_EXTRA = 0.35  # Long vowels, tanween and gemination take extra time.
-SHORT_LINE_FLOOR_LIMIT = 1.5  # Don't change normal pacing once the character budget reaches this.
 CUT_RETRY_SECONDS = 0.25  # Give a clipped syllable room to finish on each retry.
 FIT_CUE_SCALES = (0.95, 0.9)  # Leave headroom for decoder frame rounding on overruns.
-_ARABIC_WORD = re.compile(r"[ء-غف-يٱ][ء-غف-يٱً-ْٰ]*")  # Arabic letters plus vowel marks.
 
 
 class RejectedStop(Exception):
@@ -71,35 +65,6 @@ def chatterbox_settings(line, strategy):
     temperature = 0.64 if strategy is Strategy.DEFAULT else 0.54
     repetition_penalty = 2.8 if strategy is Strategy.STABLE_DECODE else 2.55
     return budget, temperature, repetition_penalty
-
-
-def _syllable_units(word):
-    """Approximate nuclei in partly vocalized Arabic, not a pronunciation dictionary."""
-    letters = [c for c in word if not unicodedata.combining(c)]
-    short = sum(c in "ًٌٍَُِ" for c in word)
-    vowel_letters = "اأإآٱويى"
-    long = word.count("ٰ")
-    for i, c in enumerate(letters[1:], 1):
-        if c in "اىآ" or (c in "وي" and letters[i - 1] not in vowel_letters
-                           and (i + 1 == len(letters) or letters[i + 1] not in vowel_letters)):
-            long += 1
-    heavy = long + sum(c in "ًٌٍّ" for c in word)
-    # Unwritten short vowels are common; budget roughly one nucleus per three letters.
-    nuclei = max((len(letters) + 2) // 3, short, long)
-    # Closed consonant-heavy spellings often hide a second short vowel in speech.
-    if not short and not long and len(letters) >= 3:
-        nuclei = max(nuclei, 2)
-    return nuclei + HEAVY_SYLLABLE_EXTRA * heavy
-
-
-def syllable_floor(text):
-    units = sum(_syllable_units(word) for word in _ARABIC_WORD.findall(unicodedata.normalize("NFC", text)))
-    return min(SHORT_LINE_FLOOR_LIMIT, NATURAL_LEAD_SECONDS + SYLLABLE_SECONDS * units) if units else 0.0
-
-
-def natural_seconds(text):
-    """Estimate unhurried spoken length without making short lines fill long cues."""
-    return max(syllable_floor(text), NATURAL_LEAD_SECONDS + len(text.strip()) / NATURAL_CHARS_PER_SECOND)
 
 
 def omnivoice_duration(line, requested):

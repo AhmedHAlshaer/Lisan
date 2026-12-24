@@ -13,7 +13,8 @@ from time import perf_counter
 
 from app.audio.activity import TIME_SLACK_SECONDS, excess, frame_length, reaches
 from app.export.manifest import job_file, read_json, validate_takes
-from app.voice.generate import MIN_DECODED_SECONDS, TakeError, cue_frames, decoded_pcm, fits_export_frames, slot_ends
+from app.pacing import slot_ends
+from app.voice.generate import MIN_DECODED_SECONDS, TakeError, cue_frames, decoded_pcm, fits_export_frames
 
 from . import measure, policy
 from .report import STEM_NAME, read_audio
@@ -222,9 +223,9 @@ def publish(line, audio, path, checks):
                      duration=len(audio.samples) / audio.rate, checks=[*checks, *line.rungs])
 
 
-def timed_lines(job, review, takes, stem, folder):
+def timed_lines(job, review, takes, stem, folder, media_end=None):
     turns = review["turns"]
-    slots = slot_ends(review)
+    slots = slot_ends(turns)
     floor_level = measure.clip_noise_floor(stem) if stem is not None else None
     positions = {turn["id"]: index for index, turn in enumerate(turns)}
     latest_end, last_position = float("-inf"), -1
@@ -287,7 +288,8 @@ def spend_budget(job, lines, folder, voice, budget):
 
 
 def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clock=perf_counter,
-               deadline=None, folder=None, sidecar_path=None, initial_take_seconds=0):
+               deadline=None, folder=None, sidecar_path=None, initial_take_seconds=0, media_end=None,
+               adapted=None):
     """Fit screened takes, optionally using the resident voice runtime."""
     started = clock()
     job = Path(job).resolve()

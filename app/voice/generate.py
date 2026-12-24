@@ -1,7 +1,6 @@
 """Screen local generation attempts before publishing any accepted audio."""
 
 import hashlib
-import re
 import shutil
 import wave
 from enum import Enum
@@ -9,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
+from app.pacing import slot_ends, spoken_script
 from tools.take_selection import (
     COMPLETION_CHECKS, CUT_ENDING, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES,
     StopReason, has_cut_ending, normalized_words, review_take,
@@ -58,11 +58,6 @@ def retry_strategy(issues):
 MIN_DECODED_SECONDS = 0.12
 
 
-def spoken_script(text):
-    """Drop bracketed reviewer notes such as [غير واضح] so the voice never reads them aloud."""
-    return " ".join(re.sub(r"\[[^\]]*\]", " ", text).split())
-
-
 def cue_frames(line):
     # Export rounds absolute cue boundaries independently on its 48 kHz timeline.
     return round(line["end"] * EXPORT_RATE) - round(line["start"] * EXPORT_RATE)
@@ -71,13 +66,6 @@ def cue_frames(line):
 def fits_export_frames(count, rate, available_frames):
     """Export's polyphase resampler rounds output length up."""
     return (count * EXPORT_RATE + rate - 1) // rate <= available_frames
-
-
-def slot_ends(review):
-    """A take may run on into the silence before the next reviewed line starts."""
-    turns = review["turns"]
-    return {turn["id"]: max(turn["end"], turns[index + 1]["start"]) if index + 1 < len(turns) else turn["end"]
-            for index, turn in enumerate(turns)}
 
 
 def decoded_pcm(path):
@@ -150,7 +138,7 @@ def is_soft(result, issues, attempt):
 
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
                    alternate_references=(), voiced_speakers=(), matches_voice=None, conversion_unavailable=False,
-                   retake_inputs=None):
+                   retake_inputs=None, media_end=None):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
@@ -163,7 +151,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     """
     lines = {turn: dict(line, text=spoken_script(line["text"]))
              for turn, line in confirmed_lines(adapted, review, dialect).items()}
-    slots = slot_ends(review)
+    slots = slot_ends(review["turns"])
     root = Path(job_dir).resolve(strict=True)
     refs = {}
     owners = {}

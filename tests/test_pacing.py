@@ -1,0 +1,545 @@
+"""Pacing (#161): the last line runs to the video end, speech is never squeezed past
+MAX_SQUEEZE, an over-long line is sent back once for a shorter wording, and
+hesitations keep a short audible pause."""
+
+import hashlib
+import json
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from app import pacing
+from app.dialect.adapt import adapt_with_fallback, character_budget
+from app.dialect.manifest import validate_manifest
+from app.timing import fit, measure, retake
+from app.timing.policy import TARGET_SPEECH_KEY
+from app.voice.generate import EXPORT_RATE, StopReason, Strategy, cue_frames, generate_takes
+from app.voice.local import OmniVoice, omnivoice_options
+from app.voice.phrases import Phrased, phrase_lines
+
+RATE = 8000
+
+
+def write_tone(path, seconds, rate=RATE, count=None):
+    count = round(seconds * rate) if count is None else count
+    samples = (8000 * np.sin(2 * np.pi * 220 * np.arange(count) / rate)).astype("<i2")
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        stream.writeframes(samples.tobytes())
+
+
+def write_silence(path, seconds, rate=16000):
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        stream.writeframes(b"\0\0" * round(seconds * rate))
+
+
+def review_of(*turns):
+    rows = [dict(id=f"t{i}", speakerId="a" if i % 2 else "b", start=start, end=end, overlap=False, text=text)
+            for i, (start, end, text) in enumerate(turns, 1)]
+    return {"version": 1, "sourceId": "a" * 64, "revision": 1, "approved": True, "turns": rows}
+
+
+def adapted_for(review, *texts, dialect="egyptian"):
+    lines = [dict(turnId=turn["id"], speakerId=turn["speakerId"], start=turn["start"], end=turn["end"],
+                  overlap=False, text=text, issues=[]) for turn, text in zip(review["turns"], texts)]
+    return {"version": 1, "sourceId": review["sourceId"], "reviewRevision": review["revision"],
+            "dialect": dialect, "lines": lines}
+
+
+class RoomProvider:
+    """Speaks every request for exactly the room it is given, so a take fills its slot."""
+
+    name = "room"
+
+    def __init__(self):
+        self.calls = []
+
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+        self.calls.append(dict(line, reference=Path(reference).name, attempt=attempt, strategy=strategy))
+        write_tone(path, None, count=cue_frames(line) * RATE // EXPORT_RATE)
+        return StopReason.COMPLETE
+
+
+class ToneProvider(RoomProvider):
+    """Speaks every request for a fixed time."""
+
+    def __init__(self, seconds):
+        super().__init__()
+        self.seconds = seconds
+
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+        self.calls.append(dict(line, reference=Path(reference).name, attempt=attempt, strategy=strategy))
+        write_tone(path, self.seconds)
+        return StopReason.COMPLETE
+
+
+def voice(root, review, adapted, provider, *, media_end=None, heard=None):
+    write_tone(root / "a.wav", 0.5)
+    write_tone(root / "b.wav", 0.5)
+    refs = [{"speakerId": speaker, "start": turn["start"], "end": turn["end"], "audioPath": f"{speaker}.wav"}
+            for speaker in ("a", "b") for turn in review["turns"][:2] if turn["speakerId"] == speaker]
+    texts = {line["turnId"]: line["text"] for line in adapted["lines"]}
+
+    def transcribe(path):
+        if heard is not None:
+            heard.append(Path(path).name)
+        # The take's turn is the file's index; screening hears exactly its own words.
+        index = int(Path(path).name.split("-")[0]) - 1
+        return pacing.spoken_script(list(texts.values())[index])
+
+    return generate_takes(root, review, "egyptian", adapted, refs, provider, transcribe, media_end=media_end)
+
+
+class LastLineTests(unittest.TestCase):
+    def test_slots_run_into_the_next_line_and_the_last_runs_to_the_media_end(self):
+        turns = review_of((0, 1, "a"), (2, 3, "b"), (4, 5, "c"))["turns"]
+        self.assertEqual(pacing.slot_ends(turns, 9.5), {"t1": 2, "t2": 4, "t3": 9.5})
+        self.assertEqual(pacing.slot_ends(turns), {"t1": 2, "t2": 4, "t3": 5}, "unknown media keeps today's slot")
+        self.assertEqual(pacing.slot_ends(turns, 4.9)["t3"], 5, "a slot never ends before its own cue")
+
+    def test_media_end_is_read_from_the_source_audio(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "analysis.wav"
+            write_silence(path, 31.25)
+            self.assertAlmostEqual(pacing.media_seconds(path), 31.25)
+            self.assertIsNone(pacing.media_seconds(Path(folder) / "missing.wav"))
+
+    def test_the_last_line_is_voiced_into_the_rest_of_the_video(self):
+        review = review_of((0, 1, "One."), (2, 3, "Two."), (4, 5, "Three."))
+        adapted = adapted_for(review, "واحد", "اتنين", "تلاتة")
+        with tempfile.TemporaryDirectory() as folder:
+            provider = RoomProvider()
+            manifest = voice(Path(folder), review, adapted, provider, media_end=9.5)
+        self.assertEqual([call["end"] for call in provider.calls], [2, 4, 9.5])
+        self.assertEqual(manifest["failures"], [])
+        last = manifest["takes"][-1]
+        self.assertEqual(last["end"], 5, "the take keeps its reviewed cue")
+        self.assertAlmostEqual(last["start"] + last["duration"], 9.5)
+
+    def test_the_timing_fit_bounds_the_last_line_at_the_media_end(self):
+        turns = review_of((0, 1, "a"), (2, 3, "b"))["turns"]
+        takes = [dict(turnId=turn["id"], start=turn["start"], end=turn["end"], audioPath="x.wav", duration=.5)
+                 for turn in turns]
+        lines = list(fit.timed_lines(None, {"turns": turns}, takes, None, None, media_end=7.0))
+        available, _, right = lines[-1].bounds
+        self.assertEqual(available, cue_frames({"start": 2, "end": 7.0}))
+        self.assertAlmostEqual(right, 5.0)
+        self.assertAlmostEqual(right, available / EXPORT_RATE, msg="slot and right bound agree")
+        self.assertAlmostEqual(lines[0].bounds[2], 2 - 0 - fit.policy.NEIGHBOUR_GAP_SECONDS,
+                               msg="other lines still stop short of the next line")
+
+    def test_export_lets_the_last_take_run_to_the_clip_end(self):
+        from app.export import render
+
+        review = review_of((0.25, 0.75, "Hi."))
+        take = dict(turnId="t1", speakerId="a", start=0.25, end=0.75, audioPath="take.wav", duration=0.7,
+                    provider="fixture", checks=["fixture"])
+        mixed = []
+
+        class Stop(Exception):
+            pass
+
+        def decode(path, *args, **kwargs):
+            if path.name == "take.wav":
+                return np.zeros((round(0.7 * render.RATE), 2), dtype=np.float32), 0.7
+            return np.zeros((render.RATE, 2), dtype=np.float32), 1.0
+
+        def mix(original, bed, dialogue, kept):
+            mixed.extend(dialogue)
+            raise Stop
+
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            source = job / "original.mp4"
+            source.write_bytes(b"clip")
+            review["sourceId"] = hashlib.sha256(b"clip").hexdigest()
+            (job / "take.wav").touch()
+            (job / "model.onnx").touch()
+            manifest = {"version": 1, "sourceId": review["sourceId"], "reviewRevision": 1, "dialect": "egyptian",
+                        "takes": [take], "failures": []}
+            info = dict(duration=1.0, videoStart=0, videoDuration=1.0, audioStart=0, audioDuration=1.0)
+            with patch.dict("sys.modules", {"scipy.io.wavfile": type("W", (), {"write": None}),
+                                            "app.export.separate": type("S", (), {"background": lambda o, _: o})}), \
+                    patch.multiple(render, _run=lambda *a: None, _inspect=lambda *a: info, _decode=decode,
+                                   dialogue_level=lambda *a: 0.1, match_speaker_levels=lambda d, a: d,
+                                   mix_audio=mix), self.assertRaises(Stop):
+                render.export_dub(source, review, manifest, "egyptian", job, separator_model=job / "model.onnx")
+        (cue, samples), = mixed
+        self.assertEqual(cue["slotEnd"], 1.0)
+        self.assertEqual(len(samples), round(0.7 * render.RATE), "the whole take plays, untrimmed")
+
+
+LONG = "ا" * 40  # natural length about 3.4 s, far beyond a 2 s cue
+
+
+class SqueezeFloorTests(unittest.TestCase):
+    def test_max_squeeze_stays_below_the_liked_dubs_worst_line(self):
+        self.assertEqual(pacing.MAX_SQUEEZE, 1.15)
+        self.assertAlmostEqual(pacing.squeeze_floor(LONG), pacing.natural_seconds(LONG) / 1.15)
+
+    def test_every_strategy_keeps_the_floor_when_the_room_is_too_small(self):
+        line = {"start": 0, "end": 2, "text": LONG}
+        floor = pacing.natural_seconds(LONG) / pacing.MAX_SQUEEZE
+        for strategy in Strategy:
+            for attempt in (1, 2, 3):
+                with self.subTest(strategy=strategy, attempt=attempt):
+                    self.assertGreaterEqual(omnivoice_options(line, attempt, strategy)["duration"], floor - 1e-9)
+        retake_request = dict(line, **{TARGET_SPEECH_KEY: 0.5})
+        self.assertGreaterEqual(omnivoice_options(retake_request, 2, Strategy.FIT_CUE)["duration"], floor - 1e-9)
+        self.assertGreaterEqual(OmniVoice.clamp_retake_duration(line, 0.5), floor - 1e-9)
+
+    def test_a_line_that_fits_keeps_todays_durations(self):
+        line = {"start": 0, "end": 4, "text": "ا" * 26}
+        natural = pacing.natural_seconds(line["text"])
+        self.assertEqual(omnivoice_options(line, 1, Strategy.DEFAULT)["duration"], natural)
+        self.assertAlmostEqual(omnivoice_options(line, 2, Strategy.FIT_CUE)["duration"], natural * 0.95)
+        self.assertAlmostEqual(omnivoice_options(line, 3, Strategy.FIT_CUE)["duration"], natural * 0.9)
+
+    def test_a_timing_retake_is_not_requested_below_the_floor(self):
+        words = "مرحبا بكم في هذا اللقاء الجميل"
+        original = retake_tone(2.0)
+        english = ((0.1, 1.2),)
+        before = measure.compare_runs(english, measure.detect_runs(original))
+        provider = FixedLengthTone(retake_tone(1.2))
+        line = dict(text=words, speakerId="s", turnId="t", start=0, end=4)
+        voice_ = retake.Voice(provider, lambda _: words, None, "egyptian", {"t": (line, "ref", True)})
+        with tempfile.TemporaryDirectory() as folder, patch.object(retake, "try_stretch", return_value=None):
+            result = retake.improve(voice_, retake.Budget(4, 20, lambda: 0), dict(turnId="t", provider="fake"),
+                                    original, before, english, (cue_frames(line), 0, 4), Path(folder))
+        self.assertIsNone(result)
+        for request, _, _ in provider.calls:
+            self.assertGreaterEqual(request[TARGET_SPEECH_KEY], pacing.squeeze_floor(words) - 1e-9)
+
+    def test_a_retake_or_stretch_faster_than_the_floor_is_refused(self):
+        words = "مرحبا بكم"
+        floor = pacing.squeeze_floor(words)
+        english = ((0.1, 1.1),)
+        original = retake_tone(1.2, lead=0.1)  # 1.3 s, at the floor already
+        before = measure.compare_runs(english, measure.detect_runs(original))
+        line = dict(text=words, speakerId="s", turnId="t", start=0, end=3)
+        provider = FixedLengthTone(retake_tone(floor - 0.3, lead=0.05))  # a fast take, as Chatterbox may give
+        voice_ = retake.Voice(provider, lambda _: words, None, "egyptian", {"t": (line, "ref", True)})
+        speeds = []
+
+        def stretch(audio, speed, path, **kwargs):
+            speeds.append(speed)
+            fit.write_take(path, measure.Audio(audio.samples[:round(len(audio.samples) / speed)], audio.rate))
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(retake, "stretch", side_effect=stretch):
+            result = retake.improve(voice_, retake.Budget(4, 20, lambda: 0), dict(turnId="t", provider="fake"),
+                                    original, before, english, (cue_frames(line), 0, 3), Path(folder))
+        self.assertIsNone(result)
+        duration = len(original.samples) / original.rate
+        for speed in speeds:
+            self.assertGreaterEqual(duration / speed, floor - 1e-9)
+
+
+def retake_tone(length, lead=0.1, rate=RATE):
+    signal = (10000 * np.sin(2 * np.pi * 200 * np.arange(round(length * rate)) / rate)).astype("int16")
+    return measure.Audio(np.r_[np.zeros(round(lead * rate), dtype="int16"), signal], rate)
+
+
+class FixedLengthTone:
+    name = "fake"
+    checks_cut_ending = False
+    clamp_retake_duration = staticmethod(OmniVoice.clamp_retake_duration)
+
+    def __init__(self, audio):
+        self.audio = audio
+        self.calls = []
+
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
+        self.calls.append((line, reference, strategy))
+        fit.write_take(path, self.audio)
+        return StopReason.COMPLETE
+
+
+SHORT_ROOM = review_of((0.0, 1.0, "Listen to yourself breathing."), (1.2, 3.0, "Fine."))
+TOO_LONG = "اسمع نفسك وأنت بتتنفس كويس"  # far beyond a 1.2 s slot
+SHORTER = "اسمع نفسك"
+FINE = "تمام"
+
+
+def model(*replies, seen=None):
+    """A translator that answers each call in turn with {turnId: Arabic} for the requested IDs."""
+    answers = iter(replies)
+
+    def translate(dialect, context, targets):
+        if seen is not None:
+            seen.append((list(targets), [dict(row) for row in context]))
+        reply = next(answers)
+        return {turn: {"text": reply[turn], "uncertain": False} for turn in targets if turn in reply}
+    return translate
+
+
+class ShorterLineTests(unittest.TestCase):
+    def adapt(self, review, *models, media_end=None, genders=None):
+        logged = []
+        result = adapt_with_fallback(review, "egyptian", list(models), log=logged.append, genders=genders,
+                                     media_end=media_end)
+        validate_manifest(result, review, "egyptian")
+        return result, logged
+
+    def test_an_over_long_line_is_asked_once_for_a_shorter_wording(self):
+        seen = []
+        first = model({"t1": TOO_LONG, "t2": FINE}, {"t1": SHORTER}, seen=seen)
+        result, logged = self.adapt(SHORT_ROOM, ("jais", first), genders={"a": "male", "b": "female"})
+        self.assertEqual([targets for targets, _ in seen], [["t1", "t2"], ["t1"]])
+        retry = {row["id"]: row for row in seen[1][1]}["t1"]
+        self.assertEqual(retry["maxArabicLetters"], character_budget(SHORT_ROOM["turns"][0]))
+        self.assertEqual(retry["tooLongArabic"], TOO_LONG)
+        original = {row["id"]: row for row in seen[0][1]}["t1"]
+        for field in ("speakerGender", "listenerGender", "characterBudget", "text"):
+            self.assertEqual(retry[field], original[field])
+        line = result["lines"][0]
+        self.assertEqual((line["text"], line["oldWording"]), (SHORTER, TOO_LONG))
+        self.assertNotIn("oldWording", result["lines"][1])
+        self.assertTrue(any("t1" in message for message in logged))
+
+    def test_a_longer_or_empty_answer_keeps_the_first_wording(self):
+        for answer in ({"t1": TOO_LONG + " قوي"}, {"t1": "  "}, {}):
+            with self.subTest(answer=answer):
+                result, _ = self.adapt(SHORT_ROOM, ("jais", model({"t1": TOO_LONG, "t2": FINE}, answer)))
+                self.assertEqual(result["lines"][0]["text"], TOO_LONG)
+                self.assertNotIn("oldWording", result["lines"][0])
+
+    def test_the_retry_uses_the_model_that_wrote_the_line(self):
+        first_seen, second_seen = [], []
+        first = model({"t1": "english words", "t2": FINE}, seen=first_seen)
+        second = model({"t1": TOO_LONG}, {"t1": SHORTER}, seen=second_seen)
+        result, _ = self.adapt(SHORT_ROOM, ("jais", first), ("qwen", second))
+        self.assertEqual([targets for targets, _ in first_seen], [["t1", "t2"]])
+        self.assertEqual([targets for targets, _ in second_seen], [["t1"], ["t1"]])
+        self.assertEqual(result["lines"][0]["text"], SHORTER)
+
+    def test_a_line_that_fits_or_runs_to_the_video_end_is_not_retried(self):
+        seen = []
+        review = review_of((0.0, 1.0, "Listen to yourself breathing."))
+        self.adapt(review, ("jais", model({"t1": TOO_LONG}, seen=seen)), media_end=6.0)
+        self.assertEqual(len(seen), 1, "the last line has the rest of the video")
+        seen.clear()
+        self.adapt(review, ("jais", model({"t1": TOO_LONG}, {"t1": SHORTER}, seen=seen)))
+        self.assertEqual(len(seen), 2, "without the media end the last line keeps only its own cue")
+
+    def test_still_too_long_is_voiced_at_natural_pace_and_unresolved(self):
+        shorter_but_long = "اسمع نفسك وأنت بتتنفس"
+        result, _ = self.adapt(SHORT_ROOM, ("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": shorter_but_long})))
+        line = result["lines"][0]
+        self.assertEqual((line["text"], line["oldWording"]), (shorter_but_long, TOO_LONG))
+        request = dict(line, end=1.2)
+        self.assertGreaterEqual(omnivoice_options(request, 1, Strategy.DEFAULT)["duration"],
+                                pacing.squeeze_floor(shorter_but_long) - 1e-9)
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            fit.write_take(job / "a.wav", measure.Audio(np.full(800, 2000, dtype=np.int16), 8000))
+            take = dict(turnId="t2", audioPath="a.wav", start=1.2, end=3.0, duration=.1)
+            manifest = dict(sourceId="s", reviewRevision=1, dialect="egyptian", takes=[take],
+                            failures=[dict(turnId="t1", speakerId="a", attempts=3, reason="take_exceeds_cue")])
+            fit.fit_timing(job, SHORT_ROOM, manifest, out=job / "out", adapted=result)
+            rows = {row["turnId"]: row for row in json.loads((job / "out" / "timing.json").read_text())["lines"]}
+        self.assertEqual((rows["t1"]["unresolved"], rows["t1"]["oldWording"]), (True, TOO_LONG))
+        self.assertEqual((rows["t2"]["unresolved"], rows["t2"]["oldWording"]), (False, None))
+
+    def test_an_accepted_take_still_too_long_for_its_slot_is_unresolved(self):
+        review = review_of((0.0, 1.0, "Listen."), (1.2, 3.0, "Fine."))
+        adapted = adapted_for(review, TOO_LONG, FINE)
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            fit.write_take(job / "a.wav", measure.Audio(np.full(800, 2000, dtype=np.int16), 8000))
+            takes = [dict(turnId=turn["id"], audioPath="a.wav", start=turn["start"], end=turn["end"], duration=.1)
+                     for turn in review["turns"]]
+            manifest = dict(sourceId="s", reviewRevision=1, dialect="egyptian", takes=takes, failures=[])
+            fit.fit_timing(job, review, manifest, out=job / "out", adapted=adapted)
+            rows = json.loads((job / "out" / "timing.json").read_text())["lines"]
+        self.assertEqual([row["unresolved"] for row in rows], [True, False])
+
+    def test_the_prompts_state_the_maximum_letters(self):
+        from app.dialect import local
+
+        context = [{"id": "t1", "speakerId": "a", "text": "Hi", "seconds": 1, "characterBudget": 15,
+                    "maxArabicLetters": 15, "tooLongArabic": TOO_LONG}]
+        payloads = []
+
+        def request(endpoint, payload):
+            payloads.append(payload)
+            body = json.dumps({"lines": [{"id": "t1", "text": SHORTER, "uncertain": True}]})
+            key = "response" if endpoint == "generate" else "message"
+            return {"done_reason": "stop", key: body if key == "response" else {"content": body}}
+
+        with patch.object(local, "request_ollama", side_effect=request):
+            local.translate("egyptian", context, ["t1"])
+            local.translate("egyptian", context, ["t1"], model=local.QWEN35_MODEL)
+        # The system directions, not the scene JSON that carries the fields.
+        prompts = [payloads[0]["prompt"].split("im_start|>user")[0], payloads[1]["messages"][0]["content"]]
+        for prompt in prompts:
+            self.assertIn("maxArabicLetters", prompt)
+        plain = [dict(context[0])]
+        for key in ("maxArabicLetters", "tooLongArabic"):
+            del plain[0][key]
+        payloads.clear()
+        with patch.object(local, "request_ollama", side_effect=request):
+            local.translate("egyptian", plain, ["t1"])
+        self.assertNotIn("maxArabicLetters", payloads[0]["prompt"].split("im_start|>user")[0])
+
+    def test_the_manifest_keeps_old_wording_and_a_human_edit_drops_it(self):
+        from app.dialect.adapt import review_line
+
+        review = review_of((0.0, 1.0, "Hi."))
+        adapted = adapted_for(review, SHORTER)
+        adapted["lines"][0]["oldWording"] = TOO_LONG
+        self.assertIs(validate_manifest(adapted, review, "egyptian"), adapted)
+        for bad in ("", None, 3):
+            broken = json.loads(json.dumps(adapted))
+            broken["lines"][0]["oldWording"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_manifest(broken, review, "egyptian")
+        edited = review_line(adapted, review, "t1", FINE)
+        self.assertNotIn("oldWording", edited["lines"][0])
+
+    def test_the_dub_adapt_stage_passes_the_media_end(self):
+        from app.dub_jobs import LocalStages
+
+        with tempfile.TemporaryDirectory() as folder:
+            wav = Path(folder) / "analysis.wav"
+            write_silence(wav, 33.5)
+            stages = LocalStages(Path("/x"), "omnivoice", Path("/x"), None)
+            with patch.object(LocalStages, "find_genders", return_value={}), \
+                    patch.object(LocalStages, "names", return_value={}), \
+                    patch("app.dub_jobs.adapt_with_fallback", return_value="adapted") as adapt:
+                self.assertEqual(stages.adapt(SHORT_ROOM, "egyptian", wav=wav), "adapted")
+        self.assertAlmostEqual(adapt.call_args.kwargs["media_end"], 33.5)
+
+
+HESITANT = ["You, I mean, we, we could try.", "I mean, it's fine.", "We, we tried.", "Uh, okay.",
+            "Um... sure.", "Wait... what?", "I was going to — never mind.", "I—I don't know.", "Well -- no."]
+STEADY = ["I mean it.", "We could try.", "Hello, world.", "Well, I think so.", "I know that that is true.",
+          "The umbrella is here.", "Huh, really?", "Mean, aren't you?"]
+
+
+class HesitationTests(unittest.TestCase):
+    def test_english_hesitations_and_self_corrections_are_found(self):
+        for text in HESITANT:
+            with self.subTest(text=text):
+                self.assertTrue(pacing.hesitates(text))
+        for text in STEADY:
+            with self.subTest(text=text):
+                self.assertFalse(pacing.hesitates(text))
+
+    def test_arabic_phrases_split_at_the_matching_punctuation(self):
+        english = "You, I mean, we, we could try."
+        self.assertEqual(pacing.pause_phrases(english, "إنت، قصدي إحنا ممكن نجرب"),
+                         ["إنت", "قصدي إحنا ممكن نجرب"])
+        self.assertEqual(pacing.pause_phrases("Wait... what?", "استنى... إيه؟"), ["استنى", "إيه؟"])
+        self.assertEqual(pacing.pause_phrases("Wait… what?", "استنى… إيه؟"), ["استنى", "إيه؟"])
+        self.assertEqual(pacing.pause_phrases("I was — no.", "كنت — لأ."), ["كنت", "لأ."])
+        self.assertEqual(pacing.pause_phrases("We, we tried.", "إحنا, إحنا حاولنا"), ["إحنا", "إحنا حاولنا"])
+        self.assertIsNone(pacing.pause_phrases("Hello, world.", "أهلا، يا دنيا"), "no hesitation, no pause")
+        self.assertIsNone(pacing.pause_phrases(english, "إنت قصدي إحنا"), "nothing to pause at")
+        self.assertIsNone(pacing.pause_phrases("Um...", "امم..."), "a trailing mark is not between phrases")
+
+    def test_a_hesitant_line_is_voiced_in_phrases_with_audible_pauses(self):
+        review = review_of((0.0, 3.0, "You, I mean, we, we could."), (3.5, 4.0, "Yes."))
+        adapted = adapted_for(review, "إنت، قصدي إحنا", "أيوه")
+        heard = []
+        provider = ToneProvider(0.4)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = voice(root, review, adapted, Phrased(provider), heard=heard)
+            take = manifest["takes"][0]
+            with wave.open(str(root / take["audioPath"]), "rb") as stream:
+                rate = stream.getframerate()
+                samples = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2")
+        phrases = [call for call in provider.calls if call["turnId"] == "t1"]
+        self.assertEqual([call["text"] for call in phrases], ["إنت", "قصدي إحنا"])
+        self.assertEqual({(call["reference"], call["attempt"], call[pacing.PHRASE_SEED_KEY]) for call in phrases},
+                         {(phrases[0]["reference"], 1, phrases[0][pacing.PHRASE_SEED_KEY])}, "one voice per line")
+        self.assertNotIn(pacing.PHRASES_KEY, phrases[0])
+        self.assertAlmostEqual(take["duration"], 0.8 + pacing.HESITATION_PAUSE_SECONDS, places=3)
+        self.assertEqual(heard.count("1-1.wav"), 1, "screening hears the joined take")
+        runs = measure.detect_runs(measure.Audio(samples, rate))
+        self.assertEqual(len(runs), 2)
+        self.assertGreaterEqual(runs[1][0] - runs[0][1], 0.2)
+        self.assertLessEqual(take["start"] + take["duration"], review["turns"][1]["start"])
+
+    def test_phrase_rooms_and_retake_targets_share_the_line_after_the_pauses(self):
+        line = dict(turnId="t", speakerId="a", start=1.0, end=4.0, text="إنت، قصدي إحنا",
+                    **{pacing.PHRASES_KEY: ["إنت", "قصدي إحنا"], TARGET_SPEECH_KEY: 2.25})
+        rows = phrase_lines(line, 2)
+        total = sum(cue_frames(row) for row in rows) / EXPORT_RATE
+        self.assertLessEqual(total + pacing.HESITATION_PAUSE_SECONDS, 3.0 + 1e-9)
+        self.assertAlmostEqual(sum(row[TARGET_SPEECH_KEY] for row in rows), 2.25 - pacing.HESITATION_PAUSE_SECONDS)
+        self.assertEqual([row["start"] for row in rows], [1.0, 1.0])
+        self.assertIsNone(phrase_lines(dict(line, end=1.9), 1), "no room for pauses: voice the line whole")
+
+    def test_a_line_without_room_for_pauses_is_voiced_whole(self):
+        review = review_of((0.0, 0.9, "You, I mean, we."), (1.0, 2.0, "Yes."))
+        adapted = adapted_for(review, "إنت، قصدي إحنا", "أيوه")
+        provider = ToneProvider(0.4)
+        with tempfile.TemporaryDirectory() as folder:
+            voice(Path(folder), review, adapted, Phrased(provider))
+        self.assertEqual([call["text"] for call in provider.calls if call["turnId"] == "t1"], ["إنت، قصدي إحنا"])
+
+    def test_lines_without_hesitation_are_unchanged(self):
+        review = review_of((0.0, 1.0, "Hello, world."), (2.0, 3.0, "We could try."))
+        adapted = adapted_for(review, "أهلا، يا دنيا", "ممكن نجرب")
+        results = []
+        for wrap in (lambda provider: provider, Phrased):
+            provider = RoomProvider()
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                manifest = voice(root, review, adapted, wrap(provider))
+                audio = [(root / take["audioPath"]).read_bytes() for take in manifest["takes"]]
+            for take in manifest["takes"]:
+                take.pop("audioPath")
+            results.append((provider.calls, manifest, audio))
+        self.assertEqual(results[0], results[1])
+        self.assertTrue(all(pacing.PHRASES_KEY not in call for call in results[0][0]))
+
+    def test_the_wrapper_passes_a_plain_line_through_untouched(self):
+        line = dict(turnId="t", speakerId="a", start=0, end=1, text="أهلا")
+        provider = RoomProvider()
+        wrapped = Phrased(provider)
+        self.assertEqual(wrapped.name, "room")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "take.wav"
+            self.assertIs(wrapped.synthesize(line, "ref", "egyptian", 1, path, strategy=Strategy.FIT_CUE),
+                          StopReason.COMPLETE)
+        self.assertEqual(provider.calls, [dict(line, reference="ref", attempt=1, strategy=Strategy.FIT_CUE)])
+
+    def test_a_failed_phrase_fails_the_line(self):
+        class Failing(ToneProvider):
+            def synthesize(self, line, *args, **kwargs):
+                super().synthesize(line, *args, **kwargs)
+                return StopReason.REPETITION_GUARD if line["text"] == "قصدي إحنا" else StopReason.COMPLETE
+
+        line = dict(turnId="t", speakerId="a", start=0, end=3, text="إنت، قصدي إحنا",
+                    **{pacing.PHRASES_KEY: ["إنت", "قصدي إحنا"]})
+        with tempfile.TemporaryDirectory() as folder:
+            stop = Phrased(Failing(0.4)).synthesize(line, "ref", "egyptian", 1, Path(folder) / "take.wav",
+                                                    strategy=Strategy.DEFAULT)
+        self.assertIs(stop, StopReason.REPETITION_GUARD)
+
+
+class NoOverlapTests(unittest.TestCase):
+    def test_no_take_overlaps_the_next_line_or_runs_past_the_video(self):
+        review = review_of((0.0, 2.5, "One, I mean, two."), (3.0, 4.0, "Three."), (4.0, 5.0, "Uh, four."))
+        adapted = adapted_for(review, "واحد، قصدي اتنين", "تلاتة", "اممم، أربعة")
+        for wrap in (lambda provider: provider, Phrased):
+            with self.subTest(wrap=wrap), tempfile.TemporaryDirectory() as folder:
+                provider = RoomProvider()
+                manifest = voice(Path(folder), review, adapted, wrap(provider), media_end=6.5)
+                self.assertEqual(manifest["failures"], [])
+                if wrap is Phrased:
+                    self.assertEqual(len(provider.calls), 5, "both hesitant lines are voiced in two phrases")
+                ends = [turn["start"] for turn in review["turns"][1:]] + [6.5]
+                for take, limit in zip(manifest["takes"], ends):
+                    self.assertLessEqual(take["start"] + take["duration"], limit + 1e-9)
+
+
+if __name__ == "__main__":
+    unittest.main()

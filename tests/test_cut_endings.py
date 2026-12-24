@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy
 
+from app import pacing
 from app.voice import local
 from app.voice.generate import Strategy, VOICE_NOT_MATCHED, generate_takes, retry_strategy
 from tools import take_selection
@@ -28,7 +29,7 @@ class CutEndingTests(unittest.TestCase):
 
     def test_closed_short_words_get_enough_time(self):
         self.assertGreaterEqual(local.natural_seconds("إنت كده"), 1.1)
-        self.assertEqual(local._syllable_units("أيوه"), 2)
+        self.assertEqual(pacing._syllable_units("أيوه"), 2)
 
     def test_cut_then_faded_unconverted_take(self):
         rate = 8000

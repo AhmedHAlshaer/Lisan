@@ -166,7 +166,8 @@ def missing_names(line, required):
     return bool(wanted) and isinstance(line["text"], str) and not all(says_name(line["text"], name) for name in wanted)
 
 
-def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None, required=None, genders=None):
+def adapt_with_fallback(review, dialect, translators, *, log=lambda message: None, required=None, genders=None,
+                        media_end=None):
     """Adapt with the first model, then retry only unusable lines with each next model.
 
     `translators` is an ordered list of (name, translator). A model that cannot run is
