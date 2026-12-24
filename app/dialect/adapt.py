@@ -3,10 +3,10 @@
 import re
 from copy import deepcopy
 from difflib import SequenceMatcher
-from math import ceil
+from math import ceil, floor
 from unicodedata import category, name
 
-from app.pacing import fits_room, slot_ends
+from app.pacing import fits_room, room_characters, slot_ends
 
 from .names import says_name
 from .manifest import line_identity, source_identity, validate_manifest
@@ -242,35 +242,55 @@ def adapt_with_fallback(review, dialect, translators, *, log=lambda message: Non
 
 
 def overlong(lines, turns, media_end):
-    """Turn IDs whose wording cannot be said in its slot without passing MAX_SQUEEZE."""
+    """Turn IDs whose wording cannot be said in its slot without passing MAX_SQUEEZE, with their slot seconds.
+
+    The slot is the room screening fits the take to: the cue plus the silence before the next line.
+    """
     slots = slot_ends(turns, media_end)
-    return [line["turnId"] for line in lines
-            if line["text"] is not None and not fits_room(line["text"], slots[line["turnId"]] - line["start"])]
+    rooms = {line["turnId"]: slots[line["turnId"]] - line["start"] for line in lines}
+    return {line["turnId"]: rooms[line["turnId"]] for line in lines
+            if line["text"] is not None and not fits_room(line["text"], rooms[line["turnId"]])}
 
 
-def shorter_request(context, lines, targets):
-    """The scene again; each target carries its over-long wording and its character budget as a maximum."""
+def letter_limit(text, seconds, budget):
+    """Letters a shorter wording of `text` may have to be said in `seconds` at MAX_SQUEEZE.
+
+    Scaled from the wording's own letters per character, never above its character budget,
+    and always fewer letters than it has: a limit it already meets would ask for no change.
+    """
+    count = letters(text)
+    fitting = floor(count * room_characters(seconds) / max(1, len(text.strip())))
+    return max(1, min(budget, count - 1, fitting))
+
+
+def shorter_request(context, lines, limits):
+    """The scene again; each target carries its over-long wording and the letters that fit its slot."""
     wording = {line["turnId"]: line["text"] for line in lines}
-    return [dict(row, maxArabicLetters=row["characterBudget"], tooLongArabic=wording[row["id"]])
-            if row["id"] in targets else row for row in context]
+    return [dict(row, maxArabicLetters=limits[row["id"]], tooLongArabic=wording[row["id"]])
+            if row["id"] in limits else row for row in context]
 
 
 def shorten_overlong(review, dialect, manifest, translators, writers, unusable, *, genders, media_end, log):
     """Ask each over-long line's own model once for a shorter wording.
 
     The answer replaces the line only when it is usable and has fewer letters; the replaced
-    wording stays on the line as `oldWording` for review. A line still too long is voiced at
-    natural pace and reported unresolved by the timing fit.
+    wording stays on the line as `oldWording` for review. Each request states, as
+    `maxArabicLetters`, the letters that fit the line's slot (see `letter_limit`). A line still
+    too long is voiced at up to MAX_SQUEEZE_LAST_RESORT and reported unresolved by the timing fit.
     """
     turns = review["turns"]
     lines = list(manifest["lines"])
-    targets = overlong(lines, turns, media_end)
+    rooms = overlong(lines, turns, media_end)
     context = list(translation_context(turns, genders or {}))
     positions = {line["turnId"]: index for index, line in enumerate(lines)}
-    for name in dict.fromkeys(writers[turn_id] for turn_id in targets):
-        wanted = [turn_id for turn_id in targets if writers[turn_id] == name]
+    limits = {turn_id: letter_limit(lines[positions[turn_id]]["text"], seconds,
+                                    character_budget(turns[positions[turn_id]]))
+              for turn_id, seconds in rooms.items()}
+    for name in dict.fromkeys(writers[turn_id] for turn_id in rooms):
+        wanted = [turn_id for turn_id in rooms if writers[turn_id] == name]
         try:
-            results = translators[name](dialect, shorter_request(context, lines, wanted), wanted)
+            asked = {turn_id: limits[turn_id] for turn_id in wanted}
+            results = translators[name](dialect, shorter_request(context, lines, asked), wanted)
         except Exception as error:  # noqa: BLE001 - a model runtime may fail in many ways; keep the wording
             log(f"Translation model {name} could not shorten {len(wanted)} line(s): {error}")
             continue
@@ -283,4 +303,6 @@ def shorten_overlong(review, dialect, manifest, translators, writers, unusable, 
             if text is not None and letters(text) < letters(old["text"]) and not unusable(trial, index):
                 lines = trial
                 log(f"Line {turn_id} was too long for its time; {name} shortened it.")
+            else:
+                log(f"Line {turn_id} is too long for its time; {name} gave no shorter usable wording.")
     return {**manifest, "lines": lines}

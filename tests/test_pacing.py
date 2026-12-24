@@ -13,13 +13,15 @@ from unittest.mock import patch
 import numpy as np
 
 from app import pacing
-from app.dialect.adapt import adapt_with_fallback, character_budget
+from app.dialect.adapt import adapt_with_fallback, character_budget, letter_limit, letters
 from app.dialect.manifest import validate_manifest
 from app.timing import fit, measure, retake
 from app.timing.policy import TARGET_SPEECH_KEY
-from app.voice.generate import EXPORT_RATE, StopReason, Strategy, cue_frames, generate_takes
+from app.voice.generate import (EXPORT_RATE, TOO_LONG_FOR_SLOT, StopReason, Strategy, TakeError, cue_frames,
+                                generate_takes)
 from app.voice.local import OmniVoice, omnivoice_options
-from app.voice.phrases import Phrased, phrase_lines
+from app.voice.phrases import Phrased, join_phrases, phrase_lines
+from tools import take_selection
 
 RATE = 8000
 
@@ -183,8 +185,9 @@ class SqueezeFloorTests(unittest.TestCase):
         self.assertAlmostEqual(pacing.squeeze_floor(LONG), pacing.natural_seconds(LONG) / 1.15)
 
     def test_every_strategy_keeps_the_floor_when_the_room_is_too_small(self):
-        line = {"start": 0, "end": 2, "text": LONG}
+        line = {"start": 0, "end": 4, "text": LONG}  # fits its 3.8 s of speech room at MAX_SQUEEZE
         floor = pacing.natural_seconds(LONG) / pacing.MAX_SQUEEZE
+        self.assertLessEqual(floor, pacing.speech_room(4))
         for strategy in Strategy:
             for attempt in (1, 2, 3):
                 with self.subTest(strategy=strategy, attempt=attempt):
@@ -291,7 +294,9 @@ class ShorterLineTests(unittest.TestCase):
         result, logged = self.adapt(SHORT_ROOM, ("jais", first), genders={"a": "male", "b": "female"})
         self.assertEqual([targets for targets, _ in seen], [["t1", "t2"], ["t1"]])
         retry = {row["id"]: row for row in seen[1][1]}["t1"]
-        self.assertEqual(retry["maxArabicLetters"], character_budget(SHORT_ROOM["turns"][0]))
+        self.assertEqual(retry["maxArabicLetters"], letter_limit(TOO_LONG, 1.2, character_budget(SHORT_ROOM["turns"][0])))
+        self.assertLess(retry["maxArabicLetters"], letters(TOO_LONG))
+        self.assertNotIn("maxArabicLetters", {row["id"]: row for row in seen[1][1]}["t2"])
         self.assertEqual(retry["tooLongArabic"], TOO_LONG)
         original = {row["id"]: row for row in seen[0][1]}["t1"]
         for field in ("speakerGender", "listenerGender", "characterBudget", "text"):
@@ -332,8 +337,10 @@ class ShorterLineTests(unittest.TestCase):
         line = result["lines"][0]
         self.assertEqual((line["text"], line["oldWording"]), (shorter_but_long, TOO_LONG))
         request = dict(line, end=1.2)
-        self.assertGreaterEqual(omnivoice_options(request, 1, Strategy.DEFAULT)["duration"],
-                                pacing.squeeze_floor(shorter_but_long) - 1e-9)
+        # Too long even at MAX_SQUEEZE_LAST_RESORT: no take is voiced, so none can overrun the cue.
+        self.assertFalse(pacing.fits_last_resort(shorter_but_long, 1.2))
+        with self.assertRaisesRegex(TakeError, TOO_LONG_FOR_SLOT):
+            omnivoice_options(request, 1, Strategy.DEFAULT)
         with tempfile.TemporaryDirectory() as folder:
             job = Path(folder)
             fit.write_take(job / "a.wav", measure.Audio(np.full(800, 2000, dtype=np.int16), 8000))
@@ -541,6 +548,251 @@ class NoOverlapTests(unittest.TestCase):
                 ends = [turn["start"] for turn in review["turns"][1:]] + [6.5]
                 for take, limit in zip(manifest["takes"], ends):
                     self.assertLessEqual(take["start"] + take["duration"], limit + 1e-9)
+
+
+
+class DurationProvider(RoomProvider):
+    """Speaks for the duration OmniVoice would ask for, plus its padding at both ends, as OmniVoice does."""
+
+    def __init__(self):
+        super().__init__()
+        self.written = []
+
+    def synthesize(self, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
+        self.calls.append(dict(line, reference=Path(reference).name, attempt=attempt, strategy=strategy))
+        seconds = omnivoice_options(line, attempt, strategy)["duration"]  # raises as OmniVoice would
+        write_tone(path, seconds + 2 * take_selection.OMNIVOICE_PADDING_SECONDS)
+        self.written.append((line["turnId"], seconds))
+        return StopReason.FIXED_LENGTH_COMPLETE
+
+
+def voice_hearing(root, review, adapted, provider, hear):
+    """`voice`, but screening hears `hear(file name, line text)` instead of the exact words."""
+    write_tone(root / "a.wav", 0.5)
+    write_tone(root / "b.wav", 0.5)
+    refs = [{"speakerId": speaker, "start": turn["start"], "end": turn["end"], "audioPath": f"{speaker}.wav"}
+            for speaker in ("a", "b") for turn in review["turns"][:2] if turn["speakerId"] == speaker]
+    texts = [pacing.spoken_script(line["text"]) for line in adapted["lines"]]
+
+    def transcribe(path):
+        name = Path(path).name
+        return hear(name, texts[int(name.split("-")[0]) - 1])
+
+    return generate_takes(root, review, "egyptian", adapted, refs, provider, transcribe)
+
+
+# Elephants Dream on the owner's Mac (#167 at 1fef279): turn-2, a 0.72 s cue with 0.40 s of silence after it.
+TURN2 = review_of((5.0, 6.2, "Proog."), (6.48, 7.20, "I just want to"), (7.60, 9.0, "Look."))
+TURN2_ARABIC = "أنا بس عايز..."
+TURN2_SHORTER = "عايز..."
+
+
+def obedient(first, shorter, seen):
+    """A model that answers the shorter-wording request with the longest wording within maxArabicLetters."""
+    def translate(dialect, context, targets):
+        seen.append({row["id"]: dict(row) for row in context})
+        rows = {row["id"]: row for row in context}
+        answers = {}
+        for turn in targets:
+            if "maxArabicLetters" not in rows[turn]:
+                answers[turn] = first[turn]
+                continue
+            fitting = [text for text in (first[turn], *shorter.get(turn, ()))
+                       if letters(text) <= rows[turn]["maxArabicLetters"]]
+            answers[turn] = max(fitting, key=letters) if fitting else first[turn]
+        return {turn: {"text": text, "uncertain": False} for turn, text in answers.items()}
+    return translate
+
+
+class LastResortTests(unittest.TestCase):
+    """R1: the squeeze floor never turns an Arabic line into English."""
+
+    def test_the_floor_order_squeeze_then_room_down_to_the_last_resort(self):
+        self.assertEqual(pacing.MAX_SQUEEZE_LAST_RESORT, 1.35)
+        room = pacing.speech_room(1.12)
+        self.assertEqual(pacing.speech_floor(FINE, room), pacing.squeeze_floor(FINE))
+        self.assertGreater(pacing.squeeze_floor(TURN2_ARABIC), room, "turn-2 cannot fit at MAX_SQUEEZE")
+        self.assertEqual(pacing.speech_floor(TURN2_ARABIC, room), room, "so it fills its room")
+        self.assertTrue(pacing.fits_last_resort(TURN2_ARABIC, 1.12))
+        self.assertGreater(pacing.speech_floor(TOO_LONG, room), room, "beyond the last resort no take can fit")
+
+    def test_the_shorter_line_retry_triggers_for_turn_2_and_is_recorded(self):
+        seen, logged = [], []
+        translate = obedient({"t1": FINE, "t2": TURN2_ARABIC, "t3": "بص"}, {"t2": (TURN2_SHORTER,)}, seen)
+        result = adapt_with_fallback(TURN2, "egyptian", [("jais", translate)], log=logged.append)
+        self.assertEqual(len(seen), 2, "one shorter-wording request")
+        retry = seen[1]["t2"]
+        # The cue's character budget (11) is above the 10 letters it has: asking for that changes nothing.
+        self.assertGreaterEqual(character_budget(TURN2["turns"][1]), letters(TURN2_ARABIC))
+        self.assertLess(retry["maxArabicLetters"], letters(TURN2_ARABIC))
+        self.assertEqual(retry["tooLongArabic"], TURN2_ARABIC)
+        line = result["lines"][1]
+        self.assertEqual((line["text"], line["oldWording"]), (TURN2_SHORTER, TURN2_ARABIC))
+        self.assertTrue(any("t2" in message and "shortened" in message for message in logged))
+
+    def test_turn_2_still_too_long_is_voiced_at_the_last_resort_pace_and_unresolved(self):
+        seen, logged = [], []
+        stubborn = obedient({"t1": FINE, "t2": TURN2_ARABIC, "t3": "بص"}, {}, seen)
+        adapted = adapt_with_fallback(TURN2, "egyptian", [("jais", stubborn)], log=logged.append)
+        self.assertEqual(len(seen), 2, "the shorter line was asked for first")
+        self.assertNotIn("oldWording", adapted["lines"][1])
+        self.assertTrue(any("t2" in message and "no shorter" in message for message in logged))
+        provider = DurationProvider()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            manifest = voice(root, TURN2, adapted, provider)
+            self.assertEqual(manifest["failures"], [], "turn-2 stays Arabic")
+            take = {take["turnId"]: take for take in manifest["takes"]}["t2"]
+            self.assertLessEqual(take["start"] + take["duration"], TURN2["turns"][2]["start"] + 1e-9)
+            pace = pacing.natural_seconds(TURN2_ARABIC) / take["duration"]
+            self.assertGreater(pace, pacing.MAX_SQUEEZE)
+            self.assertLessEqual(pace, pacing.MAX_SQUEEZE_LAST_RESORT + 1e-9)
+            self.assertEqual([turn for turn, _ in provider.written].count("t2"), 1, "accepted on the first try")
+            fit.fit_timing(root, TURN2, manifest, out=root / "out", adapted=adapted)
+            rows = {row["turnId"]: row for row in json.loads((root / "out" / "timing.json").read_text())["lines"]}
+        self.assertTrue(rows["t2"]["unresolved"])
+        self.assertFalse(rows["t1"]["unresolved"])
+
+    def test_a_line_too_long_even_for_the_last_resort_falls_back_without_a_floor_overrun(self):
+        adapted = adapted_for(TURN2, FINE, "أنا بس كنت عايز أقولك حاجة مهمة قوي", "بص")
+        provider = DurationProvider()
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), TURN2, adapted, provider)
+        failure, = manifest["failures"]
+        self.assertEqual(failure["turnId"], "t2")
+        self.assertIn(TOO_LONG_FOR_SLOT, failure["reason"])
+        self.assertNotIn("take_exceeds_cue", failure["reason"])
+        self.assertNotIn("t2", [turn for turn, _ in provider.written], "no take was voiced to be rejected")
+
+    def test_no_omnivoice_request_overruns_the_slot_because_of_the_floor(self):
+        for text in (FINE, TURN2_ARABIC, "أنا عايز", TOO_LONG):
+            line = dict(text=text, start=6.48, end=7.60)
+            for strategy in Strategy:
+                for attempt in (1, 2, 3):
+                    with self.subTest(text=text, strategy=strategy, attempt=attempt):
+                        try:
+                            seconds = omnivoice_options(line, attempt, strategy)["duration"]
+                        except TakeError as error:
+                            self.assertEqual(str(error), TOO_LONG_FOR_SLOT)
+                            self.assertFalse(pacing.fits_last_resort(text, 1.12))
+                            continue
+                        self.assertLessEqual(seconds, pacing.speech_room(1.12) + 1e-9)
+            self.assertIsInstance(OmniVoice.clamp_retake_duration(line, 0.3), float, "a retake clamp never raises")
+
+
+# turn-4: a 2.32 s cue with 2.80 s of silence after it; the English hesitates ("I mean,") after a name.
+TURN4 = review_of((7.6, 9.4, "Look."), (9.82, 12.14, "Emo, look. But I mean, listen."), (14.94, 16.0, "No."))
+TURN4_ARABIC = "عماد، بص. بس قصدي اسمع."
+HESITANT_LINE = review_of((0.0, 3.0, "You, I mean, we could."), (3.5, 4.5, "Yes."))
+HESITANT_ARABIC = "إنت، قصدي إحنا ممكن"
+
+
+def omnivoice_phrase(rate, speech, tail):
+    """A phrase as OmniVoice writes it: padding, a word, its quiet release, the decoder's fade, padding."""
+    pad = np.zeros(round(take_selection.OMNIVOICE_PADDING_SECONDS * rate))
+    word = 8000 * np.sin(2 * np.pi * 180 * np.arange(round(speech * rate)) / rate)
+    release = 640 * np.sin(2 * np.pi * 180 * np.arange(round(tail * rate)) / rate)
+    voice_ = np.r_[word, release]
+    fade = round(0.1 * rate)
+    voice_[-fade:] *= np.linspace(1, 0, fade)
+    return np.r_[pad, voice_, pad].astype("<i2")
+
+
+class HesitationFallbackTests(unittest.TestCase):
+    """R2: the hesitation path is never worse than a normal take."""
+
+    def test_turn_4_pauses_only_where_the_english_hesitates(self):
+        self.assertTrue(pacing.hesitates(TURN4["turns"][1]["text"]))
+        # The one Arabic comma follows the name, as "Emo," does; the English hesitation has no Arabic mark.
+        self.assertIsNone(pacing.pause_phrases(TURN4["turns"][1]["text"], TURN4_ARABIC))
+        self.assertEqual(pacing.pause_phrases("Emo, we, we can go.", "عماد، إحنا، إحنا نقدر نروح"),
+                         ["عماد، إحنا", "إحنا نقدر نروح"])
+        self.assertEqual(pacing.pause_phrases("Emo, I mean, look.", "عماد، قصدي، بص."), ["عماد", "قصدي", "بص."])
+        self.assertEqual(pacing.pause_phrases("Uh, four.", "اممم، أربعة"), ["اممم", "أربعة"])
+
+    def test_turn_4_is_voiced_whole_and_accepted_on_the_first_try(self):
+        class Turn4(ToneProvider):
+            def synthesize(self, line, *args, **kwargs):
+                self.seconds = 2.28 if line["turnId"] == "t2" else 0.5  # the 2.28 s take it had before #167
+                return super().synthesize(line, *args, **kwargs)
+
+        adapted = adapted_for(TURN4, "بص", TURN4_ARABIC, "لأ")
+        provider = Turn4(0.5)
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), TURN4, adapted, Phrased(provider))
+        self.assertEqual(manifest["failures"], [])
+        calls = [call for call in provider.calls if call["turnId"] == "t2"]
+        self.assertEqual([(call["text"], call["attempt"]) for call in calls], [(TURN4_ARABIC, 1)])
+
+    def test_a_joined_take_is_judged_cut_only_when_its_last_phrase_is(self):
+        rate = 24000
+        with tempfile.TemporaryDirectory() as folder:
+            parts = []
+            for index, seconds in enumerate((0.5, 1.2)):
+                parts.append(Path(folder) / f"phrase-{index}.wav")
+                fit.write_take(parts[-1], measure.Audio(omnivoice_phrase(rate, seconds, 0.4), rate))
+            join_phrases(parts, Path(folder) / "joined.wav")
+            with wave.open(str(parts[1]), "rb") as stream:
+                last = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2")
+            with wave.open(str(Path(folder) / "joined.wav"), "rb") as stream:
+                joined = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2")
+        self.assertFalse(take_selection.has_cut_ending(last, rate, has_fade=True))
+        self.assertFalse(take_selection.has_cut_ending(joined, rate, has_fade=True))
+        # The cause on turn-4: the pause's digital silence was taken for the bed under the speech.
+        with patch.object(take_selection, "last_phrase_start", return_value=0):
+            self.assertTrue(take_selection.has_cut_ending(joined, rate, has_fade=True))
+        self.assertGreater(take_selection.last_phrase_start(joined, rate, len(joined)), len(joined) // 3)
+        pad = np.zeros(round(take_selection.OMNIVOICE_PADDING_SECONDS * rate), dtype="<i2")
+        cut = np.r_[pad, (8000 * np.sin(2 * np.pi * 180 * np.arange(rate) / rate)).astype("<i2"), pad]
+        self.assertTrue(take_selection.has_cut_ending(np.r_[last, np.zeros(6000, dtype="<i2"), cut], rate,
+                                                      has_fade=True), "a cut last phrase is still a cut")
+
+    def test_a_phrased_take_that_fails_screening_is_retried_whole_before_counting_attempts(self):
+        adapted = adapted_for(HESITANT_LINE, HESITANT_ARABIC, "أيوه")
+        provider = ToneProvider(0.6)
+        heard = []
+
+        def hear(name, text):
+            heard.append(name)
+            return "إنت" if name == "1-1.wav" else text  # the joined take loses words
+
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice_hearing(Path(folder), HESITANT_LINE, adapted, Phrased(provider), hear)
+        self.assertEqual(manifest["failures"], [])
+        take = {take["turnId"]: take for take in manifest["takes"]}["t1"]
+        self.assertNotIn("best_effort", take["checks"], "the clean whole take wins over the soft phrased one")
+        calls = [call for call in provider.calls if call["turnId"] == "t1"]
+        self.assertEqual([call["text"] for call in calls], ["إنت", "قصدي إحنا ممكن", HESITANT_ARABIC])
+        whole = calls[-1]
+        self.assertEqual((whole["attempt"], whole["strategy"]), (1, Strategy.DEFAULT), "a fresh first attempt")
+        self.assertNotIn(pacing.PHRASES_KEY, whole)
+        self.assertEqual(take["duration"], 0.6)
+
+    def test_a_phrased_take_that_cannot_be_built_is_retried_whole(self):
+        class Failing(ToneProvider):
+            def synthesize(self, line, *args, **kwargs):
+                super().synthesize(line, *args, **kwargs)
+                return StopReason.REPETITION_GUARD if line["text"] == "قصدي إحنا ممكن" else StopReason.COMPLETE
+
+        adapted = adapted_for(HESITANT_LINE, HESITANT_ARABIC, "أيوه")
+        provider = Failing(0.6)
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), HESITANT_LINE, adapted, Phrased(provider))
+        self.assertEqual(manifest["failures"], [])
+        calls = [call for call in provider.calls if call["turnId"] == "t1"]
+        self.assertEqual([(call["text"], call["attempt"]) for call in calls],
+                         [("إنت", 1), ("قصدي إحنا ممكن", 1), (HESITANT_ARABIC, 1)])
+
+    def test_the_phrased_try_is_not_one_of_the_counted_attempts(self):
+        adapted = adapted_for(HESITANT_LINE, HESITANT_ARABIC, "أيوه")
+        provider = ToneProvider(0.6)
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice_hearing(Path(folder), HESITANT_LINE, adapted, Phrased(provider),
+                                     lambda name, text: text if name.startswith("2-") else "كلام تاني خالص")
+        failure, = manifest["failures"]
+        self.assertEqual(failure["attempts"], 3)
+        whole = [call for call in provider.calls if call["turnId"] == "t1" and call["text"] == HESITANT_ARABIC]
+        self.assertEqual([call["attempt"] for call in whole], [1, 2, 3])
 
 
 if __name__ == "__main__":

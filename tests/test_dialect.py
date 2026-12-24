@@ -29,7 +29,7 @@ DIALECT_LINES = {
 
 def without_shortening(test):
     """Isolate the translation chain; the one shorter-wording retry is proven in test_pacing."""
-    patcher = patch("app.dialect.adapt.overlong", return_value=[])
+    patcher = patch("app.dialect.adapt.overlong", return_value={})
     patcher.start()
     test.addCleanup(patcher.stop)
 

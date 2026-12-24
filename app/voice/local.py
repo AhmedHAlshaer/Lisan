@@ -9,10 +9,10 @@ from threading import Lock
 
 from tools.take_selection import StopReason, generation_stop
 
-from app.pacing import PHRASE_SEED_KEY, natural_seconds, speech_room, squeeze_floor, syllable_floor
+from app.pacing import PHRASE_SEED_KEY, natural_seconds, speech_floor, speech_room, syllable_floor
 from app.timing.policy import TARGET_SPEECH_KEY
 
-from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
+from .generate import EXPORT_RATE, TOO_LONG_FOR_SLOT, Strategy, TakeError, cue_frames
 
 VOICE_HOME = Path.home() / "Library/Application Support/Language Converter/Voice Test"
 CACHE = VOICE_HOME / "hf-cache"
@@ -70,11 +70,24 @@ def chatterbox_settings(line, strategy):
 def omnivoice_duration(line, requested):
     """Clamp any requested speech duration (including a timing retake) to the same bounds.
 
-    The room never wins over the squeeze floor: a line too long for its room is spoken at
-    the fastest natural pace and is left for screening and timing to report, never rushed.
+    The room never wins over the squeeze floor. A line too long for its room at MAX_SQUEEZE
+    fills the room, down to MAX_SQUEEZE_LAST_RESORT (see `pacing.speech_floor`); timing reports
+    it unresolved. A line too long even for that raises TakeError(TOO_LONG_FOR_SLOT) instead of
+    voicing a take screening must reject as take_exceeds_cue.
     """
     room = speech_room(cue_frames(line) / EXPORT_RATE)
-    return max(squeeze_floor(line["text"]), min(room, max(syllable_floor(line["text"]), requested)))
+    floor = speech_floor(line["text"], room)
+    if floor > room:
+        raise TakeError(TOO_LONG_FOR_SLOT)
+    return max(floor, min(room, max(syllable_floor(line["text"]), requested)))
+
+
+def clamp_retake_duration(line, requested):
+    """`omnivoice_duration` for a timing retake; a line no take can fit asks for its floor, which timing refuses."""
+    try:
+        return omnivoice_duration(line, requested)
+    except TakeError:
+        return speech_floor(line["text"], speech_room(cue_frames(line) / EXPORT_RATE))
 
 
 def omnivoice_options(line, attempt, strategy):
@@ -271,7 +284,7 @@ def load_transcriber(cache):
 
 class OmniVoice:
     checks_cut_ending = True
-    clamp_retake_duration = staticmethod(omnivoice_duration)
+    clamp_retake_duration = staticmethod(clamp_retake_duration)
     name = "lahgtna-omnivoice-v2"
     languages = {"palestinian": "Palestinian Lahgtna", "egyptian": "Egyptian Lahgtna",
                  "saudi": "Saudi Lahgtna"}

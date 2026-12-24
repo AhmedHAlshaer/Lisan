@@ -102,10 +102,12 @@ yet; the server log names each model that retried lines.
 After the chain, a line that cannot be said in its slot without speaking faster than
 `MAX_SQUEEZE` (`app/pacing.py`; the slot runs into the gap before the next line, and
 the last line's to the end of the video) goes back once to the model that wrote it,
-with the same scene and gender fields and its `characterBudget` stated as
-`maxArabicLetters`. The answer replaces the line only when it is usable and has fewer
+with the same scene and gender fields. `maxArabicLetters` gives the letters that fit
+that slot at `MAX_SQUEEZE`. It is never more than the `characterBudget` and always fewer
+than the wording already has, because a limit the line already met would ask for no
+change. The answer replaces the line only when it is usable and has fewer
 letters; the replaced wording stays on the line as `oldWording`. A line still too long
-is voiced at that pace and reported unresolved in `timing.json`.
+is voiced at up to `MAX_SQUEEZE_LAST_RESORT` and reported unresolved in `timing.json`.
 
 ## Character names
 

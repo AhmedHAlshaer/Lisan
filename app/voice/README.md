@@ -70,18 +70,28 @@ room and an estimated natural length for the text (0.35 s plus 13 characters per
 second), so a one-word line is not stretched across a long cue, and budgets for
 its built-in padding. A forced duration (first pass, cue-fit and ending retries,
 timing retakes) is never shorter than that natural length divided by
-`MAX_SQUEEZE` (`app/pacing.py`): a line too long for its room is spoken at that
-pace and fails screening as `take_exceeds_cue` rather than being rushed. The
-timing stretch obeys the same floor. Screening compares digits 0 to 99 as Arabic
+`MAX_SQUEEZE` (`app/pacing.py`). A line too long for its room at that pace, even
+after the shorter-wording request, fills its room as a last resort, but the whole
+take is never faster than `MAX_SQUEEZE_LAST_RESORT` (1.35, the worst pace accepted
+before `MAX_SQUEEZE`). `timing.json` reports that line unresolved. A line too long
+even for that is not voiced: each attempt fails as `too_long_for_slot`, never as a
+`take_exceeds_cue` the floor caused, and the original audio stays. The timing
+stretch obeys the `MAX_SQUEEZE` floor. Screening compares digits 0 to 99 as Arabic
 number words.
 
 When the English line hesitates or corrects itself (commas around "I mean", a
 repeated word, "uh"/"um", an ellipsis or a dash) and the Arabic has pause
 punctuation (، , … — –), OmniVoice and Chatterbox voice the line phrase by
 phrase with the same voice, reference and seed, joined with
-`HESITATION_PAUSE_SECONDS` of silence. The joined take is screened, converted
-and timed as one take. When the phrases cannot fit their share of the room at
-`MAX_SQUEEZE`, the line is voiced whole.
+`HESITATION_PAUSE_SECONDS` of silence. The Arabic marks are matched in order to
+the English ones. A mark that matches English punctuation outside the hesitation,
+such as the comma after "Emo" in "Emo, look. But I mean, listen.", gets no pause.
+The joined take is screened, converted and timed as one take. Its ending check
+looks only at the last phrase, so the joins' digital silence is not taken for
+background noise. When the phrases cannot fit their share of the room at
+`MAX_SQUEEZE`, the line is voiced whole. This phrased try comes first and is not
+counted as an attempt. If it fails screening or cannot be built, the line gets
+its usual attempts, spoken in one go.
 
 When all attempts fail strict screening, the stage keeps the closest attempt
 whose only issues are missing words, transcript mismatch, or an unconfirmed

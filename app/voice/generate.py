@@ -18,6 +18,8 @@ from .manifest import confirmed_lines, validate_manifest, validate_references
 
 VOICE_NOT_MATCHED = "voice not matched"
 UNCONFIRMED_REFERENCE = "unconfirmed_reference_speech"
+# The wording cannot be said in its slot even at MAX_SQUEEZE_LAST_RESORT, so no take is voiced for it.
+TOO_LONG_FOR_SLOT = "too_long_for_slot"
 MAX_ATTEMPTS = 3
 BEST_EFFORT_SIMILARITY = 0.55
 ENDING_RETRY_ATTEMPTS = 2
@@ -43,7 +45,7 @@ SPEECH_ISSUES = {"transcript_mismatch", ENDING_UNCONFIRMED, "missing_words",
 
 
 def retry_strategy(issues):
-    if "take_exceeds_cue" in issues:
+    if "take_exceeds_cue" in issues or TOO_LONG_FOR_SLOT in issues:
         return Strategy.FIT_CUE
     if CUT_ENDING in issues:
         return Strategy.EXTEND_ENDING
@@ -156,6 +158,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     `matches_voice(path, speakerId)` returns False for a take clearly in the wrong voice.
     `media_end` (seconds) lets the last line run on to the end of the video.
     A line whose English hesitates carries its Arabic phrases for a provider that pauses between them.
+    That phrased try comes first and is not counted: when it fails screening (or cannot be built),
+    the line gets its usual attempts without the pauses.
     """
     english = {turn["id"]: turn.get("text", "") for turn in review["turns"]}
     lines = {turn: with_pauses(dict(line, text=spoken_script(line["text"])), english[turn])
@@ -199,9 +203,14 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                     best = None
                     ending_only = True
                     available_frames = cue_frames(dict(line, end=slots[line["turnId"]]))
+                    request = line  # the phrased line first, then the line spoken in one go
+                    tries = 0
                     while attempts < MAX_ATTEMPTS + (ENDING_RETRY_ATTEMPTS if ending_only else 0):
-                        attempts += 1
-                        path = Path(scratch) / f"{index}-{attempts}.wav"
+                        phrased = PHRASES_KEY in request
+                        attempts += 0 if phrased else 1
+                        attempt = max(attempts, 1)
+                        tries += 1
+                        path = Path(scratch) / f"{index}-{tries}.wav"
                         # Keep fitting the cue once a take has overrun, even if the
                         # shorter budget then stops on a token limit instead.
                         overran = overran or "take_exceeds_cue" in last_issues
@@ -211,8 +220,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             reference_index = 1 - reference_index
                         try:
                             # Providers may use the silence before the next line.
-                            args = (dict(line, end=slots[line["turnId"]]), choices[reference_index],
-                                    dialect, attempts, path)
+                            args = (dict(request, end=slots[line["turnId"]]), choices[reference_index],
+                                    dialect, attempt, path)
 
                             def screen(candidate, stop, *, has_fade):
                                 return screen_take(
@@ -228,7 +237,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     return False
                                 plain_screen = screen(candidate, stop, has_fade=True)
                                 _, _, result, issues = plain_screen
-                                return not issues or is_soft(result, issues, attempts)
+                                return not issues or is_soft(result, issues, attempt)
 
                             synthesize_screened = getattr(provider, "synthesize_screened", None)
                             stop = (synthesize_screened(*args, strategy=strategy, eligible=eligible)
@@ -247,7 +256,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                 )
                                 # Preserve R1: extra tries can win clean or improve an
                                 # ending-only fallback, not introduce another soft issue.
-                                soft = is_soft(result, last_issues, attempts)
+                                soft = is_soft(result, last_issues, attempt)
                                 rank = (not unmatched or (not can_retry_voice and not last_issues),
                                         not last_issues, result.similarity)
                                 checks = ["decoded_pcm", COMPLETION_CHECKS[stop], "fits_cue"]
@@ -262,6 +271,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     last_issues.append(VOICE_NOT_MATCHED)
                         except TakeError as failure:
                             last_issues = [str(failure)]
+                        if last_issues and phrased:
+                            # Never worse than a normal take: retry the line without pauses, uncounted.
+                            issues.extend(last_issues)
+                            request = {key: value for key, value in line.items() if key != PHRASES_KEY}
+                            last_issues = []
+                            continue
                         if last_issues:
                             if attempts <= MAX_ATTEMPTS:
                                 ending_only = ending_only and [issue for issue in last_issues
@@ -282,7 +297,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             retake_inputs[line["turnId"]] = used_inputs
                     else:
                         action = "Check the speaker reference and approved wording, then rerun voice."
-                        if "take_exceeds_cue" in issues:
+                        if "take_exceeds_cue" in issues or TOO_LONG_FOR_SLOT in issues:
                             action = ("Generate a shorter take or review the adapted wording for this cue, "
                                       "then rerun voice.")
                         reason = "Screening rejected the attempts (" + ", ".join(dict.fromkeys(issues)) + "). " + action
