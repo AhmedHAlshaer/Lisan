@@ -47,8 +47,88 @@ class TimingFitTests(unittest.TestCase):
         self.assertEqual(checks, [])
 
     def test_no_stem_abstains_without_reading_audio(self):
-        fitted, before, after, checks = fit.fit_line({}, [], None, None, None, ())
+        fitted, before, after, checks, _ = fit.measured_line({}, [], None, None, None, ())
         self.assertIsNone(fitted)
         self.assertEqual(before, {"abstain": measure.NO_STEM})
         self.assertEqual(before, after)
         self.assertEqual(checks, [])
+
+    def test_pause_planner_floor_budget_and_cumulative_shift(self):
+        audio = measure.Audio(np.zeros(3000, dtype=np.int16), 1000)
+        arabic = [(0.03, .33), (1.03, 1.33), (2.03, 2.33)]
+        english = [(0.03, .08), (.34, .55), (1.28, 1.58)]
+        edits = list(fit.pause_edits(audio, english, arabic))
+        self.assertEqual([delta for _, delta, _ in edits], [-440, -60])
+        self.assertAlmostEqual(.7 + edits[0][1] / audio.rate, .26)
+        self.assertEqual(sum(abs(delta) for _, delta, _ in edits), 500)
+
+    def test_insert_room_tone_and_honor_validity(self):
+        speech = np.full(300, 5000, dtype=np.int16)
+        room = np.resize(np.array([1, 2, 1, -1, -2, -1], dtype=np.int16), 300)
+        audio = measure.Audio(np.r_[np.zeros(30, dtype=np.int16), speech, room, -speech], 1000)
+        arabic = [(0.03, .33), (.63, .93)]
+        english = [(0.03, .33), (1.03, 1.33)]
+        before = measure.compare_runs(english, arabic)
+        edited = fit.moved_pauses(audio, english, arabic, before, lambda _: True, 0)
+        self.assertEqual(len(edited) - len(audio.samples), 400)
+        self.assertGreater(np.count_nonzero(edited[330:1030]), 650)
+        self.assertLessEqual(np.max(np.abs(edited[330:1030])), 2)
+        self.assertEqual(edited[-300:].tobytes(), (-speech).tobytes())
+        self.assertIs(fit.moved_pauses(audio, english, arabic, before, lambda _: False, 0), audio.samples)
+
+    def test_sidecar_and_offline_screened_copy(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "input"
+            job.mkdir()
+            (job / "screened.json").write_text("{}")
+            fit.write_take(job / "a.wav", measure.Audio(np.full(200, 2000, dtype=np.int16), 1000))
+            review = dict(turns=[dict(id="t", start=0, end=1)])
+            take = dict(turnId="t", audioPath="a.wav", start=0, end=1, duration=.2)
+            manifest = dict(sourceId="source", reviewRevision=1, dialect="egyptian", takes=[take])
+            out = root / "output"
+            self.assertEqual(fit.fit_timing(job, review, manifest, out=out), manifest)
+            data = json.loads((out / "timing.json").read_text())
+            self.assertEqual(data["lines"], [dict(turnId="t", before={"abstain": measure.NO_STEM},
+                                                 after={"abstain": measure.NO_STEM}, oldWording=None,
+                                                 unresolved=False, rungs=[])])
+            self.assertEqual(data["extraTtsCalls"], 0)
+            self.assertEqual(data["attempts"], [])
+            self.assertEqual((out / "screened.json").read_text(), "{}")
+
+    def test_timeline_reserves_missing_neighbours(self):
+        from unittest.mock import patch
+
+        turns = [dict(id=str(i), start=i, end=i + .9) for i in range(3)]
+        take = dict(turnId="1", start=1, end=1.9, audioPath="a.wav", duration=.2)
+        with patch.object(fit, "measured_line", return_value=(None, {}, {}, [], None)) as measure_line:
+            list(fit.timed_lines(None, {"turns": turns}, [take], None, None))
+        _, left, right = measure_line.call_args.args[-1]
+        self.assertAlmostEqual(left, .08)
+        self.assertAlmostEqual(right, .92)
+
+    def test_cli_switch_and_optional_fallback(self):
+        from unittest.mock import patch
+        from app.voice import __main__ as cli
+
+        args = cli.make_parser().parse_args(["job", "review", "egyptian", "adapted", "--references", "refs"])
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(cli.timing_disabled(args))
+            args.no_timing_fit = True
+            self.assertTrue(cli.timing_disabled(args))
+            args.no_timing_fit = False
+        with patch.dict("os.environ", {"DUB_DISABLE_TIMING_FIT": "1"}):
+            self.assertTrue(cli.timing_disabled(args))
+        manifest = {}
+        with patch.object(fit, "fit_timing", side_effect=KeyError("fit")), self.assertLogs(level="WARNING"):
+            self.assertIs(cli.fit_screened_takes(None, {}, manifest), manifest)
+
+    def test_pause_planner_does_not_double_count_prior_shift(self):
+        audio = measure.Audio(np.zeros(3000, dtype=np.int16), 1000)
+        arabic = [(0.03, .33), (1.03, 1.33), (2.03, 2.33)]
+        english = [(0.03, .33), (.83, 1.13), (1.73, 2.03)]
+        self.assertEqual([delta for _, delta, _ in fit.pause_edits(audio, english, arabic)], [-200, -100])

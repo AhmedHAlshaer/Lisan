@@ -12,6 +12,8 @@ Both MP4s stay local; the output is fixture media.
 import hashlib
 import json
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -534,6 +536,50 @@ class RetryKeepsPlaybackTest(unittest.TestCase):
 
 
 class VoiceFallbackTest(unittest.TestCase):
+    def test_hard_fit_deadline_keeps_checkpoint_without_fallback(self):
+        from app.dub_jobs import VOICE_STAGE_TIMEOUT
+
+        review = sample_review(ORIGINAL)
+        dialect = "egyptian"
+        turn = review["turns"][0]
+        identity = source_identity(review, dialect)
+        adapted = {**identity, "lines": [{**line_identity(turn), "text": "يلا", "issues": []}]}
+        take = dict(turnId=turn["id"], speakerId=turn["speakerId"], start=turn["start"],
+                    end=turn["end"], audioPath="screened.wav", duration=.5, provider="omnivoice",
+                    checks=["fits_cue"])
+        runtime = LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), None,
+                              Path(sys.executable), "chatterbox")
+        run = subprocess.run
+
+        def voice_process(cmd, **kwargs):
+            self.assertEqual(kwargs["timeout"], VOICE_STAGE_TIMEOUT)
+            self.assertEqual(cmd[cmd.index("--stage-timeout") + 1], str(VOICE_STAGE_TIMEOUT))
+            output = job / cmd[cmd.index("--output") + 1]
+            (job / take["audioPath"]).write_bytes(b"screened take")
+            manifest = dict(identity, takes=[take], failures=[])
+            write_manifest(output.with_name("screened.json"), manifest, review, dialect, adapted, job)
+            timing = job / ("timing-" + output.parent.name)
+            timing.mkdir()
+            (timing / "partial.wav").touch()
+            try:
+                run([sys.executable, "-c", """
+from time import perf_counter, sleep
+from unittest.mock import patch
+from app.voice.__main__ import fit_screened_takes
+with patch("app.timing.fit.fit_timing", side_effect=lambda *a, **kw: sleep(10)):
+    fit_screened_takes(None, {}, {}, deadline=perf_counter() + .2, hard_stop=True)
+"""], timeout=5, check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                self.assertEqual(error.returncode, -signal.SIGALRM)
+                raise
+            self.fail("The blocked fit was not terminated")
+
+        with tempfile.TemporaryDirectory() as tmp, patch("app.dub_jobs.subprocess.run", side_effect=voice_process):
+            job = Path(tmp)
+            result = runtime.voice(job, job / "source.wav", review, dialect, adapted)
+            self.assertEqual(result["takes"], [take])
+            self.assertEqual(list(job.glob("timing-*")), [])
+
     def run_voice(self, fallback_python, fail_on):
         return self.run_voice_with(Path(sys.executable), fallback_python, fail_on)
 

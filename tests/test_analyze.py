@@ -391,6 +391,51 @@ class SortformerTimeoutTests(unittest.TestCase):
 
 
 class SortformerDraftTests(unittest.TestCase):
+    def test_cleanup_joins_sintel_fragment_even_with_frame_recovered_speaker(self):
+        from app.one_click import auto_clean, clean_and_approve
+        from app.review import make_review
+        from app.sortformer import FRAME_SECONDS, load_timeline
+
+        duration = 47
+        for recover_fragment in (True, False):
+            with self.subTest(recover_fragment=recover_fragment):
+                segments = [{"start": 40, "end": 42.1, "speaker": 0},
+                            {"start": 44.1 if recover_fragment else 44.5, "end": 46.2,
+                             "speaker": 0}]
+                if not recover_fragment:
+                    segments.insert(1, {"start": 43.2, "end": 43.5, "speaker": 0})
+                start, end = (43.2, 43.5) if recover_fragment else (44.2, 44.45)
+                scores = [
+                    value
+                    for frame in range(runtime_frames(duration))
+                    for value in ([0.6, 0, 0, 0] if start <= frame * FRAME_SECONDS < end else [0] * 4)
+                ]
+                speakers, spans, overlaps, recover = load_timeline({
+                    "segments": segments, "frameScores": scores,
+                }, duration)
+                words = [word(text, start, end) for text, start, end in (
+                    ("Sintel.", 41, 42), ("A", 43.2, 43.5), ("dangerous", 44.2, 44.45),
+                    ("quest", 44.5, 44.8), ("for", 44.8, 45), ("a", 45, 45.1),
+                    ("lone", 45.1, 45.5), ("hunter.", 45.5, 45.95),
+                )]
+
+                draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
+                expected_draft = [("Sintel.", False), ("A", recover_fragment),
+                                  ("dangerous quest for a lone hunter.", not recover_fragment)]
+                self.assertEqual([(t["text"], t["speakerSuggested"]) for t in draft["turns"]],
+                                 expected_draft)
+                review = make_review("a" * 64, draft)
+
+                self.assertTrue(clean_and_approve(review))
+
+                self.assertTrue(review["approved"])
+                self.assertEqual([(t["start"], t["text"], t["speakerId"]) for t in review["turns"]],
+                                 [(41, "Sintel.", "speaker-1"),
+                                  (43.2, "A dangerous quest for a lone hunter.", "speaker-1")])
+                self.assertEqual([(t["text"], t["speakerSuggested"])
+                                  for t in review["originalDraft"]["turns"]], expected_draft)
+                self.assertEqual(auto_clean(review), 0)
+
     def test_strength_of_score_can_fill_gap_but_never_replace_existing_label(self):
         from app.sortformer import load_timeline
 

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from app.dialect.names import (ask_model_for_names, cache_name, choose_names, ed
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.review import read_json, save_review
+from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
 from app.voice.generate import VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
@@ -31,6 +33,7 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 DIALOGUE_STEM_NAME = "dialogue.wav"
 GENDER_CACHE_VERSION = 4  # Relative pitch must satisfy every opposite-gender anchor and the midpoint.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
+VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.
 # Transcripts whose name lookup failed this session; every dialect then translates without names.
@@ -301,11 +304,28 @@ class LocalStages:
             save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
             pitch_options = ("--separated-dialogue",) if wav.name == DIALOGUE_STEM_NAME else ()
-            self.run(python, "voice", job, job / "review.json", dialect, adaptation,
-                     "--source-wav", wav, "--provider", provider,
-                     "--speaker-genders", gender_input,
-                     "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options, timeout=3600)
-            return manifest.read_manifest(output, review, dialect, pending, job)
+            try:
+                self.run(python, "voice", job, job / "review.json", dialect, adaptation,
+                         "--source-wav", wav, "--provider", provider,
+                         "--speaker-genders", gender_input, "--stage-timeout", str(VOICE_STAGE_TIMEOUT),
+                         "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options,
+                         timeout=VOICE_STAGE_TIMEOUT)
+                screened = manifest.read_manifest(output, review, dialect, pending, job)
+            except ValueError:
+                checkpoint = Path(work) / "screened.json"
+                if not checkpoint.is_file():
+                    raise
+                shutil.rmtree(job / ("timing-" + Path(work).name), ignore_errors=True)
+                logging.warning("Timing fit did not finish; keeping screened takes.")
+                return manifest.read_manifest(checkpoint, review, dialect, pending, job)
+            sidecar = Path(work) / SIDECAR_NAME
+            if sidecar.is_file():
+                try:
+                    sidecar.replace(job / SIDECAR_NAME)
+                except OSError as error:
+                    logging.warning("Could not save timing metrics: %s", error)
+            return screened
+
 
     def dialogue_stem(self, wav):
         """Clone voices from separated dialogue when the separator is installed; else the mix."""
@@ -353,6 +373,10 @@ class LocalStages:
             detail = error.stderr.strip().splitlines()
             raise ValueError(f"Local {stage} failed. " + (detail[-1] if detail else
                              "Check the installed runtime and model and try again.")) from error
+        if stage == "voice":
+            for message in result.stderr.splitlines():
+                if message.startswith(("INFO:app.timing", "WARNING:root:Timing fit")):
+                    logging.info("Voice: %s", message)
         return result.stdout
 
 
