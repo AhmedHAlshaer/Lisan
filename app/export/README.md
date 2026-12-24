@@ -34,6 +34,18 @@ the transcript missed (a line that starts late, an unlisted word, a trailing
 take keeps its source audio, crossfaded in and out. Non-speech vocal sounds such
 as grunts are part of the speech estimate and are removed with it.
 
+Before levelling, each take's tone is matched to the original actor's line
+under the same cue (`tone.py`, `match_tone`). Both long-term average spectra
+are measured over their speech frames, averaged into third-octave bands from
+100 Hz to about 10 kHz, and compared with the level difference removed. The
+difference, capped at 9 dB per band and applied at full strength, becomes a
+zero-phase EQ, so the take keeps its length and timing. A line is left as is
+when the Arabic take is silent, when the English line has under 0.5 s of
+speech, or when its pauses are within 15 dB of its speech (too noisy to
+measure). The export writes `export-report.json` next to `dubbed.mp4` with the
+source identity and `toneMatch`: the `matched` turn IDs and the `skipped`
+lines, each with `turnId`, `start` and `reason`.
+
 Each speaker's median take loudness is anchored to the original dialogue in the
 reviewed windows. Individual takes are corrected toward that anchored median
 when they differ by more than 0.5 dB, subject to the gain limits and peak headroom. Loudness is measured as RMS

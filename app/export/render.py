@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
+from .tone import match_tone
 
 RATE = 48_000
 PEAK_LIMIT = 0.995
@@ -28,6 +29,7 @@ LOUDNESS_TOLERANCE_DB = 0.5
 ACTIVE_RANGE_DB = 30
 BED_FADE_SECONDS = 0.015
 OUTPUT_NAME = "dubbed.mp4"
+REPORT_NAME = "export-report.json"
 
 
 def _run(command, message, *, timeout=90):
@@ -121,12 +123,17 @@ def speech_level(samples):
     return float(np.sqrt(power[active].mean())) if active.any() else 0.0
 
 
+def original_speech(original, background, start, end):
+    """The original speech estimate (original minus soundtrack) between `start` and `end` seconds."""
+    window = slice(round(start * RATE), round(end * RATE))
+    return original[window] - background[window]
+
+
 def dialogue_level(original, background, windows):
-    """The original speech's level inside the reviewed line windows (original minus soundtrack)."""
+    """The original speech's level inside the reviewed line windows."""
     import numpy as np
 
-    parts = [original[round(start * RATE):round(end * RATE)] - background[round(start * RATE):round(end * RATE)]
-             for start, end in windows]
+    parts = [original_speech(original, background, start, end) for start, end in windows]
     parts = [part for part in parts if len(part)]
     return speech_level(np.concatenate(parts)) if parts else 0.0
 
@@ -176,6 +183,19 @@ def speaker_medians(takes, levels):
 
 def match_speaker_levels(takes, target=0):
     return level_takes(takes, target, match_speakers=True)
+
+
+def tone_match_takes(takes, original, background):
+    """Shape each take toward the original line under its cue; return the takes and the report of it."""
+    shaped, report = [], {"matched": [], "skipped": []}
+    for cue, samples in takes:
+        samples, reason = match_tone(samples, original_speech(original, background, cue["start"], cue["end"]), RATE)
+        shaped.append((cue, samples))
+        if reason:
+            report["skipped"].append({"turnId": cue["turnId"], "start": cue["start"], "reason": reason})
+        else:
+            report["matched"].append(cue["turnId"])
+    return shaped, report
 
 
 def _crossfade(mixed, source, begin, end, fade):
@@ -274,10 +294,10 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
     # A take may run into silence, never into the next reviewed line, voiced or not.
     slot_ends = {turn["id"]: turns[i + 1]["start"] if i + 1 < len(turns) else turn["end"]
                  for i, turn in enumerate(turns)}
-    target = job_dir / OUTPUT_NAME
-    output_path = target.resolve()
+    target, report_target = job_dir / OUTPUT_NAME, job_dir / REPORT_NAME
+    outputs = {target.resolve(), report_target.resolve()}
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
-    if output_path == source or any(output_path == path.resolve() for path in audio_paths):
+    if outputs & {source, *(path.resolve() for path in audio_paths)}:
         raise ValueError("Use a separate output job directory for the dubbed MP4.")
     try:
         with source.open("rb") as stream:
@@ -325,7 +345,12 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         voiced = {cue["turnId"] for cue, _ in dialogue}
         kept = [(turn["start"], turn["end"]) for turn in turns if turn["id"] not in voiced]
         anchor = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
+        # Tone first: the EQ changes a take's level, and anchoring then sets it to the dialogue's.
+        dialogue, tone_report = tone_match_takes(dialogue, original, bed)
         mixed = mix_audio(original, bed, match_speaker_levels(dialogue, anchor), kept)
+        report = work / REPORT_NAME
+        report.write_text(json.dumps({**source_identity(review, dialect), "toneMatch": tone_report}, indent=2),
+                          encoding="utf-8")
 
         import numpy as np
 
@@ -362,4 +387,5 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
             else:
                 break
         candidate.replace(target)
+        report.replace(report_target)
     return {**source_identity(review, dialect), "videoPath": OUTPUT_NAME, "duration": result["duration"]}
