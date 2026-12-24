@@ -127,7 +127,8 @@ def transcribe_once(transcribe):
     return transcribed
 
 
-def screen_take(path, line, stop, transcribe, available_frames, matches_voice):
+def screen_take(path, line, stop, transcribe, available_frames, matches_voice, *,
+                checks_cut_ending, has_fade):
     count, rate = decoded_pcm(path)
     result = review_take(line["text"], transcribe(path), stop)
     issues = list(result.issues)
@@ -135,6 +136,9 @@ def screen_take(path, line, stop, transcribe, available_frames, matches_voice):
         issues.append("take_exceeds_cue")
     if matches_voice is not None and not matches_voice(path, line["speakerId"]):
         issues.append("wrong_voice")
+    if (stop is StopReason.FIXED_LENGTH_COMPLETE and checks_cut_ending
+            and decoded_cut_ending(path, has_fade=has_fade)):
+        issues.append(CUT_ENDING)
     return count, rate, result, issues
 
 
@@ -145,7 +149,8 @@ def is_soft(result, issues, attempt):
 
 
 def generate_takes(job_dir, review, dialect, adapted, references, provider, transcribe, *,
-                   alternate_references=(), voiced_speakers=(), matches_voice=None, conversion_unavailable=False):
+                   alternate_references=(), voiced_speakers=(), matches_voice=None, conversion_unavailable=False,
+                   retake_inputs=None):
     """Return exactly one result per confirmed line, leaving earlier runs intact.
 
     A provider writes mono PCM16 WAV and returns the observed StopReason.
@@ -153,6 +158,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     The transcriber receives the decoded-file path and returns Arabic text.
     `voiced_speakers` are spoken from the provider's own designed voice, so they need no
     reference; the provider then receives None as their reference.
+    `retake_inputs` records the kept attempt's (request line, reference, has_fade).
     `matches_voice(path, speakerId)` returns False for a take clearly in the wrong voice.
     """
     lines = {turn: dict(line, text=spoken_script(line["text"]))
@@ -212,13 +218,10 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     dialect, attempts, path)
 
                             def screen(candidate, stop, *, has_fade):
-                                count, rate, result, issues = screen_take(
-                                    candidate, line, stop, transcribe, available_frames, matches_voice)
-                                if (stop is StopReason.FIXED_LENGTH_COMPLETE
-                                        and getattr(provider, "checks_cut_ending", False)
-                                        and decoded_cut_ending(candidate, has_fade=has_fade)):
-                                    issues.append(CUT_ENDING)
-                                return count, rate, result, issues
+                                return screen_take(
+                                    candidate, line, stop, transcribe, available_frames, matches_voice,
+                                    checks_cut_ending=getattr(provider, "checks_cut_ending", False),
+                                    has_fade=has_fade)
 
                             plain_screen = None
 
@@ -257,7 +260,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                                     notes = (["best_effort", *last_issues] if soft else [])
                                     if unmatched:
                                         notes.append(VOICE_NOT_MATCHED)
-                                    best = (rank, path, count / rate, provider.name, checks + notes)
+                                    best = (rank, path, count / rate, provider.name, checks + notes, (*args[:2], has_fade))
                                 if can_retry_voice:
                                     last_issues.append(VOICE_NOT_MATCHED)
                         except TakeError as failure:
@@ -270,7 +273,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             continue
                         break
                     if best is not None:
-                        _, kept, duration, voiced_by, checks = best
+                        _, kept, duration, voiced_by, checks, used_inputs = best
                         target = run / f"take-{index}.wav"
                         kept.replace(target)
                         manifest["takes"].append(dict(
@@ -278,6 +281,8 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                             audioPath=target.relative_to(root).as_posix(), provider=voiced_by,
                             checks=checks,
                         ))
+                        if retake_inputs is not None:
+                            retake_inputs[line["turnId"]] = used_inputs
                     else:
                         action = "Check the speaker reference and approved wording, then rerun voice."
                         if "take_exceeds_cue" in issues:
