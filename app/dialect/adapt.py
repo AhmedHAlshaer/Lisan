@@ -31,9 +31,10 @@ def translation_context(turns, genders):
         # Consecutive cues from one speaker are part of the same leg of the exchange.
         speakers = {turn["speakerId"] for turn in exchange}
         listeners = {}
-        if len(speakers) == 2 and speakers <= genders.keys():
+        if len(speakers) == 2:
             first, second = speakers
-            listeners = {first: genders[second], second: genders[first]}
+            listeners = {speaker: genders[other] for speaker, other in ((first, second), (second, first))
+                         if other in genders}
         for turn in exchange:
             speaker = turn["speakerId"]
             line = {"id": turn["id"], "speakerId": speaker, "text": turn["text"],

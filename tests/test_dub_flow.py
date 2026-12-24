@@ -63,6 +63,9 @@ class FixtureStages:
             for turn in review["turns"]
         ]}
 
+    def gender_review_flags(self, wav, review):
+        return []
+
     def voice(self, job, wav, review, dialect, adapted, *, invalidated=()):
         line = adapted["lines"][0]
         self.calls.append(("voice", dialect, line["text"]))

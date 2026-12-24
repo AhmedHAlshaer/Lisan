@@ -31,7 +31,8 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 2
+GENDER_CACHE_VERSION = 4  # Relative pitch must satisfy every opposite-gender anchor and the midpoint.
+GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.
@@ -138,6 +139,11 @@ class LocalStages:
             logging.warning("Could not save speaker genders to disk: %s", error)
             self.unsaved_genders[path] = genders
         return genders
+
+    def gender_review_flags(self, wav, review):
+        genders = self.saved_genders(self.genders_path(wav, review), review) or {}
+        return [{"turnId": turn["id"], "reason": GENDER_UNKNOWN}
+                for turn in review["turns"] if turn["speakerId"] not in genders]
 
     def classify_genders(self, wav, review):
         """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""
@@ -411,6 +417,7 @@ class DubJob:
     error: str | None = None
     kept: list = field(default_factory=list)
     needs_review: list = field(default_factory=list)
+    gender_review: list = field(default_factory=list)
     published: int = 0
     # Start times of lines every model translated without their character name.
     lost_names: list = field(default_factory=list)
@@ -428,9 +435,13 @@ class DubJob:
             version = f"?v={self.published}"
             result.update(videoUrl=self.url + "/preview" + version,
                           downloadUrl=self.url + "/download" + version, keptOriginal=self.kept,
-                          needsReview=self.needs_review)
+                          needsReview=self.gender_review + self.needs_review)
             result["voiceNotMatchedCount"] = sum(
                 row["reason"] == VOICE_NOT_MATCHED for row in self.needs_review)
+        elif self.gender_review:
+            result["needsReview"] = self.gender_review
+        if self.adapted is not None:
+            result["genderUnknownCount"] = len(self.gender_review)
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.error:
@@ -555,8 +566,10 @@ class DubJobs:
         try:
             if stage == "adapting":
                 adapted = validate_manifest(self.stages.adapt(review, dialect, wav=wav), review, dialect)
+                gender_review = self.stages.gender_review_flags(wav, review)
                 with self.lock:
                     job.adapted = adapted
+                    job.gender_review = gender_review
                     job.lost_names = [line["start"] for line in adapted["lines"] if "missing_name" in line["issues"]]
                     if any(line["issues"] for line in adapted["lines"]):
                         next_stage = "review"
