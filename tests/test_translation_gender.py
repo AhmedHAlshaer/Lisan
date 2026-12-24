@@ -63,13 +63,13 @@ class GenderContextTest(unittest.TestCase):
             ("male", None), ("female", None), ("male", None), ("female", None),
         ])
 
-    def test_unknown_speaker_prevents_listener_inference_only_in_their_stretch(self):
+    def test_known_listener_is_sent_even_when_the_speaker_is_unknown(self):
         review = transcript("a", "c", "a", "b")
         for turn in review["turns"][2:]:
             turn["start"] += 10
             turn["end"] += 10
         self.assert_context(review, GENDERS, [
-            ("male", None), (None, None), ("male", "female"), ("female", "male"),
+            ("male", None), (None, "male"), ("male", "female"), ("female", "male"),
         ])
 
     def test_adapt_without_genders_keeps_the_old_context_and_output(self):
@@ -147,6 +147,109 @@ class GenderPipelineTest(unittest.TestCase):
         self.assertEqual(job.stage, "review", job.error)
         return job
 
+    def test_unknown_gender_note_reaches_review_snapshot_and_is_counted(self):
+        stages = self.stages()
+        with patch.object(LocalStages, "classify_genders", return_value={"a": "male"}), \
+                patch.object(LocalStages, "names", return_value={}), \
+                patch("app.dub_jobs.translate", side_effect=self.translate):
+            snapshot = self.adapt_job(stages, "egyptian").snapshot()
+        self.assertEqual(snapshot["needsReview"], [
+            {"turnId": "turn-1", "reason": "gender unknown, Arabic may use masculine forms"},
+        ])
+        self.assertEqual(snapshot["genderUnknownCount"], 1)
+
+    def test_undecided_band_combines_weighted_votes_and_relative_dialogue_pitch(self):
+        from app.voice import genders
+
+        # A confident 180 Hz male stays male; a conflicting weak vote stays unknown.
+        cases = [
+            (91, 175, 0.50, {"a": "male", "b": "female"}),
+            (100, 180, 0.70, {"a": "male", "b": "male"}),
+            (100, 180, 0.60, {"a": "male"}),
+            (100, 180, 0.40, {"a": "male", "b": "female"}),
+            (120, 175, 0.40, {"a": "male"}),
+            (120, 175, 0.50, {"a": "male"}),
+        ]
+        for anchor, pitch, male_share, expected in cases:
+            with self.subTest(anchor=anchor, pitch=pitch, male_share=male_share), \
+                    patch.object(genders, "speaker_pitches", return_value={"a": anchor, "b": pitch}):
+                votes = iter([{"male": 0.9, "female": 0.1},
+                              {"male": male_share, "female": 1 - male_share}])
+                self.assertEqual(genders.classify_speakers(
+                    self.wav, self.review, lambda *_: next(votes), separated_dialogue=True), expected)
+
+    def test_relative_pitch_requires_separation_from_every_opposite_gender_anchor(self):
+        from app.voice import genders
+
+        review = transcript("a", "b", "c")
+        for anchors, candidate, gender in [
+            ((91, 124), 182, "male"),   # Clears 91 × 1.5, but not the closer 124 Hz anchor.
+            ((300, 220), 155, "female"), # Clears 300 / 1.5, but not the closer 220 Hz anchor.
+            ((91, 124), 186, "male"),   # Meets the ratio against both males exactly.
+            ((300, 225), 150, "female"), # Meets the ratio against both females exactly.
+        ]:
+            with self.subTest(anchors=anchors, candidate=candidate), patch.object(
+                    genders, "speaker_pitches", return_value=dict(zip("abc", (*anchors, candidate)))):
+                votes = iter([{gender: 1}, {gender: 1}, {"male": 0.52, "female": 0.48}])
+                expected = {"a": gender, "b": gender}
+                if candidate in (186, 150):
+                    expected["c"] = "female" if gender == "male" else "male"
+                self.assertEqual(genders.classify_speakers(
+                    self.wav, review, lambda *_: next(votes), separated_dialogue=True), expected)
+
+    def test_relative_pitch_must_be_strictly_on_the_right_side_of_band_midpoint(self):
+        from app.voice import genders
+
+        for anchor, pitch, expected in [
+            (91, 175, {"a": "male", "b": "female"}),
+            (91, 150, {"a": "male"}),
+            (91, 167.5, {"a": "male"}),
+            (270, 167.5, {"a": "female"}),
+            (270, 175, {"a": "female"}),
+        ]:
+            with self.subTest(anchor=anchor, pitch=pitch), patch.object(
+                    genders, "speaker_pitches", return_value={"a": anchor, "b": pitch}):
+                votes = iter([{"male": 1}, {"male": 0.52, "female": 0.48}])
+                self.assertEqual(genders.classify_speakers(
+                    self.wav, self.review, lambda *_: next(votes), separated_dialogue=True), expected)
+
+    def test_short_turn_without_vote_needs_both_midpoint_and_ratio(self):
+        from app.voice import genders
+
+        self.review["turns"][1]["end"] = 1.4
+        for anchor, pitch, expected in [
+            (91, 175, {"a": "male", "b": "female"}),
+            (91, 150, {"a": "male"}),
+            (125, 175, {"a": "male"}),
+        ]:
+            with self.subTest(anchor=anchor, pitch=pitch), patch.object(
+                    genders, "speaker_pitches", return_value={"a": anchor, "b": pitch}):
+                votes = iter([{"male": 1}])
+                self.assertEqual(genders.classify_speakers(
+                    self.wav, self.review, lambda *_: next(votes), separated_dialogue=True), expected)
+
+    def test_ratio_can_infer_male_from_female_anchor_but_not_on_the_mix(self):
+        from app.voice import genders
+
+        model = lambda *_: next(votes)
+        with patch.object(genders, "speaker_pitches", return_value={"a": 240, "b": 160}) as pitches:
+            votes = iter([{"female": 1}, {}])
+            self.assertEqual(genders.classify_speakers(self.wav, self.review, model), {"a": "female"})
+            pitches.assert_not_called()
+            votes = iter([{"female": 1}, {}])
+            self.assertEqual(genders.classify_speakers(self.wav, self.review, model, separated_dialogue=True),
+                             {"a": "female", "b": "male"})
+
+    def test_cache_ignores_decisions_from_the_old_relative_pitch_rules(self):
+        stages = self.stages()
+        with patch("app.dub_jobs.GENDER_CACHE_VERSION", 3):
+            old = stages.genders_path(self.wav, self.review)
+        old.parent.mkdir()
+        old.write_text(json.dumps(GENDERS))
+        with patch.object(LocalStages, "classify_genders", return_value={"a": "male"}) as classify:
+            self.assertEqual(stages.find_genders(self.wav, self.review), {"a": "male"})
+        classify.assert_called_once()
+
     def test_one_analysis_wav_classification_is_reused_by_retries_dialects_and_voice(self):
         def runtime(command, **kwargs):
             if command[3] == "app.voice.genders":
@@ -185,13 +288,13 @@ class GenderPipelineTest(unittest.TestCase):
         rate = 8000
         time = np.arange(rate) / rate
         low_voice = sum(gain * np.sin(2 * np.pi * hz * time)
-                        for hz, gain in ((115, 0.045), (230, 0.02), (345, 0.01)))
+                        for hz, gain in ((91, 0.045), (182, 0.02), (273, 0.01)))
         chord = sum(gain * np.sin(2 * np.pi * hz * time)
                     for hz, gain in ((262, 0.4), (330, 0.04), (392, 0.04)))
         low_turn = self.review["turns"][:1]
-        self.assertAlmostEqual(genders.speaker_pitches(low_voice, rate, low_turn)["a"], 115, delta=3)
+        self.assertAlmostEqual(genders.speaker_pitches(low_voice, rate, low_turn)["a"], 91, delta=3)
         self.assertAlmostEqual(genders.speaker_pitches(low_voice + chord, rate, low_turn)["a"], 262, delta=3)
-        high_voice = 0.2 * np.sin(2 * np.pi * 260 * time)
+        high_voice = 0.2 * np.sin(2 * np.pi * 175 * time)
         for path, low in ((self.wav, low_voice + chord), (dialogue, low_voice)):
             with wave.open(str(path), "wb") as stream:
                 stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
@@ -200,7 +303,7 @@ class GenderPipelineTest(unittest.TestCase):
         def run(_python, stage, audio, transcript, *flags, timeout):
             self.assertEqual(stage, "voice.genders")
             self.assertEqual(audio, dialogue)
-            model = lambda samples, rate: {"female": 1} if samples[1] < 0.015 else {"male": 1}
+            model = lambda samples, rate: {"female": 1} if samples[1] < 0.015 else {"male": 0.5, "female": 0.5}
             with patch("sys.argv", [stage, str(audio), str(transcript), *flags]), \
                     patch.object(genders, "load_gender_classifier", return_value=model), \
                     redirect_stdout(StringIO()) as output:

@@ -11,7 +11,7 @@ from app import analyze, speaker_check
 from app.dialect.adapt import translation_context
 from app.dialect.names import valid_names
 from app.review import apply_edit, make_review
-from app.voice.designed import speaker_genders
+from app.voice.genders import classify_speakers
 
 
 def draft(long=1):
@@ -123,8 +123,9 @@ class SpeakerCheckTests(unittest.TestCase):
         self.assertEqual(review["turns"][0]["speakerId"], "b")
         self.assertEqual(review["speakerChecks"][0]["from"], "a")
         self.assertEqual(valid_names([{"name": "Frank"}], review)[0]["name"], "Frank")
-        genders = speaker_genders(signal, 16000, review["turns"],
-                                  lambda samples, _: {"female": 1} if samples[0] else {"male": .2})
+        with patch("app.voice.genders.read_mono_pcm16", return_value=(signal, 16000)):
+            genders = classify_speakers("unused.wav", review,
+                                        lambda samples, _: {"female": 1} if samples[0] else {"male": .2})
         self.assertEqual(genders, {"a": "male", "b": "female"})
         line = next(translation_context(review["turns"], genders))
         self.assertEqual((line["speakerId"], line["speakerGender"], line["text"]),

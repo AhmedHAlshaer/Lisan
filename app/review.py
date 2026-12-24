@@ -41,6 +41,7 @@ def timing_edit(review, index, edit, duration):
             "speakerId": None, "speakerSuggested": False,
             "originalTurnId": turn.get("originalTurnId", turn["id"]),
         }
+        right.pop("speakerGuessedByCleanup", None)
         turn["end"] = point
         turns.insert(index + 1, right)
         return
@@ -75,6 +76,7 @@ def merge_speakers(review, source, target):
     for turn in review["turns"]:
         if turn["speakerId"] == source:
             turn.update(speakerId=target, speakerSuggested=False)
+            turn.pop("speakerGuessedByCleanup", None)
     review["speakers"] = [speaker for speaker in speakers if speaker["id"] != source]
     review.setdefault("retiredSpeakerIds", []).append(source)
 
@@ -101,6 +103,8 @@ def join_next(review, index):
     left["text"] = " ".join(part for part in (left["text"].strip(), right["text"].strip()) if part)
     if left["speakerId"] is None:
         left["speakerId"], left["speakerSuggested"] = right["speakerId"], right["speakerSuggested"]
+        if right.get("speakerGuessedByCleanup"):
+            left["speakerGuessedByCleanup"] = True
     left["end"] = max(left["end"], right["end"])
     left["overlap"] = left["overlap"] or right["overlap"]
 
@@ -129,6 +133,7 @@ def edit_turn(review, edit, duration):
             raise ReviewError("Choose a speaker from the list.")
         turn["speakerId"] = speaker_id
         turn["speakerSuggested"] = False
+        turn.pop("speakerGuessedByCleanup", None)
     elif "overlap" in fields:
         overlap = edit["overlap"]
         if type(overlap) is not bool:
