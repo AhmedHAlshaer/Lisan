@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import uuid
+import wave
 from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
@@ -24,6 +25,7 @@ from app.dialect.names import (ask_model_for_names, cache_name, choose_names, ed
                                required_names, valid_names, with_arabic_names, with_overrides)
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
+from app.export.render import RATE as FULL_BAND_RATE  # the separator's rate: keeps the voice above 8 kHz
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
@@ -70,6 +72,30 @@ class DubBusy(DubError):
         super().__init__("Another dub is processing. Try again when it finishes.", HTTPStatus.CONFLICT)
 
 
+ORIGINAL_NAME = "original.mp4"
+
+
+def stem_rate(path):
+    """The dialogue stem's sample rate, or None when there is no readable stem and the mix is used."""
+    try:
+        with wave.open(str(path), "rb") as stream:
+            return stream.getframerate()
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def stem_key(wav):
+    """What results made from the upload's dialogue stem depend on: its rate, None when the mix is used."""
+    return stem_rate(wav.with_name(DIALOGUE_STEM_NAME))
+
+
+def soundtrack_path(upload, model):
+    """Where `model`'s separation of the upload's original is kept for export; another model never reuses it."""
+    found = model.stat()
+    identity = json.dumps([str(model.resolve()), found.st_size, found.st_mtime_ns])
+    return upload / f"soundtrack-{hashlib.sha256(identity.encode()).hexdigest()[:16]}.wav"
+
+
 @dataclass(frozen=True)
 class LocalStages:
     voice_python: Path
@@ -86,6 +112,8 @@ class LocalStages:
     # Speaker genders kept for this server session only: a classification the disk cache could
     # not hold, or the empty result of a classifier that could not run (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+    # Uploads whose original could not be separated at full band this session; a restart tries again.
+    unseparated: set = field(default_factory=set, init=False, repr=False, compare=False)
 
     def adapt(self, review, dialect, *, wav=None):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
@@ -103,7 +131,7 @@ class LocalStages:
         # speaker and the old votes no longer apply; edit a line and its clues may change.
         cues = [(turn["speakerId"], turn["start"], turn["end"], turn["overlap"], turn["text"])
                 for turn in review["turns"]]
-        digest = hashlib.sha256(json.dumps([GENDER_CACHE_VERSION, cues]).encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps([GENDER_CACHE_VERSION, stem_key(wav), cues]).encode()).hexdigest()
         root = self.names_dir.parent if self.names_dir is not None else wav.parent
         return root / "speaker-genders" / f"{review['sourceId']}-{digest}.json"
 
@@ -129,6 +157,7 @@ class LocalStages:
 
     def find_genders(self, wav, review):
         """Decide once per transcript: clues in the words override the voice's decisions."""
+        self.dialogue_stem(wav)  # first, as the saved votes are keyed on the stem they come from
         path = self.genders_path(wav, review)
         genders = self.saved_genders(path, review)
         if genders is not None:  # an empty result is a decision, not a cache miss
@@ -218,11 +247,14 @@ class LocalStages:
             raise ValueError("The local voice stage is unavailable in this checkout.") from error
 
         confirmed = manifest.confirmed_lines(adapted, review, dialect)
+        stem = self.dialogue_stem(wav)
+        made_from = stem_key(wav)  # takes copied from an older 16 kHz stem's actor samples are voiced again
         checkpoint = job / "screened.json"
         reusable = {}
         try:
             prior = manifest.read_json(checkpoint)
-            if not isinstance(prior, dict) or set(prior) != {"adapted", "voice"}:
+            if (not isinstance(prior, dict) or set(prior) != {"adapted", "voice", "stemRate"}
+                    or prior["stemRate"] != made_from):
                 raise ValueError("Invalid screened voice checkpoint.")
             previous = manifest.confirmed_lines(prior["adapted"], review, dialect)
             voice = manifest.validate_manifest(prior["voice"], review, dialect, prior["adapted"], job)
@@ -241,10 +273,9 @@ class LocalStages:
 
         fresh = {"takes": [], "failures": []}
         if confirmed.keys() - reusable.keys():
-            wav = self.dialogue_stem(wav)
             # The voice CLI renders confirmed rows only. Keep the full timeline
             # for reference selection and withhold already screened rows in this input.
-            fresh = self.screen_with_fallback(job, wav, review, dialect, adapted,
+            fresh = self.screen_with_fallback(job, stem, review, dialect, adapted,
                                               set(confirmed) - set(reusable))
 
         takes = {**reusable, **{take["turnId"]: take for take in fresh["takes"]}}
@@ -255,7 +286,7 @@ class LocalStages:
         for take in combined["takes"]:
             if not manifest.job_path(job, take["audioPath"]).is_file():
                 raise ValueError(f"Audio for {take['turnId']} is unavailable. Retry voice generation.")
-        save_review(checkpoint, {"adapted": adapted, "voice": combined})
+        save_review(checkpoint, {"adapted": adapted, "voice": combined, "stemRate": made_from})
         manifest.write_manifest(job / "voice.json", combined, review, dialect, adapted, job)
         return combined
 
@@ -344,9 +375,38 @@ class LocalStages:
     def dialogue_stem(self, wav):
         """Clone voices from separated dialogue when the separator is installed; else the mix."""
         stem = wav.with_name(DIALOGUE_STEM_NAME)
+        if stem_rate(stem) == FULL_BAND_RATE or self.separate_original(wav.with_name(ORIGINAL_NAME), stem):
+            return stem
+        return self.analysis_stem(wav, stem)
+
+    def separator_ready(self):
+        return self.separator_model is not None and self.separator_model.is_file()
+
+    def separate_original(self, original, stem):
+        """Separate the original media at 48 kHz once per upload: the stem, and the soundtrack for export."""
+        if not self.separator_ready() or original.parent in self.unseparated:
+            return False
+        soundtrack = soundtrack_path(original.parent, self.separator_model)
+        partial_stem, partial_soundtrack = (path.with_suffix(".partial.wav") for path in (stem, soundtrack))
+        try:
+            self.run(self.export_python, "export.stem", original, partial_stem, "--soundtrack", partial_soundtrack,
+                     "--separator-model", self.separator_model, timeout=900)
+            partial_soundtrack.replace(soundtrack)
+            partial_stem.replace(stem)  # last, so a 48 kHz stem means the soundtrack was saved too
+        except (ValueError, OSError) as error:
+            logging.warning("Full-band dialogue separation failed (%s); using the 16 kHz dialogue stem.", error)
+            self.unseparated.add(original.parent)
+            return False
+        finally:
+            partial_stem.unlink(missing_ok=True)
+            partial_soundtrack.unlink(missing_ok=True)
+        return True
+
+    def analysis_stem(self, wav, stem):
+        """The 16 kHz stem of the analysis WAV, kept or separated now; else the original mix."""
         if stem.is_file():
             return stem
-        if self.separator_model is None or not self.separator_model.is_file():
+        if not self.separator_ready():
             return wav
         partial = wav.with_name("dialogue.partial.wav")
         try:
@@ -364,11 +424,13 @@ class LocalStages:
             from app.export.manifest import validate_manifest as validate_export
         except ImportError as error:
             raise ValueError("The local export stage is unavailable in this checkout.") from error
-        if self.separator_model is None or not self.separator_model.is_file():
+        if not self.separator_ready():
             raise ValueError("Set --separator-model to the installed voice-separation ONNX model and try again.")
+        soundtrack = soundtrack_path(original.parent, self.separator_model)
+        reuse = ("--soundtrack", soundtrack) if soundtrack.is_file() else ()
         output = self.run(self.export_python, "export", original, job / "review.json",
                           job / "voice.json", dialect, job, "--separator-model",
-                          self.separator_model, timeout=900)
+                          self.separator_model, *reuse, timeout=900)
         return validate_export(json.loads(output), review, dialect, job)
 
     @staticmethod
@@ -612,7 +674,7 @@ class DubJobs:
                 raise ValueError("The transcript changed. Approve it again before exporting.")
             with self.lock:
                 job.stage = "exporting"
-            output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
+            output = self.stages.export(job.directory, job.upload / ORIGINAL_NAME, review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
             job.needs_review = [
