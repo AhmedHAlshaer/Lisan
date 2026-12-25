@@ -182,12 +182,14 @@ function showSpeakers(speakers, canEdit) {
 }
 
 function speakerCheckNotice(turn, check, speakers, canEdit, originalSpeakers = new Map()) {
-  if (!check || turn.speakerId !== (check.kind === "move" ? check.to : check.from)) return null;
+  // A split gives a hidden second voice a new speaker; it shows and undoes like a move.
+  const moved = ["move", "split"].includes(check?.kind);
+  if (!check || turn.speakerId !== (moved ? check.to : check.from)) return null;
   const notice = document.createElement("span");
   const previous = speakers.find(({ id }) => id === check.from);
   const previousName = previous?.name ?? originalSpeakers.get(check.from) ?? check.from;
-  notice.textContent = check.kind === "move" ? `Moved from ${previousName}` : (check.reason ?? "Check speaker");
-  if (check.kind === "move" && canEdit && previous) {
+  notice.textContent = moved ? `Moved from ${previousName}` : (check.reason ?? "Check speaker");
+  if (moved && canEdit && previous) {
     const undo = document.createElement("button");
     undo.type = "button";
     undo.textContent = "Undo";
