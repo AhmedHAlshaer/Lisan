@@ -7,11 +7,14 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from app import analyze, speaker_check
+from app import analyze, campplus, speaker_check
 from app.dialect.adapt import translation_context
 from app.dialect.names import valid_names
 from app.review import apply_edit, make_review
 from app.voice.genders import classify_speakers
+
+
+NO_HIDDEN_VOICE = SimpleNamespace(recover=None, hidden_channel=lambda start, end: None)
 
 
 def draft(long=1):
@@ -51,42 +54,19 @@ class SpeakerCheckTests(unittest.TestCase):
         self.assertEqual(hit["kind"], "note")
 
     def test_missing_model_skips(self):
-        review = draft()
-        with tempfile.TemporaryDirectory() as cache:
-            cached = Mock(return_value=cache)
-            with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(snapshot_download=cached)}):
-                with self.assertLogs("speaker_check", "WARNING") as logs:
-                    speaker_check.check_speakers(review, np.zeros(88000), cache, sample_rate=analyze.SAMPLE_RATE)
-            self.assertTrue(cached.call_args.kwargs["local_files_only"])
-        self.assertIn("missing hyperparams.yaml", logs.output[0])
-        self.assertEqual(review, draft())
-
-    def test_runtime_uses_readme_snapshot_patterns(self):
-        readme = Path(__file__).resolve().parents[1] / "README.md"
-        command = readme.read_text().split('"$ANALYSIS_PYTHON" -c \'\n', 1)[1]
-        setup = command.split("\n' ", 1)[0]
-        cached = Mock()
-        with tempfile.TemporaryDirectory() as cache, patch.dict(
-            sys.modules, {"huggingface_hub": SimpleNamespace(snapshot_download=cached)}
-        ):
-            with patch.object(sys, "argv", ["-c", cache]):
-                exec(setup, {})
-            setup_args = cached.call_args
-            cached.return_value = cache
-            with self.assertRaises(FileNotFoundError):
-                speaker_check.load_encoder(cache)
-            self.assertEqual(cached.call_args.args, setup_args.args)
-            self.assertEqual(cached.call_args.kwargs, {
-                **setup_args.kwargs, "local_files_only": True,
-            })
-            self.assertIs(setup_args.kwargs["allow_patterns"], speaker_check.MODEL_FILES)
+        load = Mock(side_effect=FileNotFoundError("campplus_cn_common.bin is not cached"))
+        with self.assertLogs("speaker_check", "WARNING") as logs:
+            embeddings = speaker_check.embed_turns(draft()["turns"], np.zeros(88000), load,
+                                                   sample_rate=analyze.SAMPLE_RATE)
+        self.assertIsNone(embeddings)
+        self.assertIn("Speaker check skipped: campplus_cn_common.bin is not cached", logs.output[0])
 
     def test_encode_error_preserves_draft(self):
         review = draft()
         encode = Mock(side_effect=ValueError("invalid embedding"))
-        with (patch.object(speaker_check, "load_encoder", return_value=encode),
+        with (patch.object(campplus, "load_embedder", return_value=encode),
               self.assertLogs("speaker_check", "WARNING") as logs):
-            speaker_check.check_speakers(review, np.zeros(88000), "unused", sample_rate=analyze.SAMPLE_RATE)
+            analyze.check_voices(review, np.zeros(88000), NO_HIDDEN_VOICE, Path("seed-vc"))
         self.assertIn("invalid embedding", logs.output[0])
         self.assertEqual(review, draft())
 
@@ -103,22 +83,20 @@ class SpeakerCheckTests(unittest.TestCase):
         audio.readframes.return_value = bytes(176000)
         with (patch.dict(sys.modules, {"torch": Mock(), "huggingface_hub": None}),
               patch.object(analyze.wave, "open") as opened,
-              patch.object(analyze, "diarize", return_value=([], [], [], None)),
+              patch.object(analyze, "diarize", return_value=([], [], [], NO_HIDDEN_VOICE)),
               patch.object(analyze, "load_recognizer"),
               patch.object(analyze, "transcribe_words"),
               patch.object(analyze, "make_draft", return_value=review),
               self.assertLogs("speaker_check", "WARNING")):
             opened.return_value.__enter__.return_value = audio
-            self.assertEqual(analyze.analyze("unused.wav", "unused"), draft())
+            self.assertEqual(analyze.analyze("unused.wav", "unused", Path("seed-vc")), draft())
 
     def test_review_consumers_and_undo(self):
         original = draft(1.5)
         original["turns"][0]["overlap"] = False
         signal = np.zeros(88000)
         signal[:24000] = 1
-        vectors = iter(([0, 1], [1, 0], [0, 1]))
-        with patch.object(speaker_check, "load_encoder", return_value=lambda samples: next(vectors)):
-            speaker_check.check_speakers(original, signal, "unused", sample_rate=analyze.SAMPLE_RATE)
+        speaker_check.check_speakers(original, {"judge": [0, 1], "own": [1, 0], "other": [0, 1]})
         review = make_review("source", original)
         self.assertEqual(review["turns"][0]["speakerId"], "b")
         self.assertEqual(review["speakerChecks"][0]["from"], "a")

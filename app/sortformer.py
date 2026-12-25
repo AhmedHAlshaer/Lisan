@@ -24,6 +24,9 @@ TIMEOUT_PER_AUDIO_SECOND = 2
 MIN_RECOVERY_ACTIVITY = 0.2
 MIN_RECOVERY_MARGIN = 0.1
 MIN_ESTABLISHED_SPEECH_SECONDS = 2
+# A channel that never got a segment but averages this much in a turn heard a second voice
+# there; Emo in Elephants Dream measured 0.25-0.30 under Sortformer's own segment threshold.
+MIN_HIDDEN_ACTIVITY = 0.2
 # The analysis child exits with this code when Sortformer runs out of time, so the
 # server can tell a timeout apart from a missing or broken model.
 SORTFORMER_TIMEOUT_EXIT = 75
@@ -31,6 +34,51 @@ SORTFORMER_TIMEOUT_EXIT = 75
 
 class SortformerTimeout(Exception):
     """The Sortformer child exceeded its own time budget."""
+
+
+class SpeakerScores:
+    """Sortformer's activity per frame for each channel, and the channels that became speakers."""
+
+    def __init__(self, frames, labels, speech):
+        self.frames = frames
+        self.labels = labels
+        self.speech = speech
+
+    def activity(self, start, end):
+        """Each channel's mean activity over start-end, weighting frames by their overlap."""
+        import numpy as np
+
+        first = max(0, int(start / FRAME_SECONDS))
+        last = min(len(self.frames), int(np.ceil(end / FRAME_SECONDS)))
+        if first >= last:
+            return None
+        edges = np.arange(first, last) * FRAME_SECONDS
+        weights = np.maximum(0, np.minimum(end, edges + FRAME_SECONDS) - np.maximum(start, edges))
+        if not weights.any():
+            return None
+        return np.average(self.frames[first:last], axis=0, weights=weights)
+
+    def recover(self, start, end):
+        """The established speaker that clearly dominates start-end, else None."""
+        import numpy as np
+
+        activity = self.activity(start, end)
+        if activity is None:
+            return None
+        runner_up, best = np.argsort(activity)[-2:]
+        if (self.speech[best] >= MIN_ESTABLISHED_SPEECH_SECONDS and activity[best] >= MIN_RECOVERY_ACTIVITY
+                and activity[best] - activity[runner_up] >= MIN_RECOVERY_MARGIN):
+            return self.labels[best]
+        return None
+
+    def hidden_channel(self, start, end):
+        """The most active channel that never got a segment, when it heard a voice in start-end."""
+        activity = self.activity(start, end)
+        if activity is None:
+            return None
+        hidden = [channel for channel in range(len(activity))
+                  if channel not in self.labels and activity[channel] >= MIN_HIDDEN_ACTIVITY]
+        return max(hidden, key=lambda channel: activity[channel], default=None)
 
 
 def diarize_timeout(duration):
@@ -84,25 +132,9 @@ def load_timeline(payload, duration):
         elif active < 2 <= before:
             overlaps.append((start, position))
 
-    def recover(start, end):
-        first = max(0, int(start / FRAME_SECONDS))
-        last = min(len(frames), int(np.ceil(end / FRAME_SECONDS)))
-        if first >= last:
-            return None
-        edges = np.arange(first, last) * FRAME_SECONDS
-        weights = np.maximum(0, np.minimum(end, edges + FRAME_SECONDS) - np.maximum(start, edges))
-        if not weights.any():
-            return None
-        activity = np.average(frames[first:last], axis=0, weights=weights)
-        runner_up, best = np.argsort(activity)[-2:]
-        if (speech[best] >= MIN_ESTABLISHED_SPEECH_SECONDS and activity[best] >= MIN_RECOVERY_ACTIVITY
-                and activity[best] - activity[runner_up] >= MIN_RECOVERY_MARGIN):
-            return labels[best]
-        return None
-
     speakers = [{"id": label, "name": f"Speaker {index}"}
                 for index, label in enumerate(labels.values(), 1)]
-    return speakers, spans, overlaps, recover
+    return speakers, spans, overlaps, SpeakerScores(frames, labels, speech)
 
 
 def diarize(path, duration):

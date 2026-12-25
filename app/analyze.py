@@ -11,10 +11,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 if __package__:
-    from .speaker_check import check_speakers
+    from . import campplus
+    from .hidden_speakers import hidden_candidates, split_hidden_speakers
+    from .speaker_check import check_speakers, embed_turns, needs_check
     from .sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 else:
-    from speaker_check import check_speakers
+    import campplus
+    from hidden_speakers import hidden_candidates, split_hidden_speakers
+    from speaker_check import check_speakers, embed_turns, needs_check
     from sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 
 SAMPLE_RATE = 16_000
@@ -617,7 +621,19 @@ def load_recognizer(settings):
     return recognize
 
 
-def analyze(path, cache):
+def check_voices(draft, waveform, scores, seed_vc):
+    """Check speakers by voice with one CAM++ model, loaded only when a check applies."""
+    candidates = hidden_candidates(draft["turns"], scores.hidden_channel)
+    if not candidates and not needs_check(draft["turns"]):
+        return
+    embeddings = embed_turns(draft["turns"], waveform, lambda: campplus.load_embedder(seed_vc, SAMPLE_RATE),
+                             sample_rate=SAMPLE_RATE)
+    if embeddings is not None:
+        check_speakers(draft, embeddings)
+        split_hidden_speakers(draft, candidates, embeddings)
+
+
+def analyze(path, cache, seed_vc):
     import numpy as np
     import torch
 
@@ -629,10 +645,10 @@ def analyze(path, cache):
     waveform = samples.astype(np.float32) / 32768
     settings = {"cache_dir": cache, "local_files_only": True}
     duration = len(waveform) / SAMPLE_RATE
-    speakers, spans, overlaps, recover = diarize(path, duration)
+    speakers, spans, overlaps, scores = diarize(path, duration)
     words = transcribe_words(load_recognizer(settings), waveform, spans)
-    draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
-    check_speakers(draft, waveform, cache, sample_rate=SAMPLE_RATE)
+    draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=scores.recover)
+    check_voices(draft, waveform, scores, seed_vc)
     return draft
 
 
@@ -640,9 +656,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--seed-vc", type=Path, required=True, help="the Seed-VC checkout that holds CAM++")
     args = parser.parse_args()
     try:
-        draft = analyze(args.audio, args.cache)
+        draft = analyze(args.audio, args.cache, args.seed_vc)
     except SortformerTimeout as error:
         print(str(error), file=sys.stderr)
         raise SystemExit(SORTFORMER_TIMEOUT_EXIT) from error

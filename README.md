@@ -4,26 +4,21 @@
 
 On the Mac running Language Converter, install the offline NVIDIA Sortformer v2.1 runtime once with `tools/install-sortformer.sh` (Swift 6.2+). New analyses then use it automatically. It can label up to four speakers per clip. The model and audio stay on the Mac during analysis.
 
-### Optional voice-similarity check
+### Optional voice checks
 
-Install **SpeechBrain 1.1.2** into the Python environment used by `--analysis-python`.
-Then, while online, download the pinned ECAPA model (about 89 MB) into the same
-Hugging Face cache used by `--model-cache`. From the repo root, set
-`ANALYSIS_PYTHON` and `MODEL_CACHE` to those paths and run:
+Analysis compares the voices of a clip's turns with CAM++ (`funasr/campplus`). It uses
+the copy that Seed-VC already downloaded into its checkout for voice conversion
+(`--seed-vc`, by default `Voice Test/seed-vc-src`), so there is nothing extra to
+download. The `--analysis-python` environment needs `torchaudio`.
 
-```sh
-"$ANALYSIS_PYTHON" -m pip install 'speechbrain==1.1.2'
-"$ANALYSIS_PYTHON" -c '
-import sys
-from huggingface_hub import snapshot_download
-from app.speaker_check import MODEL_FILES, MODEL_ID, MODEL_REVISION
+- **Moved speaker.** When a turn's voice clearly matches another speaker, it moves to
+  that speaker; a closer call is marked “Check speaker.”
+- **Hidden speaker.** Sortformer sometimes hears a second voice below its own
+  threshold and leaves the turn with the main speaker. Such a turn gets a new speaker
+  when a Sortformer channel that never became a speaker is active in it and its voice
+  is unlike the rest of its speaker's turns. Turns that point at the same hidden
+  channel share one new speaker.
 
-snapshot_download(MODEL_ID, revision=MODEL_REVISION, cache_dir=sys.argv[1],
-                  allow_patterns=MODEL_FILES)
-' "$MODEL_CACHE"
-```
-
-New drafts use the cached model offline. Strong matches are moved automatically
-and can be undone in Edit details; weaker matches are marked “Check speaker.”
-If the optional dependency or weights are missing, analysis logs a skip and
-continues. Existing drafts and reviews are not rechecked.
+Moved turns show “Moved from …” and can be undone in Edit details. If CAM++ or its
+weights are missing, analysis logs “Speaker check skipped” and continues. Existing
+drafts and reviews are not rechecked.
