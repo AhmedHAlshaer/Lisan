@@ -10,7 +10,8 @@ from pathlib import Path
 
 from app.audio.activity import TIME_SLACK_SECONDS, excess, reaches
 from app.pacing import squeeze_floor, take_seconds
-from app.voice.generate import CHECKS, COMPLETION_CHECKS, StopReason, Strategy, TakeError, VOICE_NOT_MATCHED, screen_take
+from app.voice.generate import (CHECKS, COMPLETION_CHECKS, PAUSE_DROPPED, StopReason, Strategy, TakeError,
+                                VOICE_NOT_MATCHED, screen_take)
 
 from . import measure, policy
 from .fit import accepts, read_take, write_take
@@ -244,5 +245,7 @@ def improve(voice, budget, take, audio, current, english, bounds, folder, *, ori
                 audio, current, checks = result
                 accepted.append("timing_stretch")
     if accepted:
-        return audio, current, accepted, checks
+        # A timing edit re-screens the take but voices the same request: a dropped pause stays dropped.
+        dropped = PAUSE_DROPPED in take.get("checks", ()) and PAUSE_DROPPED not in checks
+        return audio, current, accepted, [*checks, *([PAUSE_DROPPED] if dropped else [])]
     return None

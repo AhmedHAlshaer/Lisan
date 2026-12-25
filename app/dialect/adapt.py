@@ -15,6 +15,10 @@ from .manifest import OLD_WORDING, line_identity, source_identity, validate_mani
 MIN_BORROWED_WORDS = 3
 
 
+# A shorter wording below this many letters is a stub ("ع" for "عندك"), not a line: never ask for or accept one.
+MIN_SHORTER_LETTERS = 4
+
+
 # A longer pause breaks the exchange; don't infer an addressee across that break.
 EXCHANGE_PAUSE_SECONDS = 3
 
@@ -256,21 +260,42 @@ def overlong(lines, turns, media_end):
 
 
 def letter_limit(text, seconds, budget, phrases=1):
-    """Letters a shorter wording of `text` may have to be said in `seconds` at MAX_SQUEEZE.
+    """Letters a shorter wording of `text` may have to be said in `seconds` at MAX_SQUEEZE, or None.
 
     `phrases` is how many phrases it is voiced in, so the pauses between them are left free.
     Scaled from the wording's own letters per character, never above its character budget,
     and always fewer letters than it has: a limit it already meets would ask for no change.
+    None when that leaves fewer than MIN_SHORTER_LETTERS: there is no room for a real shorter line.
     """
     count = letters(text)
     fitting = floor(count * room_characters(seconds, phrases) / max(1, len(text.strip())))
-    return max(1, min(budget, count - 1, fitting))
+    limit = min(budget, count - 1, fitting)
+    return limit if limit >= MIN_SHORTER_LETTERS else None
 
 
 def line_limit(line, turn, seconds):
     """`letter_limit` for an adapted line in its turn, counting the phrases its English hesitation needs."""
     phrases = len(line_phrases(turn["text"], line["text"]))
     return letter_limit(line["text"], seconds, character_budget(turn), phrases)
+
+
+def cuts_word(text, old):
+    """True when a word of `text` is only the start of a word of `old` ("عا" from "عايزة"): a word cut in half."""
+    words = set(spoken_words(old))
+    return any(word not in words and any(other.startswith(word) for other in words) for word in spoken_words(text))
+
+
+def keeps_pauses(english, old, text, seconds):
+    """True unless `old` is voiced with hesitation pauses and `text` loses one or cannot fit them in `seconds`."""
+    split = len(line_phrases(english, old))
+    return split == 1 or (len(line_phrases(english, text)) == split and fits_line(english, text, seconds))
+
+
+def is_shorter_wording(text, old, limit, english, seconds):
+    """True when `text` may replace the over-long `old`: whole words, MIN_SHORTER_LETTERS to `limit`
+    letters, and any pauses `old` is voiced with kept and fitting (see `keeps_pauses`)."""
+    return (text is not None and MIN_SHORTER_LETTERS <= letters(text) <= limit and not cuts_word(text, old)
+            and keeps_pauses(english, old, text, seconds))
 
 
 def shorter_request(context, lines, limits):
@@ -284,8 +309,9 @@ def shorten_overlong(review, dialect, manifest, translators, writers, unusable, 
     """Ask each over-long line's own model once for a shorter wording.
 
     Each request states, as `maxArabicLetters`, the letters that fit the line's slot (see
-    `letter_limit`); the answer replaces the line only when it is usable and within that limit.
-    The replaced wording stays on the line as OLD_WORDING for review. A line still too long is
+    `letter_limit`); the answer replaces the line only when it is usable and a real shorter
+    wording of it (see `is_shorter_wording`). The replaced wording stays on the line as OLD_WORDING
+    for review. A line with no room for MIN_SHORTER_LETTERS is not asked. A line still too long is
     voiced at up to MAX_SQUEEZE_LAST_RESORT, or falls back to the original audio, and the
     timing fit reports it unresolved.
     """
@@ -296,6 +322,9 @@ def shorten_overlong(review, dialect, manifest, translators, writers, unusable, 
     positions = {line["turnId"]: index for index, line in enumerate(lines)}
     limits = {turn_id: line_limit(lines[positions[turn_id]], turns[positions[turn_id]], seconds)
               for turn_id, seconds in rooms.items()}
+    for turn_id in [turn_id for turn_id, limit in limits.items() if limit is None]:
+        log(f"Line {turn_id} is too long for its time but has no room for a shorter line; it keeps its wording.")
+        del rooms[turn_id]
     for name in dict.fromkeys(writers[turn_id] for turn_id in rooms):
         wanted = [turn_id for turn_id in rooms if writers[turn_id] == name]
         try:
@@ -310,9 +339,12 @@ def shorten_overlong(review, dialect, manifest, translators, writers, unusable, 
             text, issues = adapted_text(results.get(turn_id), turns[index])
             trial = [*lines[:index], {**old, "text": text, "issues": issues, OLD_WORDING: old["text"]},
                      *lines[index + 1:]]
-            if text is not None and letters(text) <= limits[turn_id] and not unusable(trial, index):
+            english, seconds = turns[index]["text"], rooms[turn_id]
+            if is_shorter_wording(text, old["text"], limits[turn_id], english, seconds) and not unusable(trial, index):
                 lines = trial
                 log(f"Line {turn_id} was too long for its time; {name} shortened it.")
+            elif text is not None and not keeps_pauses(english, old["text"], text, seconds):
+                log(f"Line {turn_id} is too long for its time; {name}'s shorter wording lost its pause, so it is kept.")
             else:
                 log(f"Line {turn_id} is too long for its time; {name} gave no shorter usable wording.")
     return {**manifest, "lines": lines}

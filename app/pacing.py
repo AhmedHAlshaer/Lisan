@@ -126,14 +126,16 @@ def room_characters(seconds, phrases=1):
 def phrase_rooms(phrases, seconds):
     """Slot seconds for each phrase of a line given `seconds`, or None when one cannot fit at MAX_SQUEEZE.
 
-    The pauses between phrases come first; each phrase then gets room in proportion to its
-    natural length. A single phrase gets the whole slot.
+    The pauses between phrases come first, then each phrase's least slot (its speech at
+    MAX_SQUEEZE plus its own padding); only the time left is shared in proportion to natural
+    length, so a split that fits is never refused for its proportions. A single phrase gets the whole slot.
     """
+    least = [take_seconds(squeeze_floor(phrase)) for phrase in phrases]
+    spare = seconds - HESITATION_PAUSE_SECONDS * (len(phrases) - 1) - sum(least)
+    if spare < 0:
+        return None
     weights = [natural_seconds(phrase) for phrase in phrases]
-    share = (seconds - HESITATION_PAUSE_SECONDS * (len(phrases) - 1)) / sum(weights)
-    rooms = [weight * share for weight in weights]
-    fits = all(squeeze_floor(phrase) <= speech_room(room) for phrase, room in zip(phrases, rooms))
-    return rooms if fits else None
+    return [room + spare * weight / sum(weights) for room, weight in zip(least, weights)]
 
 
 def line_phrases(english, text):

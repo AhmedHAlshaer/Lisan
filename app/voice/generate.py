@@ -23,6 +23,8 @@ UNCONFIRMED_REFERENCE = "unconfirmed_reference_speech"
 # The wording cannot be said in its slot even at MAX_SQUEEZE_LAST_RESORT, so no take is voiced for it.
 # The slot is the same on every attempt, so the line is not tried again.
 TOO_LONG_FOR_SLOT = "too_long_for_slot"
+# A take note, shown to the reviewer: the line's English hesitates, but its kept take was voiced without the pause.
+PAUSE_DROPPED = "hesitation pause dropped"
 MAX_ATTEMPTS = 3
 BEST_EFFORT_SIMILARITY = 0.55
 ENDING_RETRY_ATTEMPTS = 2
@@ -77,7 +79,8 @@ def with_pauses(line, english, slot_end):
     """Mark a line whose English hesitates with the Arabic phrases to pause between, when they fit its slot.
 
     Phrases that cannot fit at MAX_SQUEEZE (adaptation already asked once for a wording that
-    leaves room) are dropped with a warning, and the line is voiced and screened as one take.
+    leaves room) are dropped with a warning, and the line is voiced and screened as one take;
+    its kept take then carries PAUSE_DROPPED (see `pause_notes`).
     """
     phrases = pause_phrases(english, line["text"])
     if not phrases:
@@ -86,6 +89,11 @@ def with_pauses(line, english, slot_end):
         logger.warning("Line %s has no room for its hesitation pauses; voicing it in one go.", line["turnId"])
         return line
     return dict(line, **{PHRASES_KEY: phrases})
+
+
+def pause_notes(english, line, request):
+    """[PAUSE_DROPPED] when `line` should pause for its hesitation but the kept take's `request` was said in one go."""
+    return [PAUSE_DROPPED] if pause_phrases(english, line["text"]) and PHRASES_KEY not in request else []
 
 
 def decoded_pcm(path):
@@ -172,7 +180,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     `media_end` (seconds) lets the last line run on to the end of the video.
     A line whose English hesitates carries its Arabic phrases for a provider that pauses between them.
     That phrased try comes first and is not counted: when it fails screening (or cannot be built),
-    the line gets its usual attempts without the pauses.
+    the line gets its usual attempts without the pauses, and a take kept without them carries PAUSE_DROPPED.
     """
     english = {turn["id"]: turn.get("text", "") for turn in review["turns"]}
     slots = slot_ends(review["turns"], media_end)
@@ -302,6 +310,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         break
                     if best is not None:
                         _, kept, duration, voiced_by, checks, used_inputs = best
+                        checks = checks + pause_notes(english[line["turnId"]], line, used_inputs[0])
                         target = run / f"take-{index}.wav"
                         kept.replace(target)
                         manifest["takes"].append(dict(

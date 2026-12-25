@@ -52,8 +52,8 @@ def shorter_wording(context):
         return ""
     return (" A line with maxArabicLetters was too long to say in its time: its tooLongArabic wording "
             "must become shorter. Write that line again in at most maxArabicLetters Arabic letters, "
-            "keeping its meaning, speaker and tone, and keep a pause mark (، … —) where the speaker "
-            "hesitates or corrects themselves.")
+            "keeping its meaning, speaker and tone, in whole words (never cut a word short), and keep a "
+            "pause mark (، … —) where the speaker hesitates or corrects themselves.")
 
 
 def translate(dialect, context, targets, *, model=DEFAULT_MODEL):

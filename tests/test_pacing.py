@@ -1445,6 +1445,12 @@ class MeaningfulShorterTests(unittest.TestCase):
                                      [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": "اسمع"}))])
         self.assertEqual(result["lines"][0]["text"], "اسمع", "whole words at the minimum are a shorter line")
 
+    def test_the_shorter_wording_prompt_asks_for_whole_words(self):
+        from app.dialect import local
+
+        context = [{"id": "t1", "text": "I want eight.", "maxArabicLetters": 6, "tooLongArabic": "عايزة تمانية"}]
+        self.assertIn("whole words", local.shorter_wording(context))
+
     def test_a_cut_word_is_told_apart_from_a_shorter_wording(self):
         self.assertTrue(adaptation.cuts_word("عا", "عايزة تمانية"))
         self.assertTrue(adaptation.cuts_word("عايزة تما", "عايزة تمانية"))

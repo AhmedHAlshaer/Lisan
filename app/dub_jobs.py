@@ -28,7 +28,7 @@ from app.pacing import read_media_end
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
-from app.voice.generate import VOICE_NOT_MATCHED
+from app.voice.generate import PAUSE_DROPPED, VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
@@ -427,6 +427,21 @@ def script_lines(review, adapted=None):
     return rows
 
 
+def review_notes(takes):
+    """Reviewer notes for accepted takes: the main screening reason of a best-effort or unmatched take,
+    and a hesitation pause the take was voiced without."""
+    notes = []
+    for take in takes:
+        checks = take["checks"]
+        if {"best_effort", VOICE_NOT_MATCHED}.intersection(checks):
+            reason = next((issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in checks),
+                          "best_effort")
+            notes.append({"turnId": take["turnId"], "reason": reason})
+        if PAUSE_DROPPED in checks:
+            notes.append({"turnId": take["turnId"], "reason": PAUSE_DROPPED})
+    return notes
+
+
 @dataclass
 class DubJob:
     upload: Path
@@ -625,11 +640,7 @@ class DubJobs:
             output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
-            job.needs_review = [
-                {"turnId": take["turnId"], "reason": next(
-                    (issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in take["checks"]), "best_effort")}
-                for take in voice["takes"] if {"best_effort", VOICE_NOT_MATCHED}.intersection(take["checks"])
-            ]
+            job.needs_review = review_notes(voice["takes"])
             job.published += 1
             next_stage = "done"
         except (DubError, ValueError) as failure:
