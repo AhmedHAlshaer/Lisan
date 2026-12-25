@@ -17,6 +17,8 @@ MIN_BORROWED_WORDS = 3
 
 # A shorter wording below this many letters is a stub ("ع" for "عندك"), not a line: never ask for or accept one.
 MIN_SHORTER_LETTERS = 4
+# A new word in a shorter wording below this many letters is a fragment ("نف" of "نفسك"), not a word.
+MIN_WORD_LETTERS = 3
 
 
 # A longer pause breaks the exchange; don't infer an addressee across that break.
@@ -279,10 +281,11 @@ def line_limit(line, turn, seconds):
     return letter_limit(line["text"], seconds, character_budget(turn), phrases)
 
 
-def cuts_word(text, old):
-    """True when a word of `text` is only the start of a word of `old` ("عا" from "عايزة"): a word cut in half."""
-    words = set(spoken_words(old))
-    return any(word not in words and any(other.startswith(word) for other in words) for word in spoken_words(text))
+def has_fragment(text, old):
+    """True when `text` has a word under MIN_WORD_LETTERS that `old` did not say as a whole word ("عا"
+    from "عايزة"): a fragment. A short word the line already said ("يا", "لا") is still a word."""
+    said = set(spoken_words(old))
+    return any(len(word) < MIN_WORD_LETTERS and word not in said for word in spoken_words(text))
 
 
 def keeps_pauses(english, old, text, seconds):
@@ -292,9 +295,9 @@ def keeps_pauses(english, old, text, seconds):
 
 
 def is_shorter_wording(text, old, limit, english, seconds):
-    """True when `text` may replace the over-long `old`: whole words, MIN_SHORTER_LETTERS to `limit`
-    letters, and any pauses `old` is voiced with kept and fitting (see `keeps_pauses`)."""
-    return (text is not None and MIN_SHORTER_LETTERS <= letters(text) <= limit and not cuts_word(text, old)
+    """True when `text` may replace the over-long `old`: whole words (see `has_fragment`), MIN_SHORTER_LETTERS
+    to `limit` letters, and any pauses `old` is voiced with kept and fitting (see `keeps_pauses`)."""
+    return (text is not None and MIN_SHORTER_LETTERS <= letters(text) <= limit and not has_fragment(text, old)
             and keeps_pauses(english, old, text, seconds))
 
 

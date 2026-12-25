@@ -94,7 +94,7 @@ class TimingFitTests(unittest.TestCase):
             self.assertEqual(fit.fit_timing(job, review, manifest, out=out), manifest)
             data = json.loads((out / "timing.json").read_text())
             self.assertEqual(data["lines"], [dict(turnId="t", before={"abstain": measure.NO_STEM},
-                                                 after={"abstain": measure.NO_STEM}, oldWording=None,
+                                                 after={"abstain": measure.NO_STEM}, oldWording=None, pauseDropped=False,
                                                  unresolved=False, rungs=[])])
             self.assertEqual(data["extraTtsCalls"], 0)
             self.assertEqual(data["attempts"], [])

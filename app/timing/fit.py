@@ -15,7 +15,7 @@ from app.audio.activity import TIME_SLACK_SECONDS, excess, frame_length, reaches
 from app.dialect.manifest import OLD_WORDING
 from app.export.manifest import job_file, read_json, validate_takes
 from app.pacing import fits_room, slot_ends
-from app.voice.generate import (EXPORT_RATE, MIN_DECODED_SECONDS, TakeError, cue_frames, decoded_pcm,
+from app.voice.generate import (EXPORT_RATE, MIN_DECODED_SECONDS, PAUSE_DROPPED, TakeError, cue_frames, decoded_pcm,
                                 fits_export_frames)
 
 from . import measure, policy
@@ -213,7 +213,7 @@ class TimedLine:
         # Wording too long for its slot at MAX_SQUEEZE was voiced at the last-resort pace: unresolved.
         too_long = "text" in wording and not fits_room(wording["text"], self.bounds[0] / EXPORT_RATE)
         return dict(turnId=self.take["turnId"], before=self.before, after=self.after, rungs=self.rungs,
-                    oldWording=wording.get(OLD_WORDING),
+                    oldWording=wording.get(OLD_WORDING), pauseDropped=PAUSE_DROPPED in self.take.get("checks", ()),
                     unresolved=too_long or not self.after.get("inSync", True))
 
 
@@ -221,7 +221,7 @@ def failure_row(failure, wording):
     """A line the voice stage could not voice stays in the report, unresolved, with any old wording."""
     reason = {"abstain": NO_TAKE}
     return dict(turnId=failure["turnId"], before=reason, after=reason, rungs=[],
-                oldWording=(wording or {}).get(OLD_WORDING), unresolved=True)
+                oldWording=(wording or {}).get(OLD_WORDING), pauseDropped=False, unresolved=True)
 
 
 def line_bounds(take, following, slot_end, latest_end):

@@ -108,7 +108,10 @@ README), so it is checked, and its limit counted, phrase by phrase after the pau
 `maxArabicLetters` gives the letters that fit that slot at `MAX_SQUEEZE`. It is never
 more than the `characterBudget` and always fewer than the wording already has, because
 a limit the line already met would ask for no change. The answer replaces the line
-only when it is usable and within `maxArabicLetters`; the replaced wording stays on
+only when it is usable, within `maxArabicLetters` and at least `MIN_SHORTER_LETTERS`,
+and made of whole words: any word under `MIN_WORD_LETTERS` must be one the old wording
+already said ("يا", "لا"), so a fragment such as "نف" is refused while a shorter
+complete word such as "اسمع" for "اسمعني" is kept. The replaced wording stays on
 the line as `oldWording`, which the review screen and script rows show. A line still
 too long is voiced at up to `MAX_SQUEEZE_LAST_RESORT`, or keeps its original audio,
 and is reported unresolved in `timing.json`.

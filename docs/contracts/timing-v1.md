@@ -11,7 +11,9 @@ successful fit invocation, not the combined job checkpoint.
   timeline order. The sidecar is written even when every line failed.
 - Each entry has `turnId`, `before` and `after` (see below), `rungs` (accepted
   check names in ladder order), `oldWording` (the longer Arabic the adapted line
-  replaced to fit its time, else null; these rungs never change words), and
+  replaced to fit its time, else null; these rungs never change words),
+  `pauseDropped` (true when the line's English hesitates but its take was voiced
+  in one go without the pause; false for a voice failure), and
   `unresolved` (true when measured and still out of sync, when the wording cannot
   be said in its slot at `MAX_SQUEEZE`, or for a voice failure).
 - An abstention contains only `abstain` (a reason string) in each metrics
