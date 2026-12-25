@@ -6,8 +6,7 @@ translator is told fits is the line the voice stage can say in the same room.
 
 import re
 import unicodedata
-import wave
-from math import floor
+from math import floor, isfinite
 
 from tools.take_selection import OMNIVOICE_PADDING_SECONDS
 
@@ -21,8 +20,8 @@ _ARABIC_WORD = re.compile(r"[ء-غف-يٱ][ء-غف-يٱً-ْٰ]*")  # Arabic let
 # 1.15 keeps every line clearly below the liked dub's worst, leaving room for the estimate's error.
 MAX_SQUEEZE = 1.15
 # Only for a line that still cannot fit at MAX_SQUEEZE once it was asked to be shorter, so it stays in Arabic.
-# Measured on the whole take, as screening fits it to the slot: Elephants turn-2 (natural 1.5 s in a 1.12 s take,
-# 1.34x) was the worst pace accepted before MAX_SQUEEZE. A line that needs more falls back to the original audio.
+# Bounded for now by the owner's decision on #167 (the policy itself is still theirs to settle). Like MAX_SQUEEZE
+# it is measured on speech, never on the provider's padding; a line that needs more falls back to the original.
 MAX_SQUEEZE_LAST_RESORT = 1.35
 HESITATION_PAUSE_SECONDS = 0.25  # The timing detector's own pause length: audible, yet no stall.
 PHRASES_KEY = "pausePhrases"  # provider input: Arabic phrases to voice with a pause between them
@@ -30,11 +29,13 @@ PHRASE_SEED_KEY = "phraseSeed"  # provider input: one seed for every phrase of a
 _HESITATION = re.compile(
     r",\s*I mean\b\s*,?|\bI mean\s*,"  # a self-correction set off by commas (both commas)
     r"|\b(\w+)\s*(?:,|—|–|--?)\s*\1\b"  # a repeated word: "we, we", "I—I"
-    r"|\b(?:uh+|um+|uhm+)\b\s*(?:,|\.{2,}|…)?"  # spoken fillers and the mark after them
+    r"|(?:,\s*)?\b(?:uh+|um+|uhm+)\b\s*(?:,|\.{2,}|…)?"  # spoken fillers and the marks around them
     r"|\.\.\.|…|—|--",  # trailing off or breaking off
     re.IGNORECASE)
 _ARABIC_PAUSE = re.compile(r"[،,…—–]|\.{2,}")  # Arabic and Latin commas, ellipses and dashes
 _ENGLISH_PAUSE = re.compile(r"[,…—–]|\.{2,}|--|(?<!\w)-|-(?!\w)")  # the same marks in the English
+_WORD = re.compile(r"\w+")  # a word of any script, to place a mark by how far into its line it falls
+MEDIA_END_NAME = "media-end"  # upload file: the probed MP4 length, where the last line's slot may end
 
 
 def spoken_script(text):
@@ -77,8 +78,8 @@ def squeeze_floor(text):
 
 
 def last_resort_floor(text):
-    """The shortest speech a line too long for MAX_SQUEEZE may get: the whole take at MAX_SQUEEZE_LAST_RESORT."""
-    return max(0.0, natural_seconds(text) / MAX_SQUEEZE_LAST_RESORT - 2 * OMNIVOICE_PADDING_SECONDS)
+    """The shortest speech a line too long for MAX_SQUEEZE may get: its natural length at MAX_SQUEEZE_LAST_RESORT."""
+    return natural_seconds(text) / MAX_SQUEEZE_LAST_RESORT
 
 
 def speech_floor(text, room):
@@ -92,8 +93,13 @@ def speech_floor(text, room):
 
 
 def speech_room(seconds):
-    """Speech that fits a slot of `seconds` once the provider's padding is left at both ends."""
+    """Speech that fits a slot (or a take) of `seconds` once the provider's padding is left at both ends."""
     return max(0.0, seconds - 2 * OMNIVOICE_PADDING_SECONDS)
+
+
+def take_seconds(speech):
+    """The take that holds `speech` seconds of speech once the provider's padding is added at both ends."""
+    return speech + 2 * OMNIVOICE_PADDING_SECONDS
 
 
 def fits_room(text, seconds):
@@ -106,10 +112,39 @@ def fits_last_resort(text, seconds):
     return last_resort_floor(spoken_script(text)) <= speech_room(seconds)
 
 
-def room_characters(seconds):
-    """Characters (letters, spaces and marks) a line may have to be said in a slot of `seconds` at MAX_SQUEEZE."""
-    natural = speech_room(seconds) * MAX_SQUEEZE
-    return max(0, floor((natural - NATURAL_LEAD_SECONDS) * NATURAL_CHARS_PER_SECOND))
+def room_characters(seconds, phrases=1):
+    """Characters (letters, spaces and marks) a line may have to be said in a slot of `seconds` at MAX_SQUEEZE.
+
+    A line voiced in `phrases` phrases also leaves the pauses between them, and each phrase has
+    its own padding and lead (see `phrase_rooms`).
+    """
+    speech = seconds - HESITATION_PAUSE_SECONDS * (phrases - 1) - 2 * OMNIVOICE_PADDING_SECONDS * phrases
+    natural = max(0.0, speech) * MAX_SQUEEZE - NATURAL_LEAD_SECONDS * phrases
+    return max(0, floor(natural * NATURAL_CHARS_PER_SECOND))
+
+
+def phrase_rooms(phrases, seconds):
+    """Slot seconds for each phrase of a line given `seconds`, or None when one cannot fit at MAX_SQUEEZE.
+
+    The pauses between phrases come first; each phrase then gets room in proportion to its
+    natural length. A single phrase gets the whole slot.
+    """
+    weights = [natural_seconds(phrase) for phrase in phrases]
+    share = (seconds - HESITATION_PAUSE_SECONDS * (len(phrases) - 1)) / sum(weights)
+    rooms = [weight * share for weight in weights]
+    fits = all(squeeze_floor(phrase) <= speech_room(room) for phrase, room in zip(phrases, rooms))
+    return rooms if fits else None
+
+
+def line_phrases(english, text):
+    """The phrases the voice stage will say for `text`: its pause phrases, else the whole spoken line."""
+    spoken = spoken_script(text)
+    return pause_phrases(english, spoken) or [spoken]
+
+
+def fits_line(english, text, seconds):
+    """True when `text` fits a slot of `seconds` at MAX_SQUEEZE, including any hesitation pauses it is voiced with."""
+    return phrase_rooms(line_phrases(english, text), seconds) is not None
 
 
 def slot_ends(turns, media_end=None):
@@ -121,13 +156,18 @@ def slot_ends(turns, media_end=None):
     return {turn["id"]: max(turn["end"], end) for turn, end in zip(turns, following)}
 
 
-def media_seconds(path):
-    """The length of a PCM WAV in seconds, or None when it cannot be read (the last slot then keeps its cue)."""
+def save_media_end(upload, seconds):
+    """Keep the probed video length with its upload; an audio track may end before the video does."""
+    (upload / MEDIA_END_NAME).write_text(repr(float(seconds)))
+
+
+def read_media_end(upload):
+    """The probed video length kept with `upload`, or None (an older upload: the last slot keeps its cue)."""
     try:
-        with wave.open(str(path), "rb") as stream:
-            return stream.getnframes() / stream.getframerate()
-    except (OSError, EOFError, wave.Error, ZeroDivisionError):
+        seconds = float((upload / MEDIA_END_NAME).read_text())
+    except (OSError, ValueError):
         return None
+    return seconds if isfinite(seconds) and seconds > 0 else None
 
 
 def hesitates(english):
@@ -135,22 +175,51 @@ def hesitates(english):
     return bool(_HESITATION.search(english))
 
 
+def _place(text, index):
+    """How far into `text` (0 to 1) position `index` falls, counted in words, so languages compare."""
+    return len(_WORD.findall(text[:index])) / max(1, len(_WORD.findall(text)))
+
+
+def _overlaps(span, spans):
+    start, end = span
+    return any(start < end_ and start_ < end for start_, end_ in spans)
+
+
+def english_pauses(english):
+    """(place, paused) for every English pause mark, and for each hesitation that has no mark of its own.
+
+    A mark is paused when it belongs to a hesitation ("I mean," "we, we"); a vocative or list
+    comma is not. An unmarked hesitation ("uh I think") is a paused place of its own.
+    """
+    hesitations = [match.span() for match in _HESITATION.finditer(english)]
+    marks = [match.span() for match in _ENGLISH_PAUSE.finditer(english)]
+    pauses = [(_place(english, start), _overlaps((start, end), hesitations)) for start, end in marks]
+    pauses += [(_place(english, (start + end) // 2), True) for start, end in hesitations
+               if not _overlaps((start, end), marks)]
+    return pauses
+
+
+def without_phrases(line):
+    """The provider request for `line` spoken in one go, without its PHRASES_KEY."""
+    return {key: value for key, value in line.items() if key != PHRASES_KEY}
+
+
 def pause_phrases(english, arabic):
     """The Arabic phrases to voice with a pause between them, or None for a line spoken in one go.
 
     Pauses go only where the Arabic itself has pause punctuation, and only when the English hesitates.
-    The Arabic marks follow the English ones in order: a mark matching an English mark outside any
-    hesitation ("Emo, look." in "Emo, look. But I mean, listen.") stays in its phrase, unpaused.
-    Arabic marks beyond the English ones still pause.
+    Each Arabic mark takes the nearest English pause by place in the line, not by count, so a comma
+    the Arabic drops or adds does not shift the rest: a mark at the English vocative ("Emo, look."
+    in "Emo, look. But I mean, listen.") stays in its phrase, one at the hesitation pauses. A tie pauses.
     """
     if not hesitates(english):
         return None
-    hesitations = [match.span() for match in _HESITATION.finditer(english)]
-    paused = [any(start < end_ and start_ < end for start_, end_ in hesitations)
-              for start, end in (match.span() for match in _ENGLISH_PAUSE.finditer(english))]
+    pauses = english_pauses(english)
     phrases, begin = [], 0
-    for index, mark in enumerate(_ARABIC_PAUSE.finditer(arabic)):
-        if index >= len(paused) or paused[index]:
+    for mark in _ARABIC_PAUSE.finditer(arabic):
+        place = _place(arabic, mark.start())
+        _, paused = min(pauses, key=lambda pause: (abs(pause[0] - place), not pause[1]))
+        if paused:
             phrases.append(arabic[begin:mark.start()])
             begin = mark.end()
     phrases = [phrase.strip() for phrase in [*phrases, arabic[begin:]] if phrase.strip()]

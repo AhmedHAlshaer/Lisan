@@ -23,6 +23,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
+from app.pacing import save_media_end
 from app.one_click import QuickDubs, clean_and_approve
 from app.analyze import UNRELIABLE_TRANSCRIPT_EXIT, analysis_timeout
 from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
@@ -98,7 +99,7 @@ def extract_audio(original, analysis, probe):
                 raise wave.Error("Empty analysis audio")
     except (subprocess.SubprocessError, OSError, wave.Error, EOFError) as error:
         raise UploadError("The audio could not be extracted. Try exporting the clip with AAC audio.") from error
-    return round(duration, 2)
+    return duration
 
 
 def byte_bounds(header, size):
@@ -471,13 +472,14 @@ class IntakeHandler(BaseHTTPRequestHandler):
                     digest.update(block)
                     remaining -= len(block)
             duration = extract_audio(original, working / "analysis.wav", self.server.probe)
+            save_media_end(working, duration)  # the video's own end; its audio track may stop sooner
             (working / "sha256").write_text(digest.hexdigest())
             saved = self.review_path(working)
             review = read_json(saved) if saved.is_file() else None
             warning = None if review is not None else self.server.analysis_unavailable_reason()
             working.rename(self.server.work_dir / upload_id)
         return {
-            "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
+            "name": name, "duration": round(duration, 2), "videoUrl": f"/media/{upload_id}/original.mp4",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
             "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",

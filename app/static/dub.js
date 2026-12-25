@@ -162,6 +162,7 @@ function renderDubLines(job) {
     updateConfirm();
     form.append(field, confirm);
     row.append(english, form, feedback);
+    if (line.oldWording) row.append(window.LC.makeOldWording(line.oldWording));
     dubLines.append(row);
   }
 }

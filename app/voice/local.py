@@ -3,6 +3,7 @@
 import logging
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -88,6 +89,34 @@ def clamp_retake_duration(line, requested):
         return omnivoice_duration(line, requested)
     except TakeError:
         return speech_floor(line["text"], speech_room(cue_frames(line) / EXPORT_RATE))
+
+
+def _generators(torch):
+    """(get, set) for every random generator torch.manual_seed reseeds: the CPU's and each accelerator's."""
+    generators = [(torch.get_rng_state, torch.set_rng_state)]
+    if torch.cuda.is_available():
+        generators.append((torch.cuda.get_rng_state_all, torch.cuda.set_rng_state_all))
+    if torch.backends.mps.is_available():
+        generators.append((torch.mps.get_rng_state, torch.mps.set_rng_state))
+    return generators
+
+
+@contextmanager
+def seeded(torch, seed):
+    """Generate with `seed`, then put every generator back, so the takes after it draw as if it never ran.
+
+    With no seed, generation draws from the running generators as usual.
+    """
+    if seed is None:
+        yield
+        return
+    saved = [(restore, get()) for get, restore in _generators(torch)]
+    torch.manual_seed(seed)
+    try:
+        yield
+    finally:
+        for restore, state in saved:
+            restore(state)
 
 
 def omnivoice_options(line, attempt, strategy):
@@ -372,12 +401,11 @@ class OmniVoice:
                         (signal, rate), ref_text=prompt_text,
                     )
                 options = omnivoice_options(line, attempt, strategy)
-                if PHRASE_SEED_KEY in line:
-                    self.torch.manual_seed(line[PHRASE_SEED_KEY])  # every phrase of a line in one voice
-                signal, = model.generate(
-                    text=line["text"], language=self.languages[dialect],
-                    voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
-                )
+                with seeded(self.torch, line.get(PHRASE_SEED_KEY)):  # every phrase of a line in one voice
+                    signal, = model.generate(
+                        text=line["text"], language=self.languages[dialect],
+                        voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
+                    )
             except RejectedStop as failure:
                 return failure.reason
             except (ValueError, IndexError, RuntimeError, TypeError, OSError):

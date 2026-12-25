@@ -124,7 +124,7 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_converted_retake_rechecks_ending_without_fade(self):
-        with patch("app.voice.generate.decoded_cut_ending", side_effect=lambda _, has_fade: not has_fade) as cut:
+        with patch("app.voice.generate.decoded_cut_ending", side_effect=lambda _, has_fade, phrased: not has_fade) as cut:
             result, calls, _ = self.run_retake(tone(1.5), provider_type=ConvertingProvider)
         self.assertEqual(len(calls), 2)
         self.assertIsNone(result)

@@ -484,6 +484,7 @@ function renderResultScript(script, speakers, needsReview = []) {
     top.append(makeSpeaker(badge, "span"), timeSpan);
 
     button.append(top, makeEnglish(line.english), makeLineArabic(line));
+    if (line.oldWording) button.append(window.LC.makeOldWording(line.oldWording));
     if (flagged.has(line.turnId)) {
       const note = document.createElement("small");
       note.textContent = reviewNoteText(flagged.get(line.turnId));

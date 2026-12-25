@@ -21,9 +21,9 @@ from app.dialect import local as dialect_local
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
 from app.dialect.names import (ask_model_for_names, cache_name, choose_names, editable_names, english_text_hash,
                                required_names, valid_names, with_arabic_names, with_overrides)
-from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
+from app.dialect.manifest import DIALECTS, OLD_WORDING, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
-from app.pacing import media_seconds
+from app.pacing import read_media_end
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
@@ -96,7 +96,7 @@ class LocalStages:
         if names:
             review = with_arabic_names(review, names)
         # The last line may use the rest of the video, so it is only shortened when that is too little.
-        media_end = media_seconds(wav) if wav is not None else None
+        media_end = read_media_end(wav.parent) if wav is not None else None
         return adapt_with_fallback(review, dialect, translators, log=logging.info,
                                    required=required, genders=genders, media_end=media_end)
 
@@ -307,12 +307,15 @@ class LocalStages:
             save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
             pitch_options = ("--separated-dialogue",) if wav.name == DIALOGUE_STEM_NAME else ()
+            # The probed video end, kept with the upload: the voice WAV (perhaps a stem) may end sooner.
+            media_end = read_media_end(job.parent)
+            media_options = ("--media-end", repr(media_end)) if media_end is not None else ()
             try:
                 self.run(python, "voice", job, job / "review.json", dialect, adaptation,
                          "--source-wav", wav, "--provider", provider,
                          "--speaker-genders", gender_input, "--stage-timeout", str(VOICE_STAGE_TIMEOUT),
-                         "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options,
-                         timeout=VOICE_STAGE_TIMEOUT)
+                         "--output", str(output.relative_to(job)), *pitch_options, *media_options,
+                         *self.voice_options, timeout=VOICE_STAGE_TIMEOUT)
                 screened = manifest.read_manifest(output, review, dialect, pending, job)
             except ValueError:
                 checkpoint = Path(work) / "screened.json"
@@ -390,6 +393,8 @@ def script_lines(review, adapted=None):
         {line["turnId"]: line.get("text") or "" for line in adapted.get("lines", [])}
         if adapted is not None else None
     )
+    # The longer wording a line replaced to fit its time, so the reviewer sees what changed.
+    replaced = {line["turnId"]: line[OLD_WORDING] for line in (adapted or {}).get("lines", []) if OLD_WORDING in line}
     rows = []
     for turn in review.get("turns", []):
         row = {
@@ -402,6 +407,8 @@ def script_lines(review, adapted=None):
         }
         if arabic_by_turn is not None:
             row["arabic"] = arabic_by_turn.get(turn["id"], "")
+        if turn["id"] in replaced:
+            row[OLD_WORDING] = replaced[turn["id"]]
         rows.append(row)
     return rows
 

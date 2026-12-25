@@ -7,13 +7,16 @@ successful fit invocation, not the combined job checkpoint.
 
 - `version`: integer `1`. `sourceId`, `reviewRevision` and `dialect` identify
   the same approved dub as the voice manifest.
-- `lines`: one entry per accepted input take, in reviewed timeline order.
-  A voice failure has no take to measure and is not included.
+- `lines`: one entry per accepted input take and per voice failure, in reviewed
+  timeline order. The sidecar is written even when every line failed.
 - Each entry has `turnId`, `before` and `after` (see below), `rungs` (accepted
-  check names in ladder order), `oldWording` (null in v1 because these rungs do not
-  change words), and `unresolved` (true when measured and still out of sync).
+  check names in ladder order), `oldWording` (the longer Arabic the adapted line
+  replaced to fit its time, else null; these rungs never change words), and
+  `unresolved` (true when measured and still out of sync, when the wording cannot
+  be said in its slot at `MAX_SQUEEZE`, or for a voice failure).
 - An abstention contains only `abstain` (a reason string) in each metrics
-  object, has no accepted rungs, and is not unresolved.
+  object and has no accepted rungs. A voice failure abstains with "the voice
+  stage kept no take" and is unresolved; any other abstention is not.
 - Metrics use seconds from the cue start: signed `onsetError` and
   `endError`, `pausesMatched`, signed `pauseErrors` in phrase order (empty
   if counts differ), `strayPauses` (durations), `cost` (total tolerance

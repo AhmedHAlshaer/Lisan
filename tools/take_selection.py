@@ -19,7 +19,7 @@ _FADE_REFERENCE_RANGE_DB = 35  # Reject references too quiet relative to the lou
 _NOISE_FLOOR_PERCENTILE = 10  # Quiet pre-fade frames estimate the bed without using padding.
 _FADE_REFERENCE_SNR_DB = 15  # Require the reference to stand above steady room tone or music.
 # A take joined from phrases has digital silence at least this long between them (the 0.25 s hesitation
-# pause plus padding). A take voiced in one go is not expected to hold exact zeros that long mid-take.
+# pause plus padding). Only takes marked as joined are searched for it; any other is judged whole.
 _SPLICE_SILENCE_SECONDS = 0.2
 
 
@@ -42,8 +42,11 @@ def last_phrase_start(samples, rate, stop):
     return int(sounding[gaps[-1] + 1]) if len(gaps) else 0
 
 
-def has_cut_ending(samples, rate, *, has_fade):
-    """Detect a sustained cut, compensating for the decoder fade only when present."""
+def has_cut_ending(samples, rate, *, has_fade, phrased=False):
+    """Detect a sustained cut, compensating for the decoder fade only when present.
+
+    `phrased` marks a take joined from phrases: it is judged on its last phrase alone.
+    """
     import numpy
 
     power, tail = ending_powers(samples, rate)
@@ -69,7 +72,7 @@ def has_cut_ending(samples, rate, *, has_fade):
     hop = frame_length(rate, _END_FRAME_SECONDS)
     pad = frame_length(rate, OMNIVOICE_PADDING_SECONDS)
     stop = len(samples) - pad
-    begin = last_phrase_start(samples, rate, stop) + pad
+    begin = (last_phrase_start(samples, rate, stop) if phrased else 0) + pad
     first = max(0, (begin - stop % hop + hop - 1) // hop)
     floor_frames = power[first:-fade_frames]
     if not len(floor_frames):

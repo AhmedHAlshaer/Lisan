@@ -10,7 +10,6 @@ from pathlib import Path
 from time import perf_counter
 
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
-from app.pacing import media_seconds
 from app.timing.policy import DISABLE_ENV, EXTRA_WALL_FRACTION, SIDECAR_NAME, STAGE_MARGIN_SECONDS
 
 from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
@@ -38,6 +37,8 @@ def make_parser():
     references.add_argument("--references", type=Path, help="JSON array of v1 speaker references")
     references.add_argument("--source-wav", type=Path, help="Extract references from this source PCM16 WAV")
     parser.add_argument("--separated-dialogue", action="store_true", help="The source WAV is a separated dialogue stem")
+    parser.add_argument("--media-end", type=float,
+                        help="the video's length in seconds; the last line may run on to it (default: its cue)")
     parser.add_argument("--speaker-genders", type=Path, help="Saved JSON speaker genders ({} means unknown)")
     parser.add_argument("--stage-timeout", type=float, help=argparse.SUPPRESS)
     parser.add_argument("--no-timing-fit", action="store_true", help="Leave screened takes unchanged")
@@ -105,7 +106,7 @@ def main():
             parser.exit(1, "Could not load the local voice model and speech recognizer. Check the voice runtime and model cache.\n")
         transcribe = transcribe_once(transcribe)  # a converted take is checked, then screened
         provider = Phrased(provider)  # below conversion, so a hesitant line's phrases convert as one take
-        media_end = media_seconds(args.source_wav) if args.source_wav else None
+        media_end = args.media_end
         genders = saved_genders(args.speaker_genders, review)
         classify = None
         if args.voices == "actors" and args.source_wav is not None and genders != {}:
@@ -148,8 +149,13 @@ def main():
                                       retake_inputs=retake_inputs, media_end=media_end)
             screened_at = perf_counter()
             first_pass = screened_at - stage_started
+            managed = args.stage_timeout is not None
+            sidecar_path = output.with_name(SIDECAR_NAME) if managed else None
+            if manifest["failures"] and not manifest["takes"] and enabled:
+                # Nothing to fit, but every failed line is still reported unresolved.
+                manifest = fit_screened_takes(args.job_dir, review, manifest, sidecar_path=sidecar_path,
+                                              media_end=media_end, adapted=adapted)
             if manifest["takes"] and enabled:
-                managed = args.stage_timeout is not None
                 if managed:
                     # The parent can recover this even if inference never returns to Python.
                     write_manifest(output.with_name("screened.json"), manifest, review,
@@ -163,7 +169,7 @@ def main():
                         matches_voice=matches_voice, inputs=retake_inputs, first_pass=first_pass,
                         deadline=stage_started + elapsed + allowance, hard_stop=managed,
                         folder=args.job_dir / ("timing-" + output.parent.name) if managed else None,
-                        sidecar_path=output.with_name(SIDECAR_NAME) if managed else None,
+                        sidecar_path=sidecar_path,
                         designed_without_conversion=frozenset(voices) if converter is None else frozenset(),
                         initial_take_seconds=(screened_at - generation_started) / screened_lines,
                         media_end=media_end, adapted=adapted)

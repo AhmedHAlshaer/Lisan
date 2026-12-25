@@ -13,8 +13,8 @@ from math import floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from app.pacing import (HESITATION_PAUSE_SECONDS, PHRASE_SEED_KEY, PHRASES_KEY, natural_seconds, speech_room,
-                        squeeze_floor)
+from app.pacing import (HESITATION_PAUSE_SECONDS, PHRASE_SEED_KEY, PHRASES_KEY, natural_seconds, phrase_rooms,
+                        without_phrases)
 from app.timing.policy import TARGET_SPEECH_KEY
 from tools.take_selection import COMPLETION_CHECKS
 
@@ -31,9 +31,12 @@ class Phrased:
         return getattr(self.provider, name)  # name, design, use_voices and the rest stay the provider's
 
     def synthesize(self, line, reference, dialect, attempt, path, *, strategy):
-        rows = phrase_lines(line, attempt) if PHRASES_KEY in line else None
-        if rows is None:
+        if PHRASES_KEY not in line:
             return self.provider.synthesize(line, reference, dialect, attempt, path, strategy=strategy)
+        rows = phrase_lines(line, attempt)
+        if rows is None:  # generate marks only lines whose phrases fit; any other is voiced whole, unmarked
+            return self.provider.synthesize(without_phrases(line), reference, dialect, attempt, path,
+                                            strategy=strategy)
         path = Path(path)
         with TemporaryDirectory(dir=path.parent) as scratch:
             parts = []
@@ -50,17 +53,18 @@ class Phrased:
 def phrase_lines(line, attempt):
     """Provider requests for each phrase, sharing the line's room after its pauses; None when they cannot fit.
 
-    Each phrase gets room in proportion to its natural length. When a phrase could only be
-    said faster than MAX_SQUEEZE in its share, the line is voiced whole instead.
+    The rooms are `pacing.phrase_rooms`, the same check adaptation used to ask for a shorter
+    wording. When a phrase could only be said faster than MAX_SQUEEZE in its share, the line
+    is voiced whole instead.
     """
     phrases = line[PHRASES_KEY]
     pauses = HESITATION_PAUSE_SECONDS * (len(phrases) - 1)
     weights = [natural_seconds(phrase) for phrase in phrases]
-    share = (cue_frames(line) / EXPORT_RATE - pauses) / sum(weights)
-    rooms = [floor(weight * share * EXPORT_RATE) / EXPORT_RATE for weight in weights]
-    if any(squeeze_floor(phrase) > speech_room(room) for phrase, room in zip(phrases, rooms)):
+    shares = phrase_rooms(phrases, cue_frames(line) / EXPORT_RATE)
+    if shares is None:
         return None
-    plain = {key: value for key, value in line.items() if key != PHRASES_KEY}
+    rooms = [floor(share * EXPORT_RATE) / EXPORT_RATE for share in shares]
+    plain = without_phrases(line)
     rows = []
     for phrase, room, weight in zip(phrases, rooms, weights):
         row = dict(plain, text=phrase, end=line["start"] + room, **{PHRASE_SEED_KEY: PHRASE_SEED + attempt})

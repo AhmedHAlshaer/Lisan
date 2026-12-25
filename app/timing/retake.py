@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from app.audio.activity import TIME_SLACK_SECONDS, excess, reaches
-from app.pacing import squeeze_floor
+from app.pacing import squeeze_floor, take_seconds
 from app.voice.generate import CHECKS, COMPLETION_CHECKS, StopReason, Strategy, TakeError, VOICE_NOT_MATCHED, screen_take
 
 from . import measure, policy
@@ -103,13 +103,17 @@ def speech_span(edges):
 
 @dataclass(frozen=True)
 class Floors:
-    """How short a candidate may get: its speech span (characters per second) and its whole take (MAX_SQUEEZE)."""
+    """How short a candidate may get: its speech span (characters per second) and its whole take.
+
+    The take floor holds MAX_SQUEEZE speech plus the provider's padding, so the squeeze is
+    measured on speech, as the voice stage requests it, never on the padding.
+    """
     speech: float
     take: float
 
     @classmethod
     def of(cls, text):
-        return cls(len(text) / policy.MAX_CHARACTERS_PER_SECOND, squeeze_floor(text))
+        return cls(len(text) / policy.MAX_CHARACTERS_PER_SECOND, take_seconds(squeeze_floor(text)))
 
 
 def evaluate(path, stop, screen, english, current, original, bounds, floors, *, has_fade):

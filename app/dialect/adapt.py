@@ -6,10 +6,10 @@ from difflib import SequenceMatcher
 from math import ceil, floor
 from unicodedata import category, name
 
-from app.pacing import fits_room, room_characters, slot_ends
+from app.pacing import fits_line, line_phrases, room_characters, slot_ends
 
 from .names import says_name
-from .manifest import line_identity, source_identity, validate_manifest
+from .manifest import OLD_WORDING, line_identity, source_identity, validate_manifest
 
 # A shorter shared run is a deliberate echo ("No, no.", a name), not a borrowed line.
 MIN_BORROWED_WORDS = 3
@@ -135,7 +135,7 @@ def review_line(manifest, review, turn_id, text):
             if corrected is None:
                 raise ValueError("Enter dialogue before confirming the line.")
             if corrected != line["text"]:
-                line.pop("oldWording", None)  # a reviewer's own wording replaces any machine shortening
+                line.pop(OLD_WORDING, None)  # a reviewer's own wording replaces any machine shortening
             # Confirming accepts a deliberate repeat; only text that is not Arabic stays flagged.
             line.update(text=corrected, issues=["uncertain"] if mechanical_failure(corrected) else [])
             return updated
@@ -245,22 +245,32 @@ def overlong(lines, turns, media_end):
     """Turn IDs whose wording cannot be said in its slot without passing MAX_SQUEEZE, with their slot seconds.
 
     The slot is the room screening fits the take to: the cue plus the silence before the next line.
+    A line whose English hesitates must also leave room for the pauses it is voiced with.
     """
     slots = slot_ends(turns, media_end)
+    english = {turn["id"]: turn["text"] for turn in turns}
     rooms = {line["turnId"]: slots[line["turnId"]] - line["start"] for line in lines}
     return {line["turnId"]: rooms[line["turnId"]] for line in lines
-            if line["text"] is not None and not fits_room(line["text"], rooms[line["turnId"]])}
+            if line["text"] is not None
+            and not fits_line(english[line["turnId"]], line["text"], rooms[line["turnId"]])}
 
 
-def letter_limit(text, seconds, budget):
+def letter_limit(text, seconds, budget, phrases=1):
     """Letters a shorter wording of `text` may have to be said in `seconds` at MAX_SQUEEZE.
 
+    `phrases` is how many phrases it is voiced in, so the pauses between them are left free.
     Scaled from the wording's own letters per character, never above its character budget,
     and always fewer letters than it has: a limit it already meets would ask for no change.
     """
     count = letters(text)
-    fitting = floor(count * room_characters(seconds) / max(1, len(text.strip())))
+    fitting = floor(count * room_characters(seconds, phrases) / max(1, len(text.strip())))
     return max(1, min(budget, count - 1, fitting))
+
+
+def line_limit(line, turn, seconds):
+    """`letter_limit` for an adapted line in its turn, counting the phrases its English hesitation needs."""
+    phrases = len(line_phrases(turn["text"], line["text"]))
+    return letter_limit(line["text"], seconds, character_budget(turn), phrases)
 
 
 def shorter_request(context, lines, limits):
@@ -273,18 +283,18 @@ def shorter_request(context, lines, limits):
 def shorten_overlong(review, dialect, manifest, translators, writers, unusable, *, genders, media_end, log):
     """Ask each over-long line's own model once for a shorter wording.
 
-    The answer replaces the line only when it is usable and has fewer letters; the replaced
-    wording stays on the line as `oldWording` for review. Each request states, as
-    `maxArabicLetters`, the letters that fit the line's slot (see `letter_limit`). A line still
-    too long is voiced at up to MAX_SQUEEZE_LAST_RESORT and reported unresolved by the timing fit.
+    Each request states, as `maxArabicLetters`, the letters that fit the line's slot (see
+    `letter_limit`); the answer replaces the line only when it is usable and within that limit.
+    The replaced wording stays on the line as OLD_WORDING for review. A line still too long is
+    voiced at up to MAX_SQUEEZE_LAST_RESORT, or falls back to the original audio, and the
+    timing fit reports it unresolved.
     """
     turns = review["turns"]
     lines = list(manifest["lines"])
     rooms = overlong(lines, turns, media_end)
     context = list(translation_context(turns, genders or {}))
     positions = {line["turnId"]: index for index, line in enumerate(lines)}
-    limits = {turn_id: letter_limit(lines[positions[turn_id]]["text"], seconds,
-                                    character_budget(turns[positions[turn_id]]))
+    limits = {turn_id: line_limit(lines[positions[turn_id]], turns[positions[turn_id]], seconds)
               for turn_id, seconds in rooms.items()}
     for name in dict.fromkeys(writers[turn_id] for turn_id in rooms):
         wanted = [turn_id for turn_id in rooms if writers[turn_id] == name]
@@ -298,9 +308,9 @@ def shorten_overlong(review, dialect, manifest, translators, writers, unusable, 
             index = positions[turn_id]
             old = lines[index]
             text, issues = adapted_text(results.get(turn_id), turns[index])
-            trial = [*lines[:index], {**old, "text": text, "issues": issues, "oldWording": old["text"]},
+            trial = [*lines[:index], {**old, "text": text, "issues": issues, OLD_WORDING: old["text"]},
                      *lines[index + 1:]]
-            if text is not None and letters(text) < letters(old["text"]) and not unusable(trial, index):
+            if text is not None and letters(text) <= limits[turn_id] and not unusable(trial, index):
                 lines = trial
                 log(f"Line {turn_id} was too long for its time; {name} shortened it.")
             else:

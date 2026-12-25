@@ -1,6 +1,7 @@
 """Screen local generation attempts before publishing any accepted audio."""
 
 import hashlib
+import logging
 import shutil
 import wave
 from enum import Enum
@@ -8,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from app.dialect.manifest import source_identity
-from app.pacing import PHRASES_KEY, pause_phrases, slot_ends, spoken_script
+from app.pacing import PHRASES_KEY, pause_phrases, phrase_rooms, slot_ends, spoken_script, without_phrases
 from tools.take_selection import (
     COMPLETION_CHECKS, CUT_ENDING, ENDING_UNCONFIRMED, SOFT_SCREENING_ISSUES,
     StopReason, has_cut_ending, normalized_words, review_take,
@@ -16,9 +17,11 @@ from tools.take_selection import (
 
 from .manifest import confirmed_lines, validate_manifest, validate_references
 
+logger = logging.getLogger(__name__)
 VOICE_NOT_MATCHED = "voice not matched"
 UNCONFIRMED_REFERENCE = "unconfirmed_reference_speech"
 # The wording cannot be said in its slot even at MAX_SQUEEZE_LAST_RESORT, so no take is voiced for it.
+# The slot is the same on every attempt, so the line is not tried again.
 TOO_LONG_FOR_SLOT = "too_long_for_slot"
 MAX_ATTEMPTS = 3
 BEST_EFFORT_SIMILARITY = 0.55
@@ -70,10 +73,19 @@ def fits_export_frames(count, rate, available_frames):
     return (count * EXPORT_RATE + rate - 1) // rate <= available_frames
 
 
-def with_pauses(line, english):
-    """Mark a line whose English hesitates with the Arabic phrases to pause between."""
+def with_pauses(line, english, slot_end):
+    """Mark a line whose English hesitates with the Arabic phrases to pause between, when they fit its slot.
+
+    Phrases that cannot fit at MAX_SQUEEZE (adaptation already asked once for a wording that
+    leaves room) are dropped with a warning, and the line is voiced and screened as one take.
+    """
     phrases = pause_phrases(english, line["text"])
-    return dict(line, **{PHRASES_KEY: phrases}) if phrases else line
+    if not phrases:
+        return line
+    if phrase_rooms(phrases, cue_frames(dict(line, end=slot_end)) / EXPORT_RATE) is None:
+        logger.warning("Line %s has no room for its hesitation pauses; voicing it in one go.", line["turnId"])
+        return line
+    return dict(line, **{PHRASES_KEY: phrases})
 
 
 def decoded_pcm(path):
@@ -91,13 +103,13 @@ def decoded_pcm(path):
         raise TakeError("unreadable_pcm") from None
 
 
-def decoded_cut_ending(path, *, has_fade):
-    """Inspect an already validated mono PCM16 take."""
+def decoded_cut_ending(path, *, has_fade, phrased=False):
+    """Inspect an already validated mono PCM16 take; `phrased` for one joined from phrases."""
     import numpy
 
     with wave.open(str(path), "rb") as stream:
         return has_cut_ending(numpy.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2"),
-                              stream.getframerate(), has_fade=has_fade)
+                              stream.getframerate(), has_fade=has_fade, phrased=phrased)
 
 
 def decoded_duration(path):
@@ -125,6 +137,7 @@ def transcribe_once(transcribe):
 
 def screen_take(path, line, stop, transcribe, available_frames, matches_voice, *,
                 checks_cut_ending, has_fade):
+    """Screen a take of the request `line`; a request with PHRASES_KEY was joined from phrases."""
     count, rate = decoded_pcm(path)
     result = review_take(line["text"], transcribe(path), stop)
     issues = list(result.issues)
@@ -133,7 +146,7 @@ def screen_take(path, line, stop, transcribe, available_frames, matches_voice, *
     if matches_voice is not None and not matches_voice(path, line["speakerId"]):
         issues.append("wrong_voice")
     if (stop is StopReason.FIXED_LENGTH_COMPLETE and checks_cut_ending
-            and decoded_cut_ending(path, has_fade=has_fade)):
+            and decoded_cut_ending(path, has_fade=has_fade, phrased=PHRASES_KEY in line)):
         issues.append(CUT_ENDING)
     return count, rate, result, issues
 
@@ -162,9 +175,9 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
     the line gets its usual attempts without the pauses.
     """
     english = {turn["id"]: turn.get("text", "") for turn in review["turns"]}
-    lines = {turn: with_pauses(dict(line, text=spoken_script(line["text"])), english[turn])
-             for turn, line in confirmed_lines(adapted, review, dialect).items()}
     slots = slot_ends(review["turns"], media_end)
+    lines = {turn: with_pauses(dict(line, text=spoken_script(line["text"])), english[turn], slots[turn])
+             for turn, line in confirmed_lines(adapted, review, dialect).items()}
     root = Path(job_dir).resolve(strict=True)
     refs = {}
     owners = {}
@@ -225,7 +238,7 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
 
                             def screen(candidate, stop, *, has_fade):
                                 return screen_take(
-                                    candidate, line, stop, transcribe, available_frames, matches_voice,
+                                    candidate, request, stop, transcribe, available_frames, matches_voice,
                                     checks_cut_ending=getattr(provider, "checks_cut_ending", False),
                                     has_fade=has_fade)
 
@@ -274,9 +287,12 @@ def generate_takes(job_dir, review, dialect, adapted, references, provider, tran
                         if last_issues and phrased:
                             # Never worse than a normal take: retry the line without pauses, uncounted.
                             issues.extend(last_issues)
-                            request = {key: value for key, value in line.items() if key != PHRASES_KEY}
+                            request = without_phrases(line)
                             last_issues = []
                             continue
+                        if TOO_LONG_FOR_SLOT in last_issues:
+                            issues.extend(last_issues)
+                            break
                         if last_issues:
                             if attempts <= MAX_ATTEMPTS:
                                 ending_only = ending_only and [issue for issue in last_issues

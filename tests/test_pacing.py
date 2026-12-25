@@ -924,7 +924,7 @@ class FailureOnlyReportTests(unittest.TestCase):
     def test_the_voice_cli_writes_the_failure_only_report(self):
         from app.voice import __main__ as voice_cli
 
-        review = review_of((0.0, 0.45, "Stay with me here."), (0.45, 1.5, "Fine."))
+        review = review_of((0.0, 0.45, "Stay with me here."), (0.45, 2.0, "Fine."))
         adapted = adapted_for(review, STAY, FINE)
         with tempfile.TemporaryDirectory() as folder:
             job = Path(folder)
@@ -1027,14 +1027,15 @@ class HesitationBudgetTests(unittest.TestCase):
         context = [{"id": "t1", "text": "Wait — come here.", "maxArabicLetters": 9, "tooLongArabic": WAIT_ARABIC}]
         self.assertIn("pause", local.shorter_wording(context))
 
-    def test_a_line_voiced_without_its_pauses_is_logged(self):
-        line = dict(turnId="t1", speakerId="a", start=0.0, end=1.6, text=WAIT_ARABIC,
-                    **{pacing.PHRASES_KEY: ["استنى", "تعالى هنا"]})
+    def test_a_line_voiced_without_its_pauses_is_logged_and_screened_as_one_take(self):
+        adapted = adapted_for(WAIT, WAIT_ARABIC, FINE)
         provider = RoomProvider()
-        with tempfile.TemporaryDirectory() as folder, self.assertLogs("app.voice.phrases", "WARNING") as logs:
-            Phrased(provider).synthesize(line, "ref", "egyptian", 1, Path(folder) / "take.wav",
-                                         strategy=Strategy.DEFAULT)
-        self.assertEqual([call["text"] for call in provider.calls], [WAIT_ARABIC])
+        with tempfile.TemporaryDirectory() as folder, self.assertLogs("app.voice.generate", "WARNING") as logs:
+            manifest = voice(Path(folder), WAIT, adapted, Phrased(provider))
+        self.assertEqual(manifest["failures"], [])
+        calls = [call for call in provider.calls if call["turnId"] == "t1"]
+        self.assertEqual([call["text"] for call in calls], [WAIT_ARABIC])
+        self.assertNotIn(pacing.PHRASES_KEY, calls[0], "not marked phrased, so not screened as a joined take")
         self.assertIn("t1", logs.output[0])
 
 
@@ -1161,12 +1162,18 @@ class ProbedMediaEndTests(unittest.TestCase):
             write_silence(job / "source.wav", 30.0)
             argv = ["voice", str(job), str(job / "review.json"), "egyptian", str(job / "adapted.json"),
                     "--references", str(job / "refs.json"), "--media-end", "40", "--output", "out.json"]
-            empty = dict(sourceId=review["sourceId"], reviewRevision=1, dialect="egyptian", takes=[], failures=[])
-            with patch("sys.argv", argv), patch.object(voice_cli, "local_models", return_value=(RoomProvider(), None)), \
-                    patch.object(voice_cli, "generate_takes", return_value=empty) as generate, \
+            from app.dialect.manifest import source_identity
+            failed = dict(source_identity(review, "egyptian"), takes=[],
+                          failures=[dict(turnId=turn["id"], speakerId=turn["speakerId"], attempts=1,
+                                         reason=TOO_LONG_FOR_SLOT) for turn in review["turns"]])
+            with patch("sys.argv", argv), \
+                    patch.object(voice_cli, "local_models", return_value=(RoomProvider(), None)), \
+                    patch.object(voice_cli, "generate_takes", return_value=failed) as generate, \
+                    patch.object(voice_cli, "fit_screened_takes", return_value=failed) as timing, \
                     patch("builtins.print"):
                 voice_cli.main()
         self.assertEqual(generate.call_args.kwargs["media_end"], 40.0)
+        self.assertEqual(timing.call_args.kwargs["media_end"], 40.0)
 
     def test_unequal_tracks_the_last_take_may_run_to_the_video_end(self):
         # A 30 s audio track, a last cue at 27 s and a 40 s video: the last line has room to 40 s.
