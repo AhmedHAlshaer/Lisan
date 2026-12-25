@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +28,8 @@ PITCH_SWING, PITCH_RATE_HZ = 0.05, 2
 SWELL_HZ = 4
 # Silence some cue windows carry around a line.
 PADDING_SECONDS = 0.25
+# Electrical hum as the separator can leave it: nine harmonics of the mains or its double, 1/k in amplitude.
+HUM_HARMONICS, HUM_AMPLITUDE = 9, 0.04
 
 
 def stereo(wave, amplitude):
@@ -83,6 +86,20 @@ def with_noise(line, noise_db, *, seed=7):
     """`line` plus steady pink noise `noise_db` below its RMS, everywhere including its pauses."""
     noise = stereo(shaped_noise(len(line), np.random.default_rng(seed), color=1), 1)
     return line + noise * float(np.sqrt(np.mean(line ** 2))) * 10 ** (-noise_db / 20)
+
+
+def hum(f0, seconds=1.0):
+    """Steady electrical hum on `f0`, then as long again of silence: what is left when the actor is lost."""
+    t = np.arange(round(seconds * RATE)) / RATE
+    wave = sum(HUM_AMPLITUDE / k * np.sin(2 * np.pi * f0 * k * t) for k in range(1, HUM_HARMONICS + 1))
+    return np.repeat(np.concatenate([wave, np.zeros_like(wave)])[:, None], 2, axis=1).astype("float32")
+
+
+def held_notes(seconds=2.0, notes=(220, 247, 262, 294, 330, 294, 262, 247)):
+    """A melody of steady notes, each with harmonics: music residue that holds each pitch, then jumps."""
+    t = np.arange(round(seconds * RATE / len(notes))) / RATE
+    wave = np.concatenate([sum(np.sin(2 * np.pi * f * k * t) / k for k in range(1, 15)) for f in notes])
+    return stereo(wave, 0.1)
 
 
 def padded(line, where):
@@ -213,6 +230,20 @@ class NoiseCheckTests(unittest.TestCase):
                 _, reason = tone.match_tone(self.take, padded(with_noise(speech, 30), where), RATE)
                 self.assertIsNone(reason, "residue 30 dB down is still measurable")
 
+    def test_tonal_residue_holding_one_pitch_is_not_speech(self):
+        # Hum and held notes leave deep valleys between their harmonics, as a voice does,
+        # but a voice's pitch keeps gliding with intonation; theirs stands still (#166 R1, second round).
+        sounds = {f"{f0} Hz hum": hum(f0) for f0 in (50, 60, 120)}
+        # Noise only under the hum: noise filling the silence after it would already fail the harmonic check.
+        sounds["120 Hz hum under noise 15 dB down"] = with_noise(hum(120, seconds=2.0)[:2 * RATE], 15)
+        sounds["held notes"] = held_notes()
+        for sound, line in sounds.items():
+            for where in ("none", "after", "both"):
+                with self.subTest(sound=sound, padding=where):
+                    same, reason = tone.match_tone(self.take, padded(line, where), RATE)
+                    self.assertIs(same, self.take)
+                    self.assertIn("steady pitch", reason)
+
     def test_the_noise_check_needs_a_pause_to_hear_the_noise_in(self):
         # The same 10 dB residue under a tightly cut line leaves no pause to measure it in;
         # the voice still shows between its harmonics, so the line is matched.
@@ -326,6 +357,18 @@ class RenderToneTests(ExportHarness):
         self.assertIn("too little speech", skipped["reason"])
 
 
+    def test_hum_left_where_the_actor_was_leaves_the_take_alone(self):
+        # The separator lost the actor under t1 and kept a second of 120 Hz hum instead (#166 R1, second round).
+        self.original[:] = 0
+        self.original[RATE // 2:RATE // 2 + 2 * RATE] = hum(120)
+        placed = self.export()
+        report = json.loads((self.job / render.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(report["toneMatch"]["matched"], [])
+        reasons = {skipped["turnId"]: skipped["reason"] for skipped in report["toneMatch"]["skipped"]}
+        self.assertIn("steady pitch", reasons["t1"])
+        self.assertAlmostEqual(high_share_db(placed["t1"]), high_share_db(self.audio["t1.wav"]), places=4)
+
+
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
 class ReportPublishTests(ExportHarness):
     """The report sidecar never destroys a prior output or an input (#166 R2)."""
@@ -353,6 +396,42 @@ class ReportPublishTests(ExportHarness):
                 with patch.object(Path, "replace", replace), self.assertRaises(ValueError):
                     self.export()
                 self.assert_previous_export_kept()
+
+    def test_a_failed_report_rename_leaves_the_previous_report_entry_untouched(self):
+        # Nothing was published, so nothing is rolled back: the same file, not a copy put in its place.
+        self.previous_export()
+        before = os.stat(self.job / render.REPORT_NAME).st_ino
+        real_replace = Path.replace
+
+        def replace(path, target):
+            if Path(target) == self.job / render.REPORT_NAME:
+                raise OSError("disk full")
+            return real_replace(path, target)
+
+        with patch.object(Path, "replace", replace), self.assertRaises(ValueError):
+            self.export()
+        self.assert_previous_export_kept()
+        self.assertEqual(os.stat(self.job / render.REPORT_NAME).st_ino, before)
+
+    def test_a_link_at_an_output_path_fails_before_anything_is_replaced(self):
+        # Publishing replaces a link with a file, and a rollback could not put the link back.
+        outside = self.job / "elsewhere"
+        outside.mkdir()
+        for name in (render.REPORT_NAME, render.OUTPUT_NAME):
+            with self.subTest(link=name):
+                self.previous_export()
+                linked = outside / name
+                linked.write_bytes(b"linked bytes")
+                (self.job / name).unlink()
+                (self.job / name).symlink_to(linked)
+                with self.assertRaisesRegex(ValueError, name):
+                    self.export()
+                self.assertTrue((self.job / name).is_symlink())
+                self.assertEqual(linked.read_bytes(), b"linked bytes")
+                other = render.OUTPUT_NAME if name == render.REPORT_NAME else render.REPORT_NAME
+                self.assertEqual((self.job / other).read_bytes(),
+                                 b"previous dub" if other == render.OUTPUT_NAME else b"previous report")
+                (self.job / name).unlink()
 
     def test_the_report_path_is_never_an_input(self):
         report = self.job / render.REPORT_NAME
