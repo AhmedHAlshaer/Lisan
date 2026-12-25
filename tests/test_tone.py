@@ -15,6 +15,8 @@ except ImportError:
 
 from app import dub_jobs
 from app.export import actor, render, tone
+from app.voice import heard
+from app.voice.generate import TakeError
 
 RATE = render.RATE
 # Syllable-like bursts: 0.15 s of sound, then 0.15 s of silence.
@@ -33,12 +35,16 @@ PADDING_SECONDS = 0.25
 HUM_HARMONICS, HUM_AMPLITUDE = 9, 0.04
 # The reviewer's alarm: pitch sweeping 220 Hz +/- 45 Hz at 1.4 Hz (14 semitones a second), nine harmonics.
 ALARM_HZ, ALARM_SWING_HZ, ALARM_RATE_HZ = 220, 45, 1.4
-# A speaker-check score well clear of the same-speaker threshold, for tests about the other skip reasons.
-CONFIRMED = 1.0
+# No reason to doubt the line is the actor speaking, for tests about the other skip reasons.
+CONFIRMED = None
+# A speaker-check score well clear of the same-speaker threshold.
+SAME_VOICE = 1.0
 # Size of the fake speaker embeddings, as ECAPA's.
 EMBEDDING_SIZE = 192
-# The fake encoder recognises a known recording this closely correlated with what it hears.
+# The fake encoder and fake ASR recognise a known recording this closely correlated with what they hear.
 RECOGNISED_CORRELATION = 0.9
+# Words of a line the ASR heard in full, for unit tests about the speaker check.
+HEARD_IN_FULL = {"words": 4, "heard": 4}
 
 
 def stereo(wave, amplitude):
@@ -115,7 +121,8 @@ def alarm(seconds=1.0):
 class FakeEncoder:
     """Stands in for the ECAPA speaker model: a known actor's recording embeds as that actor's voice.
 
-    Anything else (an alarm, hum, another voice) embeds as a voice of its own, unrelated to every actor's.
+    Anything else (an alarm, hum, another voice) embeds as a voice of its own, unrelated to every actor's,
+    and, like a real model, the same input always embeds the same way: a repeated effect matches itself.
     """
 
     def __init__(self):
@@ -133,20 +140,58 @@ class FakeEncoder:
         self.calls.append(samples)
         self.assert_encoder_input(samples)
         for recording, vector in self.voices:
-            if self.correlation(samples, recording) >= RECOGNISED_CORRELATION:
+            if correlation(samples, recording) >= RECOGNISED_CORRELATION:
                 return vector.astype("float32")
-        return self.rng.standard_normal(EMBEDDING_SIZE).astype("float32")
+        seed = int.from_bytes(hashlib.sha256(samples.tobytes()).digest()[:8], "little")
+        return np.random.default_rng(seed).standard_normal(EMBEDDING_SIZE).astype("float32")
 
     @staticmethod
     def assert_encoder_input(samples):
         assert samples.ndim == 1 and samples.dtype == np.float32, "ECAPA takes mono float32 samples"
 
-    @staticmethod
-    def correlation(heard, recording):
-        size = len(heard) + len(recording)
-        lags = np.fft.irfft(np.fft.rfft(heard, size) * np.conj(np.fft.rfft(recording, size)), size)
-        scale = np.linalg.norm(heard) * np.linalg.norm(recording)
-        return float(np.max(np.abs(lags)) / scale) if scale > 0 else 0.0
+
+def correlation(heard, recording):
+    """Peak normalised cross-correlation of two mono signals at any lag."""
+    size = len(heard) + len(recording)
+    lags = np.fft.irfft(np.fft.rfft(heard, size) * np.conj(np.fft.rfft(recording, size)), size)
+    scale = np.linalg.norm(heard) * np.linalg.norm(recording)
+    return float(np.max(np.abs(lags)) / scale) if scale > 0 else 0.0
+
+
+def mono_pcm16(samples):
+    return np.round(np.clip(samples.mean(axis=1), -1, 1) * 32767).astype("<i2")
+
+
+def write_wav(path, samples, rate=RATE):
+    """Write stereo float `samples` as the mono PCM16 WAV a dialogue stem is."""
+    import wave
+
+    with wave.open(str(path), "wb") as stream:
+        stream.setnchannels(1)
+        stream.setsampwidth(2)
+        stream.setframerate(rate)
+        stream.writeframes(mono_pcm16(samples).tobytes())
+
+
+class FakeASR:
+    """Stands in for the voice stage's speech recognizer: it hears a known recording's words, and nothing in
+    anything else (an alarm, hum or noise), as a recognizer hears no words in an effect."""
+
+    def __init__(self):
+        self.lines = []
+        self.calls = []
+
+    def speaker(self, recording, text):
+        self.lines.append((mono_pcm16(recording) / 32768, text))
+
+    def __call__(self, path):
+        import wave
+
+        with wave.open(str(path), "rb") as stream:
+            samples = np.frombuffer(stream.readframes(stream.getnframes()), "<i2") / 32768
+        self.calls.append(len(samples))
+        return next((text for recording, text in self.lines
+                     if correlation(samples, recording) >= RECOGNISED_CORRELATION), "")
 
 
 def padded(line, where):
@@ -294,9 +339,11 @@ class ActorEvidenceTests(unittest.TestCase):
                       "b1": voice(2.0, bright=False, seed=3), "a3": alarm()}
         self.turns = [{"id": key, "speakerId": "s" + key[0], "start": 2.5 * index, "end": 2.5 * index + 2}
                       for index, key in enumerate(self.lines)]
+        self.heard = {key: HEARD_IN_FULL for key in self.lines}
 
-    def scores(self, turns=None):
-        return actor.actor_scores(turns or self.turns, lambda turn: self.lines[turn["id"]], self.encode, RATE)
+    def scores(self, turns=None, encode=None):
+        return actor.actor_scores(turns or self.turns, lambda turn: self.lines[turn["id"]], encode or self.encode,
+                                  RATE, self.heard)
 
     def test_a_line_in_its_actors_voice_is_confirmed_against_their_other_lines(self):
         self.encode.actor(self.lines["a1"], self.lines["a2"])
@@ -304,7 +351,7 @@ class ActorEvidenceTests(unittest.TestCase):
         scores = self.scores()
         for turn in ("a1", "a2"):
             self.assertGreaterEqual(scores[turn], actor.SAME_SPEAKER_MIN_SCORE)
-            self.assertIsNone(actor.unconfirmed_reason(scores[turn]))
+            self.assertIsNone(actor.missing_evidence(HEARD_IN_FULL, scores[turn]))
         # The alarm under a3 is not the voice of a1 and a2.
         self.assertLess(scores["a3"], actor.SAME_SPEAKER_MIN_SCORE)
         self.assertIn("does not sound like", actor.unconfirmed_reason(scores["a3"]))
@@ -327,14 +374,15 @@ class ActorEvidenceTests(unittest.TestCase):
         self.assertIsNone(self.scores(short)["a1"], "a 1 s line is too short to stand for the voice")
 
     def test_without_a_speaker_model_there_is_no_evidence(self):
-        self.assertEqual(actor.actor_scores(self.turns, lambda turn: self.lines[turn["id"]], None, RATE), {})
+        self.assertEqual(actor.actor_scores(self.turns, lambda turn: self.lines[turn["id"]], None, RATE,
+                                            self.heard), {})
 
     def test_a_failing_speaker_model_gives_no_evidence_instead_of_failing_the_export(self):
         def broken(samples):
             raise RuntimeError("model crashed")
 
         with self.assertLogs("app.export.actor", "WARNING") as logs:
-            scores = actor.actor_scores(self.turns, lambda turn: self.lines[turn["id"]], broken, RATE)
+            scores = self.scores(encode=broken)
         self.assertEqual(scores, {})
         self.assertIn("model crashed", logs.output[0])
 
@@ -360,13 +408,46 @@ class ActorEvidenceTests(unittest.TestCase):
     def test_match_tone_leaves_the_take_alone_without_the_actors_voice(self):
         take = speech_like(1.5, bright=False)
         line = voice(2.0, bright=True, seed=1)
-        for score in (None, actor.SAME_SPEAKER_MIN_SCORE - 0.01):
-            with self.subTest(score=score):
-                same, reason = tone.match_tone(take, line, RATE, score)
+        for evidence, score in ((None, SAME_VOICE), (HEARD_IN_FULL, None),
+                                (HEARD_IN_FULL, actor.SAME_SPEAKER_MIN_SCORE - 0.01)):
+            with self.subTest(evidence=evidence, score=score):
+                same, reason = tone.match_tone(take, line, RATE, actor.missing_evidence(evidence, score))
                 self.assertIs(same, take)
-                self.assertEqual(reason, actor.unconfirmed_reason(score))
-        _, reason = tone.match_tone(take, line, RATE, actor.SAME_SPEAKER_MIN_SCORE)
+                self.assertEqual(reason, actor.unheard_reason(evidence) or actor.unconfirmed_reason(score))
+        _, reason = tone.match_tone(take, line, RATE,
+                                    actor.missing_evidence(HEARD_IN_FULL, actor.SAME_SPEAKER_MIN_SCORE))
         self.assertIsNone(reason)
+
+    def test_a_line_is_heard_when_the_asr_hears_enough_of_its_words(self):
+        share, least = actor.MIN_HEARD_SHARE, actor.MIN_HEARD_WORDS
+        words = 2 * round(least / share)
+        enough = max(least, round(share * words))
+        self.assertIsNone(actor.unheard_reason({"words": words, "heard": enough}))
+        for evidence in (None, {"words": words, "heard": enough - 1}, {"words": least - 1, "heard": least - 1}):
+            with self.subTest(evidence=evidence):
+                self.assertIn("speech recognition", actor.unheard_reason(evidence))
+
+    def test_a_repeated_effect_is_never_its_own_reference_without_asr_evidence(self):
+        # #166 R1, fourth round: the same alarm under two of an actor's lines embeds identically, so the
+        # speaker check alone confirms it against itself. The ASR hears no words in either.
+        self.lines["a4"] = alarm()
+        self.turns.append({"id": "a4", "speakerId": "sa", "start": 10.0, "end": 12.0})
+        self.heard["a4"] = HEARD_IN_FULL
+        self.assertGreaterEqual(self.scores()["a3"], actor.SAME_SPEAKER_MIN_SCORE,
+                                "the fixture reproduces the reviewer's self-confirming residue")
+        self.heard.pop("a3")
+        self.heard["a4"] = {"words": 4, "heard": 0}
+        scores = self.scores()
+        self.assertIsNone(scores["a3"])
+        self.assertIsNone(scores["a4"])
+        self.assertIn("speech recognition", actor.unheard_reason(self.heard.get("a3")))
+
+    def test_only_lines_the_asr_heard_are_references(self):
+        self.encode.actor(self.lines["a1"], self.lines["a2"])
+        self.assertIsNotNone(self.scores()["a1"])
+        for turn in ("a2", "a3"):
+            self.heard.pop(turn)
+        self.assertIsNone(self.scores()["a1"], "the ASR heard none of a1's other lines")
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
@@ -409,6 +490,11 @@ class ExportHarness(unittest.TestCase):
         self.encoder = FakeEncoder()
         self.actor_voice = self.encoder.actor(voice(2.0, bright=True, seed=1), voice(2.0, bright=True, seed=4))
         self.model_cache = self.job / "hf-cache"
+        # The voice stage's ASR hears the actor's words in t1 and t3 of the dialogue stem.
+        self.asr = FakeASR()
+        self.asr.speaker(voice(2.0, bright=True, seed=1), "Bright line.")
+        self.asr.speaker(voice(2.0, bright=True, seed=4), "Kept line.")
+        self.heard = self.hear
 
     seconds = 7.0
 
@@ -416,6 +502,13 @@ class ExportHarness(unittest.TestCase):
         """Put `line` in the original at `start` seconds, over silence."""
         begin = round(start * RATE)
         self.original[begin:begin + len(line)] = line
+
+    def hear(self):
+        """What the voice stage's ASR hears in each cue of the dialogue stem (the original minus the bed)."""
+        with tempfile.TemporaryDirectory() as folder:
+            stem = Path(folder) / "dialogue.wav"
+            write_wav(stem, self.original)
+            return heard.hear_lines(stem, self.review, self.asr)
 
     def report(self):
         return json.loads((self.job / render.REPORT_NAME).read_text(encoding="utf-8"))["toneMatch"]
@@ -461,7 +554,8 @@ class ExportHarness(unittest.TestCase):
                 call()
             else:
                 render.export_dub(self.source, self.review, self.takes, "egyptian", self.job,
-                                  separator_model=self.model, speaker_model_cache=self.model_cache)
+                                  separator_model=self.model, speaker_model_cache=self.model_cache,
+                                  heard=self.heard() if callable(self.heard) else self.heard)
         return dict((cue["turnId"], samples) for cue, samples in placed)
 
     def load_ecapa(self, cache):
@@ -511,11 +605,39 @@ class RenderToneTests(ExportHarness):
 
     def test_tonal_residue_left_where_the_actor_was_leaves_the_take_alone(self):
         # The separator lost the actor under t1 and kept an effect instead: the reviewer's sweeping alarm
-        # (#166 R1, third round) or 120 Hz hum (second round). Neither is the actor's voice.
+        # (#166 R1, third round) or 120 Hz hum (second round). The ASR hears none of the line's words in it.
         for name, residue in (("alarm", alarm()), ("hum", hum(120))):
             with self.subTest(residue=name):
                 self.place(0.5, residue)
-                self.assert_t1_left_alone(self.export(), "does not sound like")
+                self.assert_t1_left_alone(self.export(), "speech recognition heard 0 of the line's 2 words")
+
+    def test_the_same_residue_under_two_of_an_actors_lines_leaves_the_take_alone(self):
+        # #166 R1, fourth round: the same effect survives separation under t1 and the actor's reference
+        # line t3, with no speech in either. The speaker model hears identical input in both.
+        for name, residue in (("alarm", alarm), ("hum", lambda: hum(120))):
+            with self.subTest(residue=name):
+                self.place(0.5, residue())
+                self.place(4.5, residue())
+                lines = [render.original_speech(self.original, np.zeros_like(self.original), start, end)
+                         for start, end in ((0.5, 2.5), (4.5, 6.5))]
+                self.assertTrue(np.array_equal(*(actor.resample(line, RATE) for line in lines)))
+                # Without the ASR's evidence, the residue confirms itself and t1 is reshaped.
+                self.heard = {turn: {"words": 2, "heard": 2} for turn in ("t1", "t3")}
+                placed = self.export()
+                self.assertEqual(self.report()["matched"], ["t1"], "the fixture reproduces the reviewer's repro")
+                self.assertGreater(abs(high_share_db(placed["t1"]) - high_share_db(self.audio["t1.wav"])), 6)
+                # The ASR hears no words under either cue, so neither is evidence of the actor.
+                self.heard = self.hear
+                self.assert_t1_left_alone(self.export(), "speech recognition heard 0 of the line's 2 words")
+
+    def test_a_reference_line_the_asr_did_not_hear_confirms_nothing(self):
+        # t1 is the actor, but the separator kept only an alarm under t3, their one other line.
+        self.place(4.5, alarm())
+        self.assert_t1_left_alone(self.export(), "could not be confirmed")
+
+    def test_without_asr_evidence_every_take_keeps_its_tone(self):
+        self.heard = None
+        self.assert_t1_left_alone(self.export(), "speech recognition gave no evidence")
 
     def test_clean_speech_is_matched_whether_tightly_cut_or_padded_with_silence(self):
         for where in ("none", "after", "both"):
@@ -524,6 +646,7 @@ class RenderToneTests(ExportHarness):
                 self.original[round(0.5 * RATE):round(2.5 * RATE)] = 0
                 self.place(0.5, line)
                 self.encoder.actor(line, vector=self.actor_voice)
+                self.asr.speaker(line, "Bright line.")
                 placed = self.export()
                 self.assertEqual(self.report()["matched"], ["t1"])
                 self.assertGreater(high_share_db(placed["t1"]) - high_share_db(self.audio["t1.wav"]), 6)
@@ -560,6 +683,175 @@ class SpeakerModelPlumbingTests(ExportHarness):
             stages.export(self.job, self.source, self.review, "egyptian", {})
         arguments = [str(argument) for argument in run.call_args.args]
         self.assertEqual(arguments[arguments.index("--speaker-model-cache") + 1], str(self.model_cache))
+
+    def evidence_file(self, review=None):
+        path = self.job / heard.HEARD_NAME
+        path.write_text(json.dumps(heard.evidence(review or self.review, {"t1": {"words": 2, "heard": 2}})),
+                        encoding="utf-8")
+        return path
+
+    def run_cli(self, *options):
+        from app.export import __main__ as command
+
+        review = self.job / "review.json"
+        review.write_text(json.dumps(self.review), encoding="utf-8")
+        argv = ["export", str(self.source), str(review), "voice.json", "egyptian", str(self.job),
+                "--separator-model", str(self.model), *options]
+        with patch("sys.argv", argv), patch.object(command, "read_json", side_effect=[self.review, {}]), \
+                patch.object(command, "export_dub", return_value={}) as export, patch("sys.stdout"):
+            command.main()
+        return export.call_args
+
+    def test_the_cli_passes_the_asr_evidence_and_never_overwrites_it(self):
+        path = self.evidence_file()
+        call = self.run_cli("--heard", str(path))
+        self.assertEqual(call.kwargs["heard"], {"t1": {"words": 2, "heard": 2}})
+        self.assertIn(path, call.kwargs["inputs"])
+        self.assertIsNone(self.run_cli().kwargs["heard"])
+
+    def test_the_cli_refuses_asr_evidence_from_another_review_revision(self):
+        path = self.evidence_file(dict(self.review, revision=self.review["revision"] + 1))
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as stopped:
+            self.run_cli("--heard", str(path))
+        self.assertEqual(stopped.exception.code, 1)
+
+    def test_the_dub_job_passes_the_asr_evidence_saved_by_the_voice_stage(self):
+        stages = dub_jobs.LocalStages(Path("/x"), "omnivoice", Path("/x"), self.model)
+        for saved in (False, True):
+            with self.subTest(saved=saved):
+                if saved:
+                    self.evidence_file()
+                with patch.object(dub_jobs.LocalStages, "run", side_effect=ValueError("stop")) as run, \
+                        self.assertRaises(ValueError):
+                    stages.export(self.job, self.source, self.review, "egyptian", {})
+                arguments = [str(argument) for argument in run.call_args.args]
+                if saved:
+                    self.assertEqual(arguments[arguments.index("--heard") + 1], str(self.job / heard.HEARD_NAME))
+                else:
+                    self.assertNotIn("--heard", arguments)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class HeardLinesTests(ExportHarness):
+    """The voice stage's ASR listens to each cue of the dialogue stem for the line's English words."""
+
+    def test_the_asr_hears_each_cue_of_the_stem_for_its_words(self):
+        self.asr.speaker(voice(2.0, bright=True, seed=4), "kept, LINE and more")
+        lines = self.hear()
+        self.assertEqual(lines["t1"], {"words": 2, "heard": 2})
+        self.assertEqual(lines["t2"], {"words": 2, "heard": 0}, "nothing is audible under t2")
+        self.assertEqual(lines["t3"], {"words": 2, "heard": 2})
+        cue_frames = [round((turn["end"] - turn["start"]) * RATE) for turn in self.review["turns"]]
+        self.assertEqual(self.asr.calls, cue_frames, "each cue is heard on its own")
+
+    def test_a_word_counts_once_for_each_time_the_line_says_it(self):
+        self.assertEqual(heard.heard_words("No, no, no!", "no"), 1)
+        self.assertEqual(heard.heard_words("Get out now.", "now get OUT"), 3)
+
+    def test_a_line_the_asr_cannot_transcribe_or_with_no_words_has_no_evidence(self):
+        self.review["turns"][1]["text"] = "..."
+
+        def failing(path):
+            if len(self.asr.calls) == 1:  # the second line with words
+                raise TakeError("local_transcription_error")
+            return self.asr(path)
+
+        with tempfile.TemporaryDirectory() as folder:
+            stem = Path(folder) / "dialogue.wav"
+            write_wav(stem, self.original)
+            lines = heard.hear_lines(stem, self.review, failing)
+        self.assertEqual(lines, {"t1": {"words": 2, "heard": 2}})
+
+    def test_the_command_prints_the_evidence_for_this_review_in_english(self):
+        from app.voice import heard as command
+
+        stem, review = self.job / "dialogue.wav", self.job / "review.json"
+        write_wav(stem, self.original)
+        review.write_text(json.dumps(self.review), encoding="utf-8")
+        languages = []
+
+        class Recognizer:
+            def transcribe(_, path, language):
+                languages.append(language)
+                return self.asr(path)
+
+        printed = []
+        with patch("sys.argv", ["heard", str(stem), str(review), "--cache", str(self.model_cache)]), \
+                patch.object(command, "load_transcriber", return_value=Recognizer()) as load, \
+                patch("builtins.print", printed.append):
+            command.main()
+        load.assert_called_once_with(self.model_cache)
+        self.assertEqual(set(languages), {"english"})
+        document = json.loads(printed[0])
+        self.assertEqual(heard.heard_lines(document, self.review)["t3"], {"words": 2, "heard": 2})
+
+    def test_evidence_for_another_review_or_with_impossible_counts_is_refused(self):
+        lines = {"t1": {"words": 2, "heard": 2}}
+        self.assertEqual(heard.heard_lines(heard.evidence(self.review, lines), self.review), lines)
+        for name, document in (
+                ("revision", heard.evidence(dict(self.review, revision=2), lines)),
+                ("source", heard.evidence(dict(self.review, sourceId="0" * 64), lines)),
+                ("turn", heard.evidence(self.review, {"t9": {"words": 2, "heard": 2}})),
+                ("counts", heard.evidence(self.review, {"t1": {"words": 2, "heard": 3}})),
+                ("fields", heard.evidence(self.review, {"t1": {"words": 2}})),
+                ("shape", [])):
+            with self.subTest(wrong=name), self.assertRaises(ValueError):
+                heard.heard_lines(document, self.review)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class VoiceStageEvidenceTests(ExportHarness):
+    """The dub job saves the voice runtime's ASR evidence from the separated dialogue stem, never the mix."""
+
+    def setUp(self):
+        super().setUp()
+        self.stages = dub_jobs.LocalStages(Path("/x"), "omnivoice", Path("/x"), self.model)
+        self.wav = self.job / "analysis.wav"
+        self.stem = self.job / dub_jobs.DIALOGUE_STEM_NAME
+        self.target = self.job / heard.HEARD_NAME
+        self.document = heard.evidence(self.review, {"t1": {"words": 2, "heard": 2}})
+
+    def save(self, stem, **run):
+        with patch.object(dub_jobs.LocalStages, "dialogue_stem", return_value=stem), \
+                patch.object(dub_jobs.LocalStages, "run", **run) as runner:
+            self.stages.save_heard_lines(self.job, self.wav, self.review)
+        return runner
+
+    def test_the_voice_runtime_hears_the_dialogue_stem(self):
+        runner = self.save(self.stem, return_value=json.dumps(self.document))
+        stage, audio, review = runner.call_args.args[1:4]
+        self.assertEqual((stage, audio, review), ("voice.heard", self.stem, self.job / "review.json"))
+        self.assertEqual(json.loads(self.target.read_text(encoding="utf-8")), self.document)
+        self.save(self.stem, side_effect=AssertionError("evidence for this review is reused"))
+
+    def test_without_a_dialogue_stem_there_is_no_evidence(self):
+        # The mix still holds the actor's words wherever the separator lost them.
+        self.target.write_text(json.dumps(heard.evidence(dict(self.review, revision=0), {})), encoding="utf-8")
+        runner = self.save(self.wav)
+        runner.assert_not_called()
+        self.assertFalse(self.target.exists())
+
+    def test_the_voice_stage_saves_the_evidence_once_its_takes_are_written(self):
+        from app.dialect.manifest import line_identity, source_identity
+
+        adapted = {**source_identity(self.review, "egyptian"), "lines": [
+            {**line_identity(turn), "text": "رايح فين", "issues": []} for turn in self.review["turns"]]}
+        failures = [{"turnId": turn["id"], "speakerId": turn["speakerId"], "attempts": 1, "reason": "fixture"}
+                    for turn in self.review["turns"]]
+        with patch.object(dub_jobs.LocalStages, "dialogue_stem", return_value=self.stem), \
+                patch.object(dub_jobs.LocalStages, "screen_with_fallback",
+                             return_value={"takes": [], "failures": failures}), \
+                patch.object(dub_jobs.LocalStages, "save_heard_lines",
+                             side_effect=lambda *_: self.assertTrue((self.job / "voice.json").is_file())) as save:
+            self.stages.voice(self.job, self.wav, self.review, "egyptian", adapted)
+        save.assert_called_once()
+        self.assertEqual((save.call_args.args[0], save.call_args.args[2]), (self.job, self.review))
+
+    def test_a_failed_asr_pass_leaves_no_evidence_instead_of_failing_the_dub(self):
+        with self.assertLogs(level="WARNING") as logs:
+            self.save(self.stem, side_effect=ValueError("Local voice.heard failed."))
+        self.assertFalse(self.target.exists())
+        self.assertIn("voice.heard failed", logs.output[0])
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
@@ -632,23 +924,30 @@ class ReportPublishTests(ExportHarness):
         review.write_text(json.dumps(self.review), encoding="utf-8")
         takes.write_text(json.dumps(self.takes), encoding="utf-8")
 
-        def cli(review_path, takes_path, model=self.model):
+        evidence = self.job / heard.HEARD_NAME
+        lines = {"t1": {"words": 2, "heard": 2}}
+        evidence.write_text(json.dumps(heard.evidence(self.review, lines)), encoding="utf-8")
+
+        def cli(review_path, takes_path, model=self.model, heard_path=evidence):
             from app.export import __main__ as command
             argv = ["export", str(self.source), str(review_path), str(takes_path), "egyptian", str(self.job),
-                    "--separator-model", str(model)]
+                    "--separator-model", str(model), "--heard", str(heard_path)]
             with patch("sys.argv", argv), patch("sys.stdout"), patch("sys.stderr"), \
                     self.assertRaises(SystemExit) as stopped:
                 command.main()
             self.assertEqual(stopped.exception.code, 1)
 
-        contents = {self.model: "model bytes", review: json.dumps(self.review), takes: json.dumps(self.takes)}
-        for name, moved in (("separator model", self.model), ("review", review), ("takes manifest", takes)):
+        contents = {self.model: "model bytes", review: json.dumps(self.review), takes: json.dumps(self.takes),
+                    evidence: json.dumps(heard.evidence(self.review, lines))}
+        for name, moved in (("separator model", self.model), ("review", review), ("takes manifest", takes),
+                            ("ASR evidence", evidence)):
             with self.subTest(input=name):
                 for path, content in contents.items():
                     path.write_text(content, encoding="utf-8")
                 moved.replace(report)
                 given = {**{path: path for path in contents}, moved: report}
-                self.export(lambda: cli(given[review], given[takes], model=given[self.model]))
+                self.export(lambda: cli(given[review], given[takes], model=given[self.model],
+                                        heard_path=given[evidence]))
                 self.assertEqual(report.read_text(encoding="utf-8"), contents[moved], "the input is unchanged")
                 self.assertFalse((self.job / render.OUTPUT_NAME).exists())
 
