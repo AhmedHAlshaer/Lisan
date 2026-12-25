@@ -7,10 +7,12 @@ voice above 8 kHz, export separated the original a second time, and caches made 
 
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 import wave
 from pathlib import Path
 from unittest.mock import patch
@@ -21,6 +23,11 @@ try:
     import numpy as np
 except ImportError:
     np = None
+
+try:
+    from scipy.io import wavfile as scipy_wavfile
+except ImportError:
+    scipy_wavfile = None
 
 FULL_BAND = 48_000
 ANALYSIS = 16_000
@@ -298,6 +305,29 @@ class StemConsumersTest(unittest.TestCase):
             genders.classify_speakers(path, transcript, classify, separated_dialogue=True)
         self.assertEqual(set(rates), {ANALYSIS, FULL_BAND})
 
+    def write_voice(self, rate, whine=0.0):
+        """A quiet 120 Hz voice, optionally under a loud 12.3 kHz whine above the pitch band."""
+        time = np.arange(round(3.5 * rate)) / rate
+        signal = 0.025 * np.sin(2 * np.pi * 120 * time) + whine * np.sin(2 * np.pi * 12_300 * time)
+        path = self.root / f"voice-{rate}-{whine}.wav"
+        write_wav(path, rate, samples=signal)
+        return path
+
+    def test_out_of_band_energy_does_not_become_a_voice_pitch(self):
+        from app.voice import genders
+
+        transcript = {**review(), "turns": review()["turns"][:1]}
+        transcript["turns"][0]["end"] = 3.5
+        male = lambda samples, rate: {"male": 1.0, "female": 0.0}
+        cases = [(ANALYSIS, 0.0), (FULL_BAND, 0.0), (FULL_BAND, 0.1), (44_100, 0.1)]
+        for rate, whine in cases:
+            with self.subTest(rate=rate, whine=whine):
+                path = self.write_voice(rate, whine)
+                self.assertAlmostEqual(genders.dialogue_pitches(path, transcript)["a"], 120, delta=2,
+                                       msg="A whine above the pitch band must not alias into it.")
+                self.assertEqual(genders.classify_speakers(path, transcript, male, separated_dialogue=True),
+                                 {"a": "male"})
+
     def test_the_gender_classifier_receives_16_khz(self):
         from types import ModuleType
 
@@ -411,6 +441,58 @@ class SeparateOriginalTest(unittest.TestCase):
                     np.testing.assert_allclose(render.soundtrack(original, "model.onnx", path), original * 0)
             self.assertEqual(render.soundtrack(original, "model.onnx", None).shape, original.shape)
         self.assertEqual(separate, ["model.onnx"] * 3)
+
+
+    def test_a_saved_soundtrack_with_a_malformed_header_is_separated_again(self):
+        from app.export import render
+
+        original = np.full((render.RATE, 2), 0.2, dtype=np.float32)
+        path = self.root / "soundtrack.wav"
+        separate = []
+        module = type("Separator", (), {"background": staticmethod(
+            lambda samples, model: separate.append(model) or samples * 0)})
+
+        def read(path):
+            raise struct.error("unpack requires a buffer of 4 bytes")
+
+        reader = self.wavfile()
+        reader.read = read
+        path.write_bytes(b"RIFF")
+        with patch.dict("sys.modules", {"scipy.io.wavfile": reader, "app.export.separate": module}), \
+                self.assertLogs(level="WARNING"):
+            np.testing.assert_allclose(render.soundtrack(original, "model.onnx", path), original * 0)
+        self.assertEqual(separate, ["model.onnx"])
+
+    @unittest.skipIf(scipy_wavfile is None, "SciPy is unavailable in this Python runtime")
+    def test_a_truncated_real_soundtrack_wav_is_separated_again(self):
+        from app.export import render
+
+        original = np.full((render.RATE // 10, 2), 0.2, dtype=np.float32)
+        whole = self.root / "whole.wav"
+        scipy_wavfile.write(whole, render.RATE, original * 0.25)
+        data = whole.read_bytes()
+        separate = []
+        module = type("Separator", (), {"background": staticmethod(
+            lambda samples, model: separate.append(model) or samples * 0)})
+        lengths = [*range(64), len(data) // 2, len(data) - 1]
+        with patch.dict("sys.modules", {"app.export.separate": module}), warnings.catch_warnings():
+            warnings.simplefilter("ignore", scipy_wavfile.WavFileWarning)
+            for length in lengths:
+                with self.subTest(length=length):
+                    path = self.root / f"soundtrack-{length}.wav"
+                    path.write_bytes(data[:length])
+                    with self.assertLogs(level="WARNING"):
+                        np.testing.assert_allclose(render.soundtrack(original, "model.onnx", path), original * 0)
+            np.testing.assert_allclose(render.soundtrack(original, "model.onnx", whole), original * 0.25)
+        self.assertEqual(separate, ["model.onnx"] * len(lengths), "Only the whole saved soundtrack is reused.")
+
+    def test_the_stem_and_the_separator_share_one_vocal_gain(self):
+        import inspect
+
+        from app.export import separate, stem
+
+        self.assertIs(stem.VOCAL_SCALE, separate.VOCAL_SCALE)
+        self.assertNotIn(repr(separate.VOCAL_SCALE), inspect.getsource(separate.background))
 
 
 if __name__ == "__main__":
