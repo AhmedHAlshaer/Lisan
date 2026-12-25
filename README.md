@@ -27,3 +27,9 @@ New drafts use the cached model offline. Strong matches are moved automatically
 and can be undone in Edit details; weaker matches are marked “Check speaker.”
 If the optional dependency or weights are missing, analysis logs a skip and
 continues. Existing drafts and reviews are not rechecked.
+
+The export uses the same cached model to confirm that each English line is its
+actor's voice before matching the Arabic take's tone to it. Install
+`speechbrain==1.1.2` into the `--export-python` environment too (the server
+passes it `--model-cache`). Without it the export still finishes, but every take
+keeps its own tone and `export-report.json` says why.

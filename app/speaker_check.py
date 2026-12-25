@@ -54,12 +54,33 @@ def eligible(turn, seconds):
     return turn["speakerId"] is not None and turn["end"] >= turn["start"] + seconds
 
 
+def unit_vectors(turns, embeddings):
+    """By turn ID, the unit embedding of each turn long enough to check."""
+    return {turn["id"]: vector for turn in turns
+            if eligible(turn, MIN_TURN_SECONDS) and turn["id"] in embeddings
+            and (vector := unit(embeddings[turn["id"]])) is not None}
+
+
+def reference(entries, excluded):
+    """The unit centroid of a speaker's anchor vectors other than turn `excluded`'s, or None without any."""
+    remaining = [anchor for key, anchor in entries if key != excluded]
+    return unit(sum(remaining)) if remaining else None
+
+
+def speaker_anchors(turns, vectors):
+    """Per speaker, the (turn ID, unit vector) of their turns long enough to stand for their voice."""
+    anchors = {}
+    for turn in turns:
+        if turn["id"] in vectors and eligible(turn, MIN_ANCHOR_SECONDS):
+            anchors.setdefault(turn["speakerId"], []).append((turn["id"], vectors[turn["id"]]))
+    return anchors
+
+
 def best_match(turn, vector, anchors):
     own = turn["speakerId"]
     scores = {}
     for speaker, entries in anchors.items():
-        remaining = [anchor for key, anchor in entries if key != turn["id"]]
-        if remaining and (centroid := unit(sum(remaining))) is not None:
+        if (centroid := reference(entries, turn["id"])) is not None:
             scores[speaker] = float(vector @ centroid)
     if own not in scores:
         return None
@@ -77,17 +98,8 @@ def best_match(turn, vector, anchors):
 
 def score_turns(turns, embeddings):
     """Evaluate every candidate against the same original speaker assignments."""
-    vectors, anchors = {}, {}
-    for turn in turns:
-        key = turn["id"]
-        if not eligible(turn, MIN_TURN_SECONDS) or key not in embeddings:
-            continue
-        vector = unit(embeddings[key])
-        if vector is None:
-            continue
-        vectors[key] = vector
-        if eligible(turn, MIN_ANCHOR_SECONDS):
-            anchors.setdefault(turn["speakerId"], []).append((key, vector))
+    vectors = unit_vectors(turns, embeddings)
+    anchors = speaker_anchors(turns, vectors)
     return [match for turn in turns if turn["id"] in vectors
             if (match := best_match(turn, vectors[turn["id"]], anchors)) is not None]
 

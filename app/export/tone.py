@@ -3,13 +3,15 @@
 Both signals' long-term average spectra are measured over their speech (Welch segments
 that carry speech), averaged into third-octave bands, and compared. The bounded difference
 is applied to the take as a zero-phase EQ, so its length and timing in the cue never change.
-Overall level is left to the export's loudness anchoring, which runs after this.
+Overall level is left to the export's loudness anchoring, which runs after this. A line is
+only copied when the speaker check (`actor.py`) confirms it is the actor's own voice.
 """
 
 from collections import namedtuple
 from math import log, log2
 
 from ..audio.activity import active_frames, frame_length, frame_power, reaches, speech_runs
+from .actor import unconfirmed_reason
 from .speech import FRAME_SECONDS, SPEECH_RANGE_DB
 
 # Third-octave bands (close to the ear's critical bands) from the lowest voice
@@ -42,13 +44,6 @@ VOICE_HIGH_HZ = 375
 # Windows for finding the valleys between harmonics, and the flanks either side of each bin:
 # wide enough to hold a harmonic of any voice.
 VALLEY_WINDOW_HZ = VOICE_HIGH_HZ
-# Pitch is searched from below 50 Hz mains, so hum is tracked on its own pitch rather than a stray peak.
-PITCH_LOW_HZ = 40
-# Pitch is also compared a syllable apart: intonation carries it that far, while noise only jitters each estimate.
-SYLLABLE_SECONDS = 0.25
-# Intonation keeps a voice's pitch gliding (the clean fixtures glide about 5 semitones a second); hum, beeps
-# and held notes stand still, measuring under 0.6 even with noise as loud as the hum.
-MIN_PITCH_GLIDE = 1
 # A noise bin's power is exponentially distributed, so its NOISE_PERCENTILE is this share of its mean.
 NOISE_QUANTILE_SHARE = -log(1 - NOISE_PERCENTILE / 100)
 # Voiced speech stands at least this far above its valleys (clean voices measure 4 dB or more);
@@ -89,26 +84,6 @@ def _spectra(segments, rate):
 
 def _segment_spectra(samples, rate):
     return _spectra(_segments(samples, rate), rate)
-
-
-def _pitch_semitones(segments, rate):
-    """Per segment, the strongest periodicity between PITCH_LOW_HZ and VOICE_HIGH_HZ, in semitones above 1 Hz.
-
-    The autocorrelation of a windowed segment tapers with lag, so a periodic sound peaks at its
-    own period rather than a multiple of it; a parabola through the peak resolves a fraction of a sample.
-    """
-    import numpy as np
-
-    size = segments.shape[1]
-    lags = np.fft.irfft(np.abs(np.fft.rfft(segments, 2 * size, axis=1)) ** 2, axis=1)
-    low, high = int(rate / VOICE_HIGH_HZ), int(np.ceil(rate / PITCH_LOW_HZ))
-    window = lags[:, low - 1:high + 2]
-    peak = 1 + np.argmax(window[:, 1:-1], axis=1)
-    rows = np.arange(len(window))
-    before, at, after = window[rows, peak - 1], window[rows, peak], window[rows, peak + 1]
-    curve = before - 2 * at + after
-    shift = np.clip(0.5 * (before - after) / np.where(curve < 0, curve, -np.inf), -0.5, 0.5)
-    return 12 * np.log2(rate / (low - 1 + peak + shift))
 
 
 def _flank_level(spectra, width):
@@ -154,12 +129,11 @@ def _harmonic_ratio(spectra, freqs):
     return power, 10 * np.log10(np.maximum(power, tiny) / np.maximum(noise, tiny))
 
 
-Segments = namedtuple("Segments", "power harmonic_db sounding hop_seconds pitch")
+Segments = namedtuple("Segments", "power harmonic_db sounding hop_seconds")
 
 
 def segment_analysis(samples, rate):
-    """Per Welch segment: speech-band power, harmonic ratio in dB, whether it is louder than digital
-    silence, and its pitch in semitones."""
+    """Per Welch segment: speech-band power, harmonic ratio in dB, and whether it is louder than digital silence."""
     import numpy as np
 
     segments = _segments(samples, rate)
@@ -168,8 +142,7 @@ def segment_analysis(samples, rate):
     # Parseval: a Hann-windowed segment's mean square is its one-sided spectrum's sum over this scale.
     mean_square = spectra.sum(axis=1) / (size * np.sum(np.hanning(size) ** 2) / 2)
     power, harmonic = _harmonic_ratio(spectra, freqs)
-    return Segments(power, harmonic, mean_square > 10 ** (SILENCE_FLOOR_DB / 10), (size // 2) / rate,
-                    _pitch_semitones(segments, rate))
+    return Segments(power, harmonic, mean_square > 10 ** (SILENCE_FLOOR_DB / 10), (size // 2) / rate)
 
 
 def _speech(segments):
@@ -183,28 +156,6 @@ def harmonic_db(segments):
 
     speech = _speech(segments)
     return float(np.median(segments.harmonic_db[speech])) if speech.any() else float("-inf")
-
-
-def _glide_over(segments, span):
-    """Median pitch movement between voiced speech segments `span` hops apart, in semitones a second; 0 without a pair."""
-    import numpy as np
-
-    voiced = _speech(segments) & (segments.harmonic_db >= MIN_HARMONIC_DB)
-    pairs = voiced[span:] & voiced[:-span]
-    if not pairs.any():
-        return 0.0
-    moves = np.abs(segments.pitch[span:] - segments.pitch[:-span])[pairs]
-    return float(np.median(moves) / (span * segments.hop_seconds))
-
-
-def pitch_glide(segments):
-    """How fast the pitch glides, in semitones a second, from one segment to the next and across a syllable.
-
-    A voice glides at both. Held notes stand still from segment to segment and only jump between
-    notes; noise over a steady hum jitters neighbouring estimates but cannot carry them a syllable.
-    """
-    syllable = max(1, round(SYLLABLE_SECONDS / segments.hop_seconds))
-    return min(_glide_over(segments, 1), _glide_over(segments, syllable))
 
 
 def pause_snr_db(segments):
@@ -243,8 +194,6 @@ def skip_reason(take, line, rate):
     segments = segment_analysis(line, rate)
     if harmonic_db(segments) < MIN_HARMONIC_DB:
         return "the original line has no voiced speech, only noise or effects"
-    if pitch_glide(segments) < MIN_PITCH_GLIDE:
-        return "the original line holds a steady pitch, as hum or a tone does, not speech"
     snr = pause_snr_db(segments)
     if snr is not None and snr < MIN_SNR_DB:
         return "the original line is too noisy to measure"
@@ -288,9 +237,12 @@ def apply_curve(samples, curve, rate):
     return filtered[pad:pad + len(samples)].astype(samples.dtype)
 
 
-def match_tone(take, line, rate):
-    """Return (take shaped toward `line`, None), or (the take unchanged, the reason it was skipped)."""
-    reason = skip_reason(take, line, rate)
+def match_tone(take, line, rate, actor_score):
+    """Return (take shaped toward `line`, None), or (the take unchanged, the reason it was skipped).
+
+    `actor_score` is the speaker check's score for `line` (None without one); see actor.py.
+    """
+    reason = skip_reason(take, line, rate) or unconfirmed_reason(actor_score)
     if reason:
         return take, reason
     return apply_curve(take, tone_curve(take, line, rate), rate), None

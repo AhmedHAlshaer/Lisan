@@ -83,6 +83,8 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
+    # The analysis model cache, whose ECAPA speaker model confirms each line before export tone-matches it.
+    speaker_model_cache: Path | None = None
     # Speaker genders kept for this server session only: a classification the disk cache could
     # not hold, or the empty result of a classifier that could not run (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -366,9 +368,10 @@ class LocalStages:
             raise ValueError("The local export stage is unavailable in this checkout.") from error
         if self.separator_model is None or not self.separator_model.is_file():
             raise ValueError("Set --separator-model to the installed voice-separation ONNX model and try again.")
+        speaker_model = ("--speaker-model-cache", self.speaker_model_cache) if self.speaker_model_cache else ()
         output = self.run(self.export_python, "export", original, job / "review.json",
                           job / "voice.json", dialect, job, "--separator-model",
-                          self.separator_model, timeout=900)
+                          self.separator_model, *speaker_model, timeout=900)
         return validate_export(json.loads(output), review, dialect, job)
 
     @staticmethod

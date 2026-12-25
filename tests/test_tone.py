@@ -123,9 +123,9 @@ class FakeEncoder:
         self.voices = []
         self.calls = []
 
-    def actor(self, *recordings):
-        """Register recordings of one actor; return their shared voice vector."""
-        vector = self.rng.standard_normal(EMBEDDING_SIZE)
+    def actor(self, *recordings, vector=None):
+        """Register recordings of one actor (a new one, or the one with `vector`); return their voice vector."""
+        vector = self.rng.standard_normal(EMBEDDING_SIZE) if vector is None else vector
         self.voices.extend((actor.resample(recording, RATE), vector) for recording in recordings)
         return vector
 
@@ -323,7 +323,7 @@ class ActorEvidenceTests(unittest.TestCase):
 
     def test_only_lines_long_enough_to_hold_a_voice_are_references(self):
         self.encode.actor(self.lines["a1"], self.lines["a2"])
-        short = [dict(turn, end=turn["start"] + 1.0) if turn["id"] == "a2" else turn for turn in self.turns]
+        short = [dict(turn, end=turn["start"] + 1.0) if turn["id"] in ("a2", "a3") else turn for turn in self.turns]
         self.assertIsNone(self.scores(short)["a1"], "a 1 s line is too short to stand for the voice")
 
     def test_without_a_speaker_model_there_is_no_evidence(self):
@@ -407,7 +407,7 @@ class ExportHarness(unittest.TestCase):
         self.place(0.5, voice(2.0, bright=True, seed=1))
         self.place(4.5, voice(2.0, bright=True, seed=4))
         self.encoder = FakeEncoder()
-        self.encoder.actor(voice(2.0, bright=True, seed=1), voice(2.0, bright=True, seed=4))
+        self.actor_voice = self.encoder.actor(voice(2.0, bright=True, seed=1), voice(2.0, bright=True, seed=4))
         self.model_cache = self.job / "hf-cache"
 
     seconds = 7.0
@@ -523,7 +523,7 @@ class RenderToneTests(ExportHarness):
                 line = padded(tight_voice(1.5), where)
                 self.original[round(0.5 * RATE):round(2.5 * RATE)] = 0
                 self.place(0.5, line)
-                self.encoder.actor(line)
+                self.encoder.actor(line, vector=self.actor_voice)
                 placed = self.export()
                 self.assertEqual(self.report()["matched"], ["t1"])
                 self.assertGreater(high_share_db(placed["t1"]) - high_share_db(self.audio["t1.wav"]), 6)
