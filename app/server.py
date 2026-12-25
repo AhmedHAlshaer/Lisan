@@ -145,6 +145,11 @@ class IntakeServer(ThreadingHTTPServer):
             return None
         return "The local speech models are unavailable. Check " + ", ".join(missing) + "."
 
+    def setup_problems(self):
+        """What this machine still needs before a clip can be analyzed and dubbed, each with its fix."""
+        return [reason for reason in (self.analysis_unavailable_reason(), self.dub_jobs.unavailable_reason())
+                if reason is not None]
+
     def analyze_upload(self, upload_id):
         working = self.work_dir / upload_id
         audio = working / "analysis.wav"
@@ -542,6 +547,8 @@ def main():
                           args.model_cache.absolute(), args.review_dir.absolute(),
                           dub_stages=dub_stages) as server:
             print(f"Language Converter · http://127.0.0.1:{server.server_port}", flush=True)
+            for problem in server.setup_problems():
+                print(f"Setup needed: {problem}", file=sys.stderr, flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

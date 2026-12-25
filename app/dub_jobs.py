@@ -88,6 +88,11 @@ class LocalStages:
     # not hold, or the empty result of a classifier that could not run (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
+    @staticmethod
+    def unavailable_reason():
+        """Why no dub can start on this machine, with the command that fixes it, or None."""
+        return dialect_local.missing_prerequisites()
+
     def adapt(self, review, dialect, *, wav=None):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
         genders = self.find_genders(wav, review) if wav is not None else None
@@ -522,6 +527,7 @@ class DubJobs:
             if key in self.by_revision:
                 return self.by_revision[key].snapshot()
             self.check_idle()
+            self.check_ready()
             check_dub_timeline(review["turns"])
             job_id = uuid.uuid4().hex
             directory = upload / job_id
@@ -585,12 +591,23 @@ class DubJobs:
                 if job.adapted and any(line["issues"] for line in job.adapted["lines"]):
                     raise DubError("Confirm every flagged Arabic line before generating voices.", HTTPStatus.CONFLICT)
                 self.check_idle()
+                if not job.adapted:
+                    self.check_ready()
                 self.launch(job, "voice" if job.adapted else "adapting")
             return HTTPStatus.ACCEPTED, job.snapshot()
 
     def check_idle(self):
         if self.running:
             raise DubBusy()
+
+    def unavailable_reason(self):
+        """Why the stages cannot dub on this machine, or None; test stages need no setup."""
+        return self.stages.unavailable_reason() if hasattr(self.stages, "unavailable_reason") else None
+
+    def check_ready(self):
+        reason = self.unavailable_reason()
+        if reason is not None:
+            raise DubError(reason, HTTPStatus.SERVICE_UNAVAILABLE)
 
     def launch(self, job, stage):
         job.stage, job.error = stage, None

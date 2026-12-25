@@ -261,6 +261,7 @@ class QuickDubs:
                 raise DubError("This video is already being dubbed.", HTTPStatus.CONFLICT)
             if self.dub_jobs.running:
                 raise DubBusy()
+            self.dub_jobs.check_ready()
             run = QuickRun([DialectRun(dialect) for dialect in dialects])
             self.runs[upload_id] = run
         Thread(target=self.run, args=(upload_id, run), daemon=True).start()

@@ -230,6 +230,9 @@ class FakeJobs:
         self.calls = []
         self.state = {}
 
+    def check_ready(self):
+        pass  # the scripted stages need no local models
+
     def start(self, upload_id, data):
         dialect = data["dialect"]
         self.calls.append(("start", dialect))
