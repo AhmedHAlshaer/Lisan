@@ -10,6 +10,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from app.gender_labels import GENDERS
+
 # OmniVoice voice-design ages and pitches, most natural for a lead first.
 _STYLES = {
     "male": [("middle-aged", "low"), ("young adult", "moderate"), ("elderly", "low"), ("young adult", "low"),
@@ -53,28 +55,34 @@ VOICES_DIR = "designed-voices"
 def validate_genders(genders, review):
     speakers = {turn["speakerId"] for turn in review["turns"]}
     if (not isinstance(genders, dict) or not genders.keys() <= speakers
-            or any(gender not in ("male", "female") for gender in genders.values())):
+            or any(gender not in GENDERS for gender in genders.values())):
         raise ValueError("Invalid speaker genders for this transcript.")
     return genders
 
 
-def speaker_gender_shares(signal, rate, turns, classify):
-    """Return each speaker's duration-weighted classifier probabilities.
+def line_votes(signal, rate, turns, classify):
+    """Yield (speakerId, seconds, classifier probabilities) for each line long and clean enough to judge.
 
     Overlapping turns (another voice may be louder) and turns too short to judge do not vote.
     """
-    votes = {}
     for turn in turns:
         seconds = turn["end"] - turn["start"]
         samples = signal[round(turn["start"] * rate):round(turn["end"] * rate)]
         if turn.get("overlap") or seconds < MIN_TURN_SECONDS or len(samples) < MIN_TURN_SECONDS * rate:
             continue
         scores = classify(samples, rate) or {}
-        tally = votes.setdefault(turn["speakerId"], {"male": 0.0, "female": 0.0})
+        yield turn["speakerId"], seconds, {label: max(0.0, float(scores.get(label, 0.0))) for label in GENDERS}
+
+
+def speaker_gender_shares(votes):
+    """Return each speaker's duration-weighted classifier probabilities from line_votes."""
+    tallies = {}
+    for speaker, seconds, scores in votes:
+        tally = tallies.setdefault(speaker, dict.fromkeys(GENDERS, 0.0))
         for label in tally:
-            tally[label] += max(0.0, float(scores.get(label, 0.0))) * seconds
+            tally[label] += scores[label] * seconds
     return {speaker: {label: score / total for label, score in tally.items()}
-            for speaker, tally in votes.items() if (total := sum(tally.values())) > 0}
+            for speaker, tally in tallies.items() if (total := sum(tally.values())) > 0}
 
 
 def gender_vote(shares, minimum):

@@ -24,9 +24,9 @@ class GenderTests(unittest.TestCase):
     def test_votes_are_weighted_by_duration_and_short_turns_are_skipped(self):
         turns = [turn("a", 0.0, 3.0), turn("a", 3.0, 3.4), turn("a", 4.0, 5.0), turn("b", 6.0, 8.0),
                  turn("c", 9.0, 9.3)]
-        # Turn a@4 sounds female, but a's long turn outweighs it; a@3 is too short to judge.
+        # Turn a@4 leans female (not strongly), but a's long turn outweighs it; a@3 is too short to judge.
         scores = {0.0: {"male": 0.9, "female": 0.1}, 3.0: {"male": 0.0, "female": 1.0},
-                  4.0: {"male": 0.2, "female": 0.8}, 6.0: {"male": 0.1, "female": 0.9}}
+                  4.0: {"male": 0.3, "female": 0.7}, 6.0: {"male": 0.1, "female": 0.9}}
         calls = []
 
         def classify(samples, rate):
