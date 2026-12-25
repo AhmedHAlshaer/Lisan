@@ -19,7 +19,8 @@ def main():
     args = parser.parse_args()
     try:
         result = export_dub(args.source, read_json(args.review), read_json(args.takes),
-                            args.dialect, args.job_dir, separator_model=args.separator_model)
+                            args.dialect, args.job_dir, separator_model=args.separator_model,
+                            inputs=(args.review, args.takes))
     except (OSError, ValueError) as error:
         parser.exit(1, f"Export failed: {error}\n")
     print(json.dumps(result))

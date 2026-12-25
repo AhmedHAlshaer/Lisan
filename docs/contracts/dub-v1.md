@@ -38,6 +38,7 @@ and the accepted takes. It rejects mismatched manifests and missing required
 takes before writing the final file. Its success manifest also has `videoPath`
 (the playable dubbed MP4) and `duration`. Next to the MP4 it writes `export-report.json`,
 which lists the lines whose tone was matched to the original actor and the
-lines skipped, with a reason for each. On failure, the browser receives an
+lines skipped, with a reason for each. Neither file ever overwrites an input,
+and a failure to save either leaves the previous dub and report in place. On failure, the browser receives an
 actionable error and the reviewed transcript remains available. The browser
 serves the finished file for preview and download.

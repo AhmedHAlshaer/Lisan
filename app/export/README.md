@@ -41,10 +41,26 @@ are measured over their speech frames, averaged into third-octave bands from
 difference, capped at 9 dB per band and applied at full strength, becomes a
 zero-phase EQ, so the take keeps its length and timing. A line is left as is
 when the Arabic take is silent, when the English line has under 0.5 s of
-speech, or when its pauses are within 15 dB of its speech (too noisy to
-measure). The export writes `export-report.json` next to `dubbed.mp4` with the
+speech, when it has no voiced speech (only noise or effects), or when its
+pauses are within 15 dB of its speech (too noisy to measure).
+
+Voiced speech is recognised by the valleys between its harmonics: in each
+375 Hz window of every 85 ms segment, the quietest tenth of the bins, measured
+against the mean level on either side, shows how far below the harmonics
+steady noise would sit. Noise and effects fill the valleys, whether steady,
+decaying or in bursts, and measure about 0 dB; a line whose median speech
+segment is under 2 dB is not voiced. Noise is judged only from real pauses:
+unvoiced stretches of at least 0.25 s near the line's quietest level. Digital
+silence is not a pause, gaps between syllables are too short to be one, and
+a steady vowel is voiced, so a tightly cut line, or one padded with silence,
+gives no evidence of noise either way.
+
+The export writes `export-report.json` next to `dubbed.mp4` with the
 source identity and `toneMatch`: the `matched` turn IDs and the `skipped`
-lines, each with `turnId`, `start` and `reason`.
+lines, each with `turnId`, `start` and `reason`. The report is refused if its
+path is an input (source, takes, separator model, review or takes manifest)
+or a folder, and it is saved before the MP4: if either cannot be saved, the
+previous dub and report stay as they were.
 
 Each speaker's median take loudness is anchored to the original dialogue in the
 reviewed windows. Individual takes are corrected toward that anchored median

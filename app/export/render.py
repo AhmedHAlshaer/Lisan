@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import subprocess
 import warnings
 from math import ceil, gcd
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
+from .speech import FRAME_SECONDS, SPEECH_RANGE_DB
 from .tone import match_tone
 
 RATE = 48_000
@@ -23,10 +25,7 @@ AAC_RETRY_PEAK_TARGET = 0.97
 # Boosting also raises noise, so boosts are limited more tightly than cuts.
 MAX_LEVEL_BOOST = 10 ** (12 / 20)
 MAX_LEVEL_CUT = 10 ** (30 / 20)
-LEVEL_FRAME_SECONDS = 0.02
 LOUDNESS_TOLERANCE_DB = 0.5
-# Frames this far below a signal's loudest frame are pauses, not speech, when measuring level.
-ACTIVE_RANGE_DB = 30
 BED_FADE_SECONDS = 0.015
 OUTPUT_NAME = "dubbed.mp4"
 REPORT_NAME = "export-report.json"
@@ -115,11 +114,11 @@ def _check_peak(samples, message):
 
 
 def speech_level(samples):
-    """RMS over the frames that carry speech (within ACTIVE_RANGE_DB of the loudest), or 0."""
+    """RMS over the frames that carry speech (within SPEECH_RANGE_DB of the loudest), or 0."""
     import numpy as np
 
-    power = frame_power(samples, RATE, LEVEL_FRAME_SECONDS, whole_frames_only=True)
-    active = active_frames(power, ACTIVE_RANGE_DB)
+    power = frame_power(samples, RATE, FRAME_SECONDS, whole_frames_only=True)
+    active = active_frames(power, SPEECH_RANGE_DB)
     return float(np.sqrt(power[active].mean())) if active.any() else 0.0
 
 
@@ -281,10 +280,41 @@ def _source_audio(samples, info):
     return timeline
 
 
-def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model):
-    """Return the v1 manifest after verifying and atomically publishing dubbed.mp4.
+def _check_outputs(outputs, inputs):
+    """Refuse outputs that would overwrite an input, or that a folder already occupies."""
+    if {path.resolve() for path in outputs} & {Path(path).resolve() for path in inputs}:
+        raise ValueError("Use a separate output job directory for the dubbed MP4.")
+    for path in outputs:
+        if path.exists() and not path.is_file():
+            raise ValueError(f"Remove the folder named {path.name} from the job directory; "
+                             "the export writes a file there.")
 
-    Use an isolated job directory per export. The source and review are read-only.
+
+def _publish(report, report_target, candidate, target):
+    """Replace the report, then the MP4, each atomically; if either fails, put the previous report back.
+
+    The MP4 goes last, so a report that cannot be saved never costs the previous dub.
+    """
+    previous = report.with_name(f"previous-{report_target.name}")
+    if report_target.is_file():
+        shutil.copy2(report_target, previous)
+    try:
+        report.replace(report_target)
+        candidate.replace(target)
+    except OSError as error:
+        if previous.exists():
+            previous.replace(report_target)
+        else:
+            report_target.unlink(missing_ok=True)
+        raise ValueError("The export could not be saved in the job directory. "
+                         "Check free space and permissions.") from error
+
+
+def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, inputs=()):
+    """Return the v1 manifest after verifying and atomically publishing dubbed.mp4 and its report.
+
+    Use an isolated job directory per export. The source and review are read-only; `inputs`
+    names any other files the caller read (such as manifests), which the export never overwrites.
     Caller-facing failures are ValueErrors and leave any prior export intact.
     """
     job_dir = Path(job_dir).resolve()
@@ -295,10 +325,8 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
     slot_ends = {turn["id"]: turns[i + 1]["start"] if i + 1 < len(turns) else turn["end"]
                  for i, turn in enumerate(turns)}
     target, report_target = job_dir / OUTPUT_NAME, job_dir / REPORT_NAME
-    outputs = {target.resolve(), report_target.resolve()}
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
-    if outputs & {source, *(path.resolve() for path in audio_paths)}:
-        raise ValueError("Use a separate output job directory for the dubbed MP4.")
+    _check_outputs((target, report_target), (source, separator_model, *audio_paths, *inputs))
     try:
         with source.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -386,6 +414,5 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
                 gain = AAC_RETRY_PEAK_TARGET / error.peak
             else:
                 break
-        candidate.replace(target)
-        report.replace(report_target)
+        _publish(report, report_target, candidate, target)
     return {**source_identity(review, dialect), "videoPath": OUTPUT_NAME, "duration": result["duration"]}

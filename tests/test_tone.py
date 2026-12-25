@@ -52,13 +52,16 @@ def speech_like(seconds, *, bright, seed=0, amplitude=0.1):
 
 
 def harmonics(seconds, *, bright=True, seed=0, f0=VOICE_HZ, swing=PITCH_SWING):
-    """A voiced sound: harmonics up to 12 kHz of a pitch moving `swing` either way, bright or dull (as above)."""
+    """A voiced sound: harmonics up to 12 kHz of a pitch moving `swing` either way.
+
+    Bright harmonics fall 6 dB per octave, as a voice's do; dull ones are also low-passed at 800 Hz.
+    """
     rng = np.random.default_rng(seed)
     t = np.arange(round(seconds * RATE)) / RATE
     phase = 2 * np.pi * np.cumsum(f0 * (1 + swing * np.sin(2 * np.pi * PITCH_RATE_HZ * t + seed))) / RATE
     wave = np.zeros_like(t)
     for k in range(1, int(tone.BAND_HIGH_HZ / (f0 * (1 + swing)))):
-        gain = 1.0 if bright else 1 / (1 + (k * f0 / 800) ** 2)
+        gain = (1.0 if bright else 1 / (1 + (k * f0 / 800) ** 2)) / k
         wave += gain * np.sin(k * phase + rng.uniform(0, 2 * np.pi))
     return wave
 
@@ -179,10 +182,12 @@ class NoiseCheckTests(unittest.TestCase):
                     self.assertIsNone(tone.skip_reason(self.take, padded(line, where), RATE))
 
     def test_noise_or_an_effect_alone_is_not_voiced_speech_even_with_silence_around_it(self):
-        count = RATE
+        count = round(1.5 * RATE)
         t = np.arange(count) / RATE
         rng = np.random.default_rng(3)
-        rumble = np.fft.irfft(np.fft.rfft(rng.standard_normal(count)) / np.sqrt(1 + (np.fft.rfftfreq(count, 1 / RATE) / 150) ** 8), count)
+        # Rumble below 150 Hz falling 24 dB per octave: a steep band edge must not pass for a harmonic valley.
+        steep = 1 / np.sqrt(1 + (np.fft.rfftfreq(count, 1 / RATE) / 150) ** 8)
+        rumble = np.fft.irfft(np.fft.rfft(rng.standard_normal(count)) * steep, count)
         sounds = {"white": shaped_noise(count, rng), "pink": shaped_noise(count, rng, color=1),
                   "brown": shaped_noise(count, rng, color=2), "low rumble": rumble,
                   "dull": shaped_noise(count, rng, bright=False)}
@@ -216,8 +221,8 @@ class NoiseCheckTests(unittest.TestCase):
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
-class RenderToneTests(unittest.TestCase):
-    """export_dub applies tone match before placing takes, then still anchors loudness."""
+class ExportHarness(unittest.TestCase):
+    """A two-line export with fake media tools: a bright English line under t1, silence under t2."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -286,6 +291,21 @@ class RenderToneTests(unittest.TestCase):
                 render.export_dub(self.source, self.review, self.takes, "egyptian", self.job, separator_model=self.model)
         return dict((cue["turnId"], samples) for cue, samples in placed)
 
+    def previous_export(self):
+        """A prior dub and report the next export must leave alone if it fails."""
+        (self.job / render.OUTPUT_NAME).write_bytes(b"previous dub")
+        (self.job / render.REPORT_NAME).write_bytes(b"previous report")
+
+    def assert_previous_export_kept(self, report=b"previous report"):
+        self.assertEqual((self.job / render.OUTPUT_NAME).read_bytes(), b"previous dub")
+        if report is not None:
+            self.assertEqual((self.job / render.REPORT_NAME).read_bytes(), report)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class RenderToneTests(ExportHarness):
+    """export_dub applies tone match before placing takes, then still anchors loudness."""
+
     def test_takes_are_tone_matched_then_anchored_to_the_dialogue_level(self):
         placed = self.export()
         anchor = render.dialogue_level(self.original, np.zeros_like(self.original), [(0.5, 2.5), (3.0, 4.0)])
@@ -306,23 +326,9 @@ class RenderToneTests(unittest.TestCase):
         self.assertIn("too little speech", skipped["reason"])
 
 
-    def previous_export(self):
-        """A prior dub and report the next export must leave alone if it fails."""
-        (self.job / render.OUTPUT_NAME).write_bytes(b"previous dub")
-        (self.job / render.REPORT_NAME).write_bytes(b"previous report")
-
-    def assert_previous_export_kept(self, report=b"previous report"):
-        self.assertEqual((self.job / render.OUTPUT_NAME).read_bytes(), b"previous dub")
-        if report is not None:
-            self.assertEqual((self.job / render.REPORT_NAME).read_bytes(), report)
-
-
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
-class ReportPublishTests(RenderToneTests):
+class ReportPublishTests(ExportHarness):
     """The report sidecar never destroys a prior output or an input (#166 R2)."""
-
-    test_takes_are_tone_matched_then_anchored_to_the_dialogue_level = None
-    test_the_export_report_lists_skipped_lines_with_the_reason = None
 
     def test_a_folder_at_the_report_path_fails_before_the_previous_dub_is_replaced(self):
         (self.job / render.OUTPUT_NAME).write_bytes(b"previous dub")
@@ -339,8 +345,8 @@ class ReportPublishTests(RenderToneTests):
                 self.previous_export()
 
                 def replace(path, target):
-                    # Only the final move of a new file into the job directory fails.
-                    if Path(target).name == failing and path.parent != self.job:
+                    # Only moving the new file into the job directory fails; putting back the previous one works.
+                    if path.name == Path(target).name == failing and path.parent != self.job:
                         raise OSError("disk full")
                     return real_replace(path, target)
 
@@ -363,28 +369,16 @@ class ReportPublishTests(RenderToneTests):
                 command.main()
             self.assertEqual(stopped.exception.code, 1)
 
-        def as_report(path):
-            path.replace(report)
-            return report
-
-        cases = {
-            "separator model": lambda: cli(review, takes, model=as_report(self.model)),
-            "review": lambda: cli(as_report(review), takes),
-            "takes manifest": lambda: cli(review, as_report(takes)),
-        }
-        for name, call in cases.items():
+        contents = {self.model: "model bytes", review: json.dumps(self.review), takes: json.dumps(self.takes)}
+        for name, moved in (("separator model", self.model), ("review", review), ("takes manifest", takes)):
             with self.subTest(input=name):
-                for path, content in ((review, json.dumps(self.review)), (takes, json.dumps(self.takes)),
-                                      (self.model, "model bytes")):
+                for path, content in contents.items():
                     path.write_text(content, encoding="utf-8")
-                report.unlink(missing_ok=True)
-                self.export(call)
+                moved.replace(report)
+                given = {**{path: path for path in contents}, moved: report}
+                self.export(lambda: cli(given[review], given[takes], model=given[self.model]))
+                self.assertEqual(report.read_text(encoding="utf-8"), contents[moved], "the input is unchanged")
                 self.assertFalse((self.job / render.OUTPUT_NAME).exists())
-                self.assertIn(report.read_text(encoding="utf-8"),
-                              (json.dumps(self.review), json.dumps(self.takes), "model bytes"),
-                              "the input at the report path is unchanged")
-                self.assertNotIn("toneMatch", report.read_text(encoding="utf-8"))
-
 
 if __name__ == "__main__":
     unittest.main()
