@@ -19,20 +19,73 @@ RATE = render.RATE
 BURST_SECONDS = 0.3
 # Above this the dull fixture has almost no energy and the bright one has most of it.
 HIGH_HZ = 4_000
+# A speaking pitch between typical male and female voices.
+VOICE_HZ = 140
+# Fixture pitch moves this much either way, twice a second, as intonation does.
+PITCH_SWING, PITCH_RATE_HZ = 0.05, 2
+# Syllable rate of the tightly cut fixture, whose level swells and dips but never falls silent.
+SWELL_HZ = 4
+# Silence some cue windows carry around a line.
+PADDING_SECONDS = 0.25
 
 
-def speech_like(seconds, *, bright, seed=0, amplitude=0.1, noise=0.0):
-    """Stereo noise bursts with a bright (flat) or dull (low-passed at 800 Hz) spectrum."""
-    rng = np.random.default_rng(seed)
-    count = round(seconds * RATE)
+def stereo(wave, amplitude):
+    return np.repeat((wave * amplitude / np.sqrt(np.mean(wave ** 2)))[:, None], 2, axis=1).astype("float32")
+
+
+def shaped_noise(count, rng, *, bright=True, color=0):
+    """Noise with a bright (flat) or dull (low-passed at 800 Hz) spectrum, tilted down `color` x 3 dB/octave."""
     freqs = np.fft.rfftfreq(count, 1 / RATE)
-    shape = np.ones_like(freqs) if bright else 1 / (1 + (freqs / 800) ** 2)
-    voice = np.fft.irfft(np.fft.rfft(rng.standard_normal(count)) * shape, count)
+    shape = (np.ones_like(freqs) if bright else 1 / (1 + (freqs / 800) ** 2)) / np.maximum(freqs, 20) ** (color / 2)
+    return np.fft.irfft(np.fft.rfft(rng.standard_normal(count)) * shape, count)
+
+
+def bursts(count):
     t = np.arange(count) / RATE
-    voice *= np.maximum(0, np.sin(2 * np.pi * t / BURST_SECONDS)) ** 2
-    voice *= amplitude / np.sqrt(np.mean(voice ** 2))
-    voice += noise * rng.standard_normal(count)
-    return np.repeat(voice[:, None], 2, axis=1).astype("float32")
+    return np.maximum(0, np.sin(2 * np.pi * t / BURST_SECONDS)) ** 2
+
+
+def speech_like(seconds, *, bright, seed=0, amplitude=0.1):
+    """Stereo noise bursts with a bright or dull spectrum: enough for the curve arithmetic, which ignores voicing."""
+    count = round(seconds * RATE)
+    return stereo(shaped_noise(count, np.random.default_rng(seed), bright=bright) * bursts(count), amplitude)
+
+
+def harmonics(seconds, *, bright=True, seed=0, f0=VOICE_HZ, swing=PITCH_SWING):
+    """A voiced sound: harmonics up to 12 kHz of a pitch moving `swing` either way, bright or dull (as above)."""
+    rng = np.random.default_rng(seed)
+    t = np.arange(round(seconds * RATE)) / RATE
+    phase = 2 * np.pi * np.cumsum(f0 * (1 + swing * np.sin(2 * np.pi * PITCH_RATE_HZ * t + seed))) / RATE
+    wave = np.zeros_like(t)
+    for k in range(1, int(tone.BAND_HIGH_HZ / (f0 * (1 + swing)))):
+        gain = 1.0 if bright else 1 / (1 + (k * f0 / 800) ** 2)
+        wave += gain * np.sin(k * phase + rng.uniform(0, 2 * np.pi))
+    return wave
+
+
+def voice(seconds, *, bright, seed=0, amplitude=0.1):
+    """Stereo voiced syllables: bursts of harmonics, as in speech_like, with silence between them."""
+    wave = harmonics(seconds, bright=bright, seed=seed)
+    return stereo(wave * bursts(len(wave)), amplitude)
+
+
+def tight_voice(seconds=1.0, *, f0=VOICE_HZ, swell=True):
+    """A tightly cut voiced line: its level swells and dips with each syllable (about 9 dB) but has no pause."""
+    wave = harmonics(seconds, f0=f0)
+    t = np.arange(len(wave)) / RATE
+    return stereo(wave * (0.6 + 0.4 * np.sin(2 * np.pi * SWELL_HZ * t)) if swell else wave, 0.1)
+
+
+def with_noise(line, noise_db, *, seed=7):
+    """`line` plus steady pink noise `noise_db` below its RMS, everywhere including its pauses."""
+    noise = stereo(shaped_noise(len(line), np.random.default_rng(seed), color=1), 1)
+    return line + noise * float(np.sqrt(np.mean(line ** 2))) * 10 ** (-noise_db / 20)
+
+
+def padded(line, where):
+    silence = np.zeros((round(PADDING_SECONDS * RATE), 2), dtype=line.dtype)
+    return {"none": line, "after": np.concatenate([line, silence]),
+            "both": np.concatenate([silence, line, silence])}[where]
 
 
 def high_share_db(samples):
@@ -74,12 +127,12 @@ class ToneCurveTests(unittest.TestCase):
 class MatchToneTests(unittest.TestCase):
     def test_a_dull_take_matched_toward_a_bright_line_gains_high_band_energy(self):
         take = speech_like(1.5, bright=False)
-        matched, reason = tone.match_tone(take, speech_like(2.0, bright=True, seed=1), RATE)
+        matched, reason = tone.match_tone(take, voice(2.0, bright=True, seed=1), RATE)
         self.assertIsNone(reason)
         self.assertGreater(high_share_db(matched) - high_share_db(take), 6)
 
     def test_length_sample_count_and_timing_are_unchanged(self):
-        line = speech_like(2.0, bright=True, seed=1)
+        line = voice(2.0, bright=True, seed=1)
         for count in (RATE + 1, 30_011):  # odd lengths, one shorter than a second
             with self.subTest(count=count):
                 take = speech_like(count / RATE, bright=False)
@@ -95,27 +148,71 @@ class MatchToneTests(unittest.TestCase):
 
     def test_skips_a_line_with_too_little_active_speech(self):
         take = speech_like(1.5, bright=False)
-        short = speech_like(0.6, bright=True)  # two bursts, about 0.27 s of speech
+        short = voice(0.6, bright=True)  # two bursts, about 0.27 s of speech
         for line in (short, np.zeros((RATE, 2), dtype="float32")):
             same, reason = tone.match_tone(take, line, RATE)
             self.assertIs(same, take)
             self.assertIn("too little speech", reason)
 
-    def test_skips_a_line_too_noisy_to_measure_but_not_a_slightly_noisy_one(self):
-        take = speech_like(1.5, bright=False)
-        for noise in (0.1, 1.0):  # separation residue as loud as the speech, or a steady hiss
-            line = speech_like(2.0, bright=True, noise=noise)
-            same, reason = tone.match_tone(take, line, RATE)
-            self.assertIs(same, take)
-            self.assertIn("too noisy", reason)
-        _, reason = tone.match_tone(take, speech_like(2.0, bright=True, noise=0.003), RATE)
-        self.assertIsNone(reason, "residue 30 dB down is still measurable")
-
     def test_skips_a_silent_take(self):
         silent = np.zeros((RATE, 2), dtype="float32")
-        same, reason = tone.match_tone(silent, speech_like(2.0, bright=True), RATE)
+        same, reason = tone.match_tone(silent, voice(2.0, bright=True), RATE)
         self.assertIs(same, silent)
         self.assertIn("silent", reason)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class NoiseCheckTests(unittest.TestCase):
+    """Noise is judged from real pauses, and only voiced speech counts as a line to measure (#166 R1)."""
+
+    def setUp(self):
+        self.take = speech_like(1.5, bright=False)
+
+    def test_clean_voiced_speech_is_measured_whether_tightly_cut_or_padded_with_silence(self):
+        # No pause is no evidence of noise, and silence around a line is not a noisy pause.
+        lines = {f"tight {f0} Hz": tight_voice(f0=f0) for f0 in (100, 150, 230)}
+        lines["steady vowel"] = tight_voice(swell=False)
+        lines["syllables with silent gaps"] = voice(1.5, bright=True)
+        for name, line in lines.items():
+            for where in ("none", "after", "both"):
+                with self.subTest(line=name, padding=where):
+                    self.assertIsNone(tone.skip_reason(self.take, padded(line, where), RATE))
+
+    def test_noise_or_an_effect_alone_is_not_voiced_speech_even_with_silence_around_it(self):
+        count = RATE
+        t = np.arange(count) / RATE
+        rng = np.random.default_rng(3)
+        rumble = np.fft.irfft(np.fft.rfft(rng.standard_normal(count)) / np.sqrt(1 + (np.fft.rfftfreq(count, 1 / RATE) / 150) ** 8), count)
+        sounds = {"white": shaped_noise(count, rng), "pink": shaped_noise(count, rng, color=1),
+                  "brown": shaped_noise(count, rng, color=2), "low rumble": rumble,
+                  "dull": shaped_noise(count, rng, bright=False)}
+        envelopes = {"steady": np.ones(count), "decaying": np.exp(-6 * t), "in bursts": bursts(count)}
+        for sound, wave in sounds.items():
+            for shape, envelope in envelopes.items():
+                for where in ("none", "after", "both"):
+                    with self.subTest(sound=sound, envelope=shape, padding=where):
+                        line = padded(stereo(wave * envelope, 0.1), where)
+                        same, reason = tone.match_tone(self.take, line, RATE)
+                        self.assertIs(same, self.take)
+                        self.assertIn("no voiced speech", reason)
+
+    def test_pauses_carrying_noise_close_to_the_speech_are_too_noisy(self):
+        # Words of 0.5 s with 0.4 s pauses, the way residue under a separated line shows between words.
+        word, pause = round(0.5 * RATE), round(0.4 * RATE)
+        speech = tight_voice(2.3)
+        speech[(np.arange(len(speech)) % (word + pause)) >= word] = 0
+        for where in ("none", "both"):
+            with self.subTest(padding=where):
+                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 10), where), RATE)
+                self.assertIn("too noisy", reason)
+                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 30), where), RATE)
+                self.assertIsNone(reason, "residue 30 dB down is still measurable")
+
+    def test_the_noise_check_needs_a_pause_to_hear_the_noise_in(self):
+        # The same 10 dB residue under a tightly cut line leaves no pause to measure it in;
+        # the voice still shows between its harmonics, so the line is matched.
+        _, reason = tone.match_tone(self.take, with_noise(tight_voice(), 10), RATE)
+        self.assertIsNone(reason)
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
@@ -149,9 +246,10 @@ class RenderToneTests(unittest.TestCase):
         self.takes = {**identity, "takes": takes, "failures": []}
         # The English actor speaks brightly in t1; nothing is audible under t2.
         self.original = np.zeros((5 * RATE, 2), dtype="float32")
-        self.original[RATE // 2:RATE // 2 + 2 * RATE] = speech_like(2.0, bright=True, seed=1)
+        self.original[RATE // 2:RATE // 2 + 2 * RATE] = voice(2.0, bright=True, seed=1)
 
-    def export(self):
+    def export(self, call=None):
+        """Run the export (or `call`) with fake media tools; return the placed takes by turn ID."""
         info = dict(duration=5.0, videoStart=0, videoDuration=5.0, audioStart=0, audioDuration=5.0)
         encoded, placed = {}, []
         real_mix = render.mix_audio
@@ -182,7 +280,10 @@ class RenderToneTests(unittest.TestCase):
             "scipy.io.wavfile": type("WaveIO", (), {"write": write}),
             "app.export.separate": type("Separator", (), {"background": lambda original, _: np.zeros_like(original)}),
         }), patch.multiple(render, _run=run, _inspect=lambda *args: info, _decode=decode, mix_audio=mix):
-            render.export_dub(self.source, self.review, self.takes, "egyptian", self.job, separator_model=self.model)
+            if call:
+                call()
+            else:
+                render.export_dub(self.source, self.review, self.takes, "egyptian", self.job, separator_model=self.model)
         return dict((cue["turnId"], samples) for cue, samples in placed)
 
     def test_takes_are_tone_matched_then_anchored_to_the_dialogue_level(self):
@@ -203,6 +304,86 @@ class RenderToneTests(unittest.TestCase):
         (skipped,) = report["toneMatch"]["skipped"]
         self.assertEqual((skipped["turnId"], skipped["start"]), ("t2", 3.0))
         self.assertIn("too little speech", skipped["reason"])
+
+
+    def previous_export(self):
+        """A prior dub and report the next export must leave alone if it fails."""
+        (self.job / render.OUTPUT_NAME).write_bytes(b"previous dub")
+        (self.job / render.REPORT_NAME).write_bytes(b"previous report")
+
+    def assert_previous_export_kept(self, report=b"previous report"):
+        self.assertEqual((self.job / render.OUTPUT_NAME).read_bytes(), b"previous dub")
+        if report is not None:
+            self.assertEqual((self.job / render.REPORT_NAME).read_bytes(), report)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class ReportPublishTests(RenderToneTests):
+    """The report sidecar never destroys a prior output or an input (#166 R2)."""
+
+    test_takes_are_tone_matched_then_anchored_to_the_dialogue_level = None
+    test_the_export_report_lists_skipped_lines_with_the_reason = None
+
+    def test_a_folder_at_the_report_path_fails_before_the_previous_dub_is_replaced(self):
+        (self.job / render.OUTPUT_NAME).write_bytes(b"previous dub")
+        (self.job / render.REPORT_NAME).mkdir()
+        with self.assertRaisesRegex(ValueError, render.REPORT_NAME):
+            self.export()
+        self.assert_previous_export_kept(report=None)
+        self.assertTrue((self.job / render.REPORT_NAME).is_dir())
+
+    def test_a_failed_publish_keeps_the_previous_dub_and_report(self):
+        real_replace = Path.replace
+        for failing in (render.REPORT_NAME, render.OUTPUT_NAME):
+            with self.subTest(failing=failing):
+                self.previous_export()
+
+                def replace(path, target):
+                    # Only the final move of a new file into the job directory fails.
+                    if Path(target).name == failing and path.parent != self.job:
+                        raise OSError("disk full")
+                    return real_replace(path, target)
+
+                with patch.object(Path, "replace", replace), self.assertRaises(ValueError):
+                    self.export()
+                self.assert_previous_export_kept()
+
+    def test_the_report_path_is_never_an_input(self):
+        report = self.job / render.REPORT_NAME
+        review, takes = self.job / "review.json", self.job / "voice.json"
+        review.write_text(json.dumps(self.review), encoding="utf-8")
+        takes.write_text(json.dumps(self.takes), encoding="utf-8")
+
+        def cli(review_path, takes_path, model=self.model):
+            from app.export import __main__ as command
+            argv = ["export", str(self.source), str(review_path), str(takes_path), "egyptian", str(self.job),
+                    "--separator-model", str(model)]
+            with patch("sys.argv", argv), patch("sys.stdout"), patch("sys.stderr"), \
+                    self.assertRaises(SystemExit) as stopped:
+                command.main()
+            self.assertEqual(stopped.exception.code, 1)
+
+        def as_report(path):
+            path.replace(report)
+            return report
+
+        cases = {
+            "separator model": lambda: cli(review, takes, model=as_report(self.model)),
+            "review": lambda: cli(as_report(review), takes),
+            "takes manifest": lambda: cli(review, as_report(takes)),
+        }
+        for name, call in cases.items():
+            with self.subTest(input=name):
+                for path, content in ((review, json.dumps(self.review)), (takes, json.dumps(self.takes)),
+                                      (self.model, "model bytes")):
+                    path.write_text(content, encoding="utf-8")
+                report.unlink(missing_ok=True)
+                self.export(call)
+                self.assertFalse((self.job / render.OUTPUT_NAME).exists())
+                self.assertIn(report.read_text(encoding="utf-8"),
+                              (json.dumps(self.review), json.dumps(self.takes), "model bytes"),
+                              "the input at the report path is unchanged")
+                self.assertNotIn("toneMatch", report.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
