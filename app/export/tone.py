@@ -37,9 +37,18 @@ NOISE_PERCENTILE = 10
 PAUSE_SPREAD_DB = 6
 # Quiet this long is a pause between words, as in timing review; shorter dips are gaps between syllables.
 MIN_PAUSE_SECONDS = 0.25
+# The highest fundamental of a speaking voice, a high child's or a raised woman's.
+VOICE_HIGH_HZ = 375
 # Windows for finding the valleys between harmonics, and the flanks either side of each bin:
-# wide enough to hold a harmonic of any voice up to 375 Hz.
-VALLEY_WINDOW_HZ = 375
+# wide enough to hold a harmonic of any voice.
+VALLEY_WINDOW_HZ = VOICE_HIGH_HZ
+# Pitch is searched from below 50 Hz mains, so hum is tracked on its own pitch rather than a stray peak.
+PITCH_LOW_HZ = 40
+# Pitch is also compared a syllable apart: intonation carries it that far, while noise only jitters each estimate.
+SYLLABLE_SECONDS = 0.25
+# Intonation keeps a voice's pitch gliding (the clean fixtures glide about 5 semitones a second); hum, beeps
+# and held notes stand still, measuring under 0.6 even with noise as loud as the hum.
+MIN_PITCH_GLIDE = 1
 # A noise bin's power is exponentially distributed, so its NOISE_PERCENTILE is this share of its mean.
 NOISE_QUANTILE_SHARE = -log(1 - NOISE_PERCENTILE / 100)
 # Voiced speech stands at least this far above its valleys (clean voices measure 4 dB or more);
@@ -60,16 +69,46 @@ def speech_seconds(samples, rate):
     return int(active.sum()) * frame_length(rate, FRAME_SECONDS) / rate
 
 
-def _segment_spectra(samples, rate):
-    """Power spectra of half-overlapping Hann-windowed segments of SEGMENT_SECONDS, and their frequencies."""
+def _segments(samples, rate):
+    """Half-overlapping Hann-windowed mono segments of SEGMENT_SECONDS, one per row."""
     import numpy as np
 
     mono = samples.mean(axis=1) if samples.ndim == 2 else samples
     size = frame_length(rate, SEGMENT_SECONDS)
     mono = np.pad(mono.astype(np.float64), (0, max(0, size - len(mono))))
     starts = range(0, len(mono) - size + 1, size // 2)
-    segments = np.stack([mono[start:start + size] for start in starts]) * np.hanning(size)
-    return np.abs(np.fft.rfft(segments, axis=1)) ** 2, np.fft.rfftfreq(size, 1 / rate)
+    return np.stack([mono[start:start + size] for start in starts]) * np.hanning(size)
+
+
+def _spectra(segments, rate):
+    """Power spectra of `segments`, and their frequencies."""
+    import numpy as np
+
+    return np.abs(np.fft.rfft(segments, axis=1)) ** 2, np.fft.rfftfreq(segments.shape[1], 1 / rate)
+
+
+def _segment_spectra(samples, rate):
+    return _spectra(_segments(samples, rate), rate)
+
+
+def _pitch_semitones(segments, rate):
+    """Per segment, the strongest periodicity between PITCH_LOW_HZ and VOICE_HIGH_HZ, in semitones above 1 Hz.
+
+    The autocorrelation of a windowed segment tapers with lag, so a periodic sound peaks at its
+    own period rather than a multiple of it; a parabola through the peak resolves a fraction of a sample.
+    """
+    import numpy as np
+
+    size = segments.shape[1]
+    lags = np.fft.irfft(np.abs(np.fft.rfft(segments, 2 * size, axis=1)) ** 2, axis=1)
+    low, high = int(rate / VOICE_HIGH_HZ), int(np.ceil(rate / PITCH_LOW_HZ))
+    window = lags[:, low - 1:high + 2]
+    peak = 1 + np.argmax(window[:, 1:-1], axis=1)
+    rows = np.arange(len(window))
+    before, at, after = window[rows, peak - 1], window[rows, peak], window[rows, peak + 1]
+    curve = before - 2 * at + after
+    shift = np.clip(0.5 * (before - after) / np.where(curve < 0, curve, -np.inf), -0.5, 0.5)
+    return 12 * np.log2(rate / (low - 1 + peak + shift))
 
 
 def _flank_level(spectra, width):
@@ -115,27 +154,57 @@ def _harmonic_ratio(spectra, freqs):
     return power, 10 * np.log10(np.maximum(power, tiny) / np.maximum(noise, tiny))
 
 
-Segments = namedtuple("Segments", "power harmonic_db sounding hop_seconds")
+Segments = namedtuple("Segments", "power harmonic_db sounding hop_seconds pitch")
 
 
 def segment_analysis(samples, rate):
-    """Per Welch segment: speech-band power, harmonic ratio in dB, and whether it is louder than digital silence."""
+    """Per Welch segment: speech-band power, harmonic ratio in dB, whether it is louder than digital
+    silence, and its pitch in semitones."""
     import numpy as np
 
-    spectra, freqs = _segment_spectra(samples, rate)
-    size = frame_length(rate, SEGMENT_SECONDS)
+    segments = _segments(samples, rate)
+    spectra, freqs = _spectra(segments, rate)
+    size = segments.shape[1]
     # Parseval: a Hann-windowed segment's mean square is its one-sided spectrum's sum over this scale.
     mean_square = spectra.sum(axis=1) / (size * np.sum(np.hanning(size) ** 2) / 2)
     power, harmonic = _harmonic_ratio(spectra, freqs)
-    return Segments(power, harmonic, mean_square > 10 ** (SILENCE_FLOOR_DB / 10), (size // 2) / rate)
+    return Segments(power, harmonic, mean_square > 10 ** (SILENCE_FLOOR_DB / 10), (size // 2) / rate,
+                    _pitch_semitones(segments, rate))
+
+
+def _speech(segments):
+    """Which segments carry speech-level sound, digital silence aside."""
+    return active_frames(segments.power, SPEECH_RANGE_DB) & segments.sounding
 
 
 def harmonic_db(segments):
     """How far the median speech segment stands above the noise between its harmonics, in dB."""
     import numpy as np
 
-    speech = active_frames(segments.power, SPEECH_RANGE_DB) & segments.sounding
+    speech = _speech(segments)
     return float(np.median(segments.harmonic_db[speech])) if speech.any() else float("-inf")
+
+
+def _glide_over(segments, span):
+    """Median pitch movement between voiced speech segments `span` hops apart, in semitones a second; 0 without a pair."""
+    import numpy as np
+
+    voiced = _speech(segments) & (segments.harmonic_db >= MIN_HARMONIC_DB)
+    pairs = voiced[span:] & voiced[:-span]
+    if not pairs.any():
+        return 0.0
+    moves = np.abs(segments.pitch[span:] - segments.pitch[:-span])[pairs]
+    return float(np.median(moves) / (span * segments.hop_seconds))
+
+
+def pitch_glide(segments):
+    """How fast the pitch glides, in semitones a second, from one segment to the next and across a syllable.
+
+    A voice glides at both. Held notes stand still from segment to segment and only jump between
+    notes; noise over a steady hum jitters neighbouring estimates but cannot carry them a syllable.
+    """
+    syllable = max(1, round(SYLLABLE_SECONDS / segments.hop_seconds))
+    return min(_glide_over(segments, 1), _glide_over(segments, syllable))
 
 
 def pause_snr_db(segments):
@@ -148,7 +217,7 @@ def pause_snr_db(segments):
     import numpy as np
 
     sounding = segments.sounding
-    speech = active_frames(segments.power, SPEECH_RANGE_DB) & sounding
+    speech = _speech(segments)
     if not speech.any():
         return None
     floor = np.percentile(segments.power[sounding], NOISE_PERCENTILE)
@@ -174,6 +243,8 @@ def skip_reason(take, line, rate):
     segments = segment_analysis(line, rate)
     if harmonic_db(segments) < MIN_HARMONIC_DB:
         return "the original line has no voiced speech, only noise or effects"
+    if pitch_glide(segments) < MIN_PITCH_GLIDE:
+        return "the original line holds a steady pitch, as hum or a tone does, not speech"
     snr = pause_snr_db(segments)
     if snr is not None and snr < MIN_SNR_DB:
         return "the original line is too noisy to measure"

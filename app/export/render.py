@@ -281,33 +281,43 @@ def _source_audio(samples, info):
 
 
 def _check_outputs(outputs, inputs):
-    """Refuse outputs that would overwrite an input, or that a folder already occupies."""
+    """Refuse outputs that would overwrite an input, or that a folder or a link already occupies.
+
+    Publishing replaces a link with a regular file, and a rollback could only put back a copy.
+    """
     if {path.resolve() for path in outputs} & {Path(path).resolve() for path in inputs}:
         raise ValueError("Use a separate output job directory for the dubbed MP4.")
     for path in outputs:
-        if path.exists() and not path.is_file():
-            raise ValueError(f"Remove the folder named {path.name} from the job directory; "
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Remove the folder or link named {path.name} from the job directory; "
                              "the export writes a file there.")
 
 
-def _publish(report, report_target, candidate, target):
-    """Replace the report, then the MP4, each atomically; if either fails, put the previous report back.
+def _save_failed():
+    return ValueError("The export could not be saved in the job directory. Check free space and permissions.")
 
-    The MP4 goes last, so a report that cannot be saved never costs the previous dub.
+
+def _publish(report, report_target, candidate, target):
+    """Replace the report, then the MP4, each atomically; if the MP4 fails, put the previous report back.
+
+    The MP4 goes last, so a report that cannot be saved never costs the previous dub, and
+    leaves the previous report untouched.
     """
     previous = report.with_name(f"previous-{report_target.name}")
     if report_target.is_file():
         shutil.copy2(report_target, previous)
     try:
         report.replace(report_target)
+    except OSError as error:
+        raise _save_failed() from error
+    try:
         candidate.replace(target)
     except OSError as error:
         if previous.exists():
             previous.replace(report_target)
         else:
             report_target.unlink(missing_ok=True)
-        raise ValueError("The export could not be saved in the job directory. "
-                         "Check free space and permissions.") from error
+        raise _save_failed() from error
 
 
 def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, inputs=()):

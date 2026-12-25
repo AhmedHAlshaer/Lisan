@@ -235,7 +235,8 @@ class NoiseCheckTests(unittest.TestCase):
         # but a voice's pitch keeps gliding with intonation; theirs stands still (#166 R1, second round).
         sounds = {f"{f0} Hz hum": hum(f0) for f0 in (50, 60, 120)}
         # Noise only under the hum: noise filling the silence after it would already fail the harmonic check.
-        sounds["120 Hz hum under noise 15 dB down"] = with_noise(hum(120, seconds=2.0)[:2 * RATE], 15)
+        for noise_db in (15, 5):
+            sounds[f"120 Hz hum under noise {noise_db} dB down"] = with_noise(hum(120, 2.0)[:2 * RATE], noise_db)
         sounds["held notes"] = held_notes()
         for sound, line in sounds.items():
             for where in ("none", "after", "both"):
@@ -243,6 +244,12 @@ class NoiseCheckTests(unittest.TestCase):
                     same, reason = tone.match_tone(self.take, padded(line, where), RATE)
                     self.assertIs(same, self.take)
                     self.assertIn("steady pitch", reason)
+
+    def test_pitch_is_tracked_on_the_fundamental_from_mains_hum_to_a_high_voice(self):
+        for f0 in (50, 120, 230, 370):
+            with self.subTest(f0=f0):
+                pitch = tone.segment_analysis(stereo(harmonics(1.0, f0=f0, swing=0), 0.1), RATE).pitch
+                np.testing.assert_allclose(pitch, 12 * np.log2(f0), atol=0.1)
 
     def test_the_noise_check_needs_a_pause_to_hear_the_noise_in(self):
         # The same 10 dB residue under a tightly cut line leaves no pause to measure it in;
