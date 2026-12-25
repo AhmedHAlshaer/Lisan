@@ -13,7 +13,8 @@ try:
 except ImportError:
     np = None
 
-from app.export import render, tone
+from app import dub_jobs
+from app.export import actor, render, tone
 
 RATE = render.RATE
 # Syllable-like bursts: 0.15 s of sound, then 0.15 s of silence.
@@ -30,6 +31,14 @@ SWELL_HZ = 4
 PADDING_SECONDS = 0.25
 # Electrical hum as the separator can leave it: nine harmonics of the mains or its double, 1/k in amplitude.
 HUM_HARMONICS, HUM_AMPLITUDE = 9, 0.04
+# The reviewer's alarm: pitch sweeping 220 Hz +/- 45 Hz at 1.4 Hz (14 semitones a second), nine harmonics.
+ALARM_HZ, ALARM_SWING_HZ, ALARM_RATE_HZ = 220, 45, 1.4
+# A speaker-check score well clear of the same-speaker threshold, for tests about the other skip reasons.
+CONFIRMED = 1.0
+# Size of the fake speaker embeddings, as ECAPA's.
+EMBEDDING_SIZE = 192
+# The fake encoder recognises a known recording this closely correlated with what it hears.
+RECOGNISED_CORRELATION = 0.9
 
 
 def stereo(wave, amplitude):
@@ -54,16 +63,16 @@ def speech_like(seconds, *, bright, seed=0, amplitude=0.1):
     return stereo(shaped_noise(count, np.random.default_rng(seed), bright=bright) * bursts(count), amplitude)
 
 
-def harmonics(seconds, *, bright=True, seed=0, f0=VOICE_HZ, swing=PITCH_SWING):
-    """A voiced sound: harmonics up to 12 kHz of a pitch moving `swing` either way.
+def harmonics(seconds, *, bright=True, seed=0, f0=VOICE_HZ):
+    """A voiced sound: harmonics up to 12 kHz of a pitch moving PITCH_SWING either way.
 
     Bright harmonics fall 6 dB per octave, as a voice's do; dull ones are also low-passed at 800 Hz.
     """
     rng = np.random.default_rng(seed)
     t = np.arange(round(seconds * RATE)) / RATE
-    phase = 2 * np.pi * np.cumsum(f0 * (1 + swing * np.sin(2 * np.pi * PITCH_RATE_HZ * t + seed))) / RATE
+    phase = 2 * np.pi * np.cumsum(f0 * (1 + PITCH_SWING * np.sin(2 * np.pi * PITCH_RATE_HZ * t + seed))) / RATE
     wave = np.zeros_like(t)
-    for k in range(1, int(tone.BAND_HIGH_HZ / (f0 * (1 + swing)))):
+    for k in range(1, int(tone.BAND_HIGH_HZ / (f0 * (1 + PITCH_SWING)))):
         gain = (1.0 if bright else 1 / (1 + (k * f0 / 800) ** 2)) / k
         wave += gain * np.sin(k * phase + rng.uniform(0, 2 * np.pi))
     return wave
@@ -95,11 +104,49 @@ def hum(f0, seconds=1.0):
     return np.repeat(np.concatenate([wave, np.zeros_like(wave)])[:, None], 2, axis=1).astype("float32")
 
 
-def held_notes(seconds=2.0, notes=(220, 247, 262, 294, 330, 294, 262, 247)):
-    """A melody of steady notes, each with harmonics: music residue that holds each pitch, then jumps."""
-    t = np.arange(round(seconds * RATE / len(notes))) / RATE
-    wave = np.concatenate([sum(np.sin(2 * np.pi * f * k * t) / k for k in range(1, 15)) for f in notes])
-    return stereo(wave, 0.1)
+def alarm(seconds=1.0):
+    """A sweeping alarm, then as long again of silence: tonal residue whose pitch moves faster than a voice's."""
+    t = np.arange(round(seconds * RATE)) / RATE
+    phase = 2 * np.pi * np.cumsum(ALARM_HZ + ALARM_SWING_HZ * np.sin(2 * np.pi * ALARM_RATE_HZ * t)) / RATE
+    wave = sum(HUM_AMPLITUDE / k * np.sin(k * phase) for k in range(1, HUM_HARMONICS + 1))
+    return np.repeat(np.concatenate([wave, np.zeros_like(wave)])[:, None], 2, axis=1).astype("float32")
+
+
+class FakeEncoder:
+    """Stands in for the ECAPA speaker model: a known actor's recording embeds as that actor's voice.
+
+    Anything else (an alarm, hum, another voice) embeds as a voice of its own, unrelated to every actor's.
+    """
+
+    def __init__(self):
+        self.rng = np.random.default_rng(11)
+        self.voices = []
+        self.calls = []
+
+    def actor(self, *recordings):
+        """Register recordings of one actor; return their shared voice vector."""
+        vector = self.rng.standard_normal(EMBEDDING_SIZE)
+        self.voices.extend((actor.resample(recording, RATE), vector) for recording in recordings)
+        return vector
+
+    def __call__(self, samples):
+        self.calls.append(samples)
+        self.assert_encoder_input(samples)
+        for recording, vector in self.voices:
+            if self.correlation(samples, recording) >= RECOGNISED_CORRELATION:
+                return vector.astype("float32")
+        return self.rng.standard_normal(EMBEDDING_SIZE).astype("float32")
+
+    @staticmethod
+    def assert_encoder_input(samples):
+        assert samples.ndim == 1 and samples.dtype == np.float32, "ECAPA takes mono float32 samples"
+
+    @staticmethod
+    def correlation(heard, recording):
+        size = len(heard) + len(recording)
+        lags = np.fft.irfft(np.fft.rfft(heard, size) * np.conj(np.fft.rfft(recording, size)), size)
+        scale = np.linalg.norm(heard) * np.linalg.norm(recording)
+        return float(np.max(np.abs(lags)) / scale) if scale > 0 else 0.0
 
 
 def padded(line, where):
@@ -147,7 +194,7 @@ class ToneCurveTests(unittest.TestCase):
 class MatchToneTests(unittest.TestCase):
     def test_a_dull_take_matched_toward_a_bright_line_gains_high_band_energy(self):
         take = speech_like(1.5, bright=False)
-        matched, reason = tone.match_tone(take, voice(2.0, bright=True, seed=1), RATE)
+        matched, reason = tone.match_tone(take, voice(2.0, bright=True, seed=1), RATE, CONFIRMED)
         self.assertIsNone(reason)
         self.assertGreater(high_share_db(matched) - high_share_db(take), 6)
 
@@ -156,7 +203,7 @@ class MatchToneTests(unittest.TestCase):
         for count in (RATE + 1, 30_011):  # odd lengths, one shorter than a second
             with self.subTest(count=count):
                 take = speech_like(count / RATE, bright=False)
-                matched, reason = tone.match_tone(take, line, RATE)
+                matched, reason = tone.match_tone(take, line, RATE, CONFIRMED)
                 self.assertIsNone(reason)
                 self.assertEqual(matched.shape, take.shape)
                 self.assertEqual(matched.dtype, take.dtype)
@@ -170,13 +217,13 @@ class MatchToneTests(unittest.TestCase):
         take = speech_like(1.5, bright=False)
         short = voice(0.6, bright=True)  # two bursts, about 0.27 s of speech
         for line in (short, np.zeros((RATE, 2), dtype="float32")):
-            same, reason = tone.match_tone(take, line, RATE)
+            same, reason = tone.match_tone(take, line, RATE, CONFIRMED)
             self.assertIs(same, take)
             self.assertIn("too little speech", reason)
 
     def test_skips_a_silent_take(self):
         silent = np.zeros((RATE, 2), dtype="float32")
-        same, reason = tone.match_tone(silent, voice(2.0, bright=True), RATE)
+        same, reason = tone.match_tone(silent, voice(2.0, bright=True), RATE, CONFIRMED)
         self.assertIs(same, silent)
         self.assertIn("silent", reason)
 
@@ -214,7 +261,7 @@ class NoiseCheckTests(unittest.TestCase):
                 for where in ("none", "after", "both"):
                     with self.subTest(sound=sound, envelope=shape, padding=where):
                         line = padded(stereo(wave * envelope, 0.1), where)
-                        same, reason = tone.match_tone(self.take, line, RATE)
+                        same, reason = tone.match_tone(self.take, line, RATE, CONFIRMED)
                         self.assertIs(same, self.take)
                         self.assertIn("no voiced speech", reason)
 
@@ -225,42 +272,107 @@ class NoiseCheckTests(unittest.TestCase):
         speech[(np.arange(len(speech)) % (word + pause)) >= word] = 0
         for where in ("none", "both"):
             with self.subTest(padding=where):
-                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 10), where), RATE)
+                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 10), where), RATE, CONFIRMED)
                 self.assertIn("too noisy", reason)
-                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 30), where), RATE)
+                _, reason = tone.match_tone(self.take, padded(with_noise(speech, 30), where), RATE, CONFIRMED)
                 self.assertIsNone(reason, "residue 30 dB down is still measurable")
-
-    def test_tonal_residue_holding_one_pitch_is_not_speech(self):
-        # Hum and held notes leave deep valleys between their harmonics, as a voice does,
-        # but a voice's pitch keeps gliding with intonation; theirs stands still (#166 R1, second round).
-        sounds = {f"{f0} Hz hum": hum(f0) for f0 in (50, 60, 120)}
-        # Noise only under the hum: noise filling the silence after it would already fail the harmonic check.
-        for noise_db in (15, 5):
-            sounds[f"120 Hz hum under noise {noise_db} dB down"] = with_noise(hum(120, 2.0)[:2 * RATE], noise_db)
-        sounds["held notes"] = held_notes()
-        for sound, line in sounds.items():
-            for where in ("none", "after", "both"):
-                with self.subTest(sound=sound, padding=where):
-                    same, reason = tone.match_tone(self.take, padded(line, where), RATE)
-                    self.assertIs(same, self.take)
-                    self.assertIn("steady pitch", reason)
-
-    def test_pitch_is_tracked_on_the_fundamental_from_mains_hum_to_a_high_voice(self):
-        for f0 in (50, 120, 230, 370):
-            with self.subTest(f0=f0):
-                pitch = tone.segment_analysis(stereo(harmonics(1.0, f0=f0, swing=0), 0.1), RATE).pitch
-                np.testing.assert_allclose(pitch, 12 * np.log2(f0), atol=0.1)
 
     def test_the_noise_check_needs_a_pause_to_hear_the_noise_in(self):
         # The same 10 dB residue under a tightly cut line leaves no pause to measure it in;
         # the voice still shows between its harmonics, so the line is matched.
-        _, reason = tone.match_tone(self.take, with_noise(tight_voice(), 10), RATE)
+        _, reason = tone.match_tone(self.take, with_noise(tight_voice(), 10), RATE, CONFIRMED)
+        self.assertIsNone(reason)
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class ActorEvidenceTests(unittest.TestCase):
+    """Tone match needs evidence that the line under the cue is its own actor speaking (#166 R1, third round)."""
+
+    def setUp(self):
+        self.encode = FakeEncoder()
+        self.lines = {"a1": voice(2.0, bright=True, seed=1), "a2": voice(2.0, bright=True, seed=2),
+                      "b1": voice(2.0, bright=False, seed=3), "a3": alarm()}
+        self.turns = [{"id": key, "speakerId": "s" + key[0], "start": 2.5 * index, "end": 2.5 * index + 2}
+                      for index, key in enumerate(self.lines)]
+
+    def scores(self, turns=None):
+        return actor.actor_scores(turns or self.turns, lambda turn: self.lines[turn["id"]], self.encode, RATE)
+
+    def test_a_line_in_its_actors_voice_is_confirmed_against_their_other_lines(self):
+        self.encode.actor(self.lines["a1"], self.lines["a2"])
+        self.encode.actor(self.lines["b1"])
+        scores = self.scores()
+        for turn in ("a1", "a2"):
+            self.assertGreaterEqual(scores[turn], actor.SAME_SPEAKER_MIN_SCORE)
+            self.assertIsNone(actor.unconfirmed_reason(scores[turn]))
+        # The alarm under a3 is not the voice of a1 and a2.
+        self.assertLess(scores["a3"], actor.SAME_SPEAKER_MIN_SCORE)
+        self.assertIn("does not sound like", actor.unconfirmed_reason(scores["a3"]))
+
+    def test_a_line_is_never_its_own_reference(self):
+        # b1 is its speaker's only line: nothing else says what their voice is.
+        self.encode.actor(self.lines["b1"])
+        self.assertIsNone(self.scores()["b1"])
+        self.assertIn("could not be confirmed", actor.unconfirmed_reason(None))
+
+    def test_another_actors_voice_under_the_cue_is_not_confirmed(self):
+        # The separator kept someone else under a2: a voice, but not this actor's.
+        self.encode.actor(self.lines["a1"])
+        self.encode.actor(self.lines["a2"])
+        self.assertLess(self.scores()["a2"], actor.SAME_SPEAKER_MIN_SCORE)
+
+    def test_only_lines_long_enough_to_hold_a_voice_are_references(self):
+        self.encode.actor(self.lines["a1"], self.lines["a2"])
+        short = [dict(turn, end=turn["start"] + 1.0) if turn["id"] == "a2" else turn for turn in self.turns]
+        self.assertIsNone(self.scores(short)["a1"], "a 1 s line is too short to stand for the voice")
+
+    def test_without_a_speaker_model_there_is_no_evidence(self):
+        self.assertEqual(actor.actor_scores(self.turns, lambda turn: self.lines[turn["id"]], None, RATE), {})
+
+    def test_a_failing_speaker_model_gives_no_evidence_instead_of_failing_the_export(self):
+        def broken(samples):
+            raise RuntimeError("model crashed")
+
+        with self.assertLogs("app.export.actor", "WARNING") as logs:
+            scores = actor.actor_scores(self.turns, lambda turn: self.lines[turn["id"]], broken, RATE)
+        self.assertEqual(scores, {})
+        self.assertIn("model crashed", logs.output[0])
+
+    def test_the_encoder_hears_mono_16_khz(self):
+        self.scores()
+        self.assertEqual(len(self.encode.calls[0]), round(2.0 * actor.ENCODER_RATE))
+        tone_1k = stereo(np.sin(2 * np.pi * 1000 * np.arange(RATE) / RATE), 0.1)
+        resampled = actor.resample(tone_1k, RATE)
+        spectrum = np.abs(np.fft.rfft(resampled))
+        self.assertAlmostEqual(float(np.fft.rfftfreq(len(resampled), 1 / actor.ENCODER_RATE)[np.argmax(spectrum)]),
+                               1000, delta=1)
+
+    def test_the_speaker_model_loads_from_the_analysis_cache_or_not_at_all(self):
+        self.assertIsNone(actor.load_encoder(None))
+        with patch.object(actor, "load_ecapa", return_value="encoder") as load:
+            self.assertEqual(actor.load_encoder(Path("cache")), "encoder")
+        load.assert_called_once_with(Path("cache"))
+        with patch.object(actor, "load_ecapa", side_effect=ImportError("No module named 'speechbrain'")), \
+                self.assertLogs("app.export.actor", "WARNING") as logs:
+            self.assertIsNone(actor.load_encoder(Path("cache")))
+        self.assertIn("speechbrain", logs.output[0])
+
+    def test_match_tone_leaves_the_take_alone_without_the_actors_voice(self):
+        take = speech_like(1.5, bright=False)
+        line = voice(2.0, bright=True, seed=1)
+        for score in (None, actor.SAME_SPEAKER_MIN_SCORE - 0.01):
+            with self.subTest(score=score):
+                same, reason = tone.match_tone(take, line, RATE, score)
+                self.assertIs(same, take)
+                self.assertEqual(reason, actor.unconfirmed_reason(score))
+        _, reason = tone.match_tone(take, line, RATE, actor.SAME_SPEAKER_MIN_SCORE)
         self.assertIsNone(reason)
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
 class ExportHarness(unittest.TestCase):
-    """A two-line export with fake media tools: a bright English line under t1, silence under t2."""
+    """An export with fake media tools: a bright English line under t1, silence under t2, and t1's actor
+    again under t3, which has no take. A fake speaker model knows the actor's voice."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -274,6 +386,7 @@ class ExportHarness(unittest.TestCase):
         turns = [
             {"id": "t1", "speakerId": "s1", "start": 0.5, "end": 2.5, "overlap": False, "text": "Bright line."},
             {"id": "t2", "speakerId": "s2", "start": 3.0, "end": 4.0, "overlap": False, "text": "Unheard line."},
+            {"id": "t3", "speakerId": "s1", "start": 4.5, "end": 6.5, "overlap": False, "text": "Kept line."},
         ]
         self.review = {"version": 1, "sourceId": hashlib.sha256(b"tone source").hexdigest(),
                        "revision": 1, "approved": True, "turns": turns}
@@ -286,14 +399,34 @@ class ExportHarness(unittest.TestCase):
             takes.append({"turnId": turn["id"], "speakerId": turn["speakerId"], "start": turn["start"],
                           "end": turn["end"], "duration": len(samples) / RATE, "audioPath": path,
                           "provider": "fixture", "checks": ["fixture-screen"]})
-        self.takes = {**identity, "takes": takes, "failures": []}
-        # The English actor speaks brightly in t1; nothing is audible under t2.
-        self.original = np.zeros((5 * RATE, 2), dtype="float32")
-        self.original[RATE // 2:RATE // 2 + 2 * RATE] = voice(2.0, bright=True, seed=1)
+        # t3 keeps its English line, so it is only the reference for s1's voice.
+        failure = {"turnId": "t3", "speakerId": "s1", "attempts": 1, "reason": "fixture: kept in English"}
+        self.takes = {**identity, "takes": takes, "failures": [failure]}
+        # The English actor speaks brightly in t1 and t3; nothing is audible under t2.
+        self.original = np.zeros((round(self.seconds * RATE), 2), dtype="float32")
+        self.place(0.5, voice(2.0, bright=True, seed=1))
+        self.place(4.5, voice(2.0, bright=True, seed=4))
+        self.encoder = FakeEncoder()
+        self.encoder.actor(voice(2.0, bright=True, seed=1), voice(2.0, bright=True, seed=4))
+        self.model_cache = self.job / "hf-cache"
+
+    seconds = 7.0
+
+    def place(self, start, line):
+        """Put `line` in the original at `start` seconds, over silence."""
+        begin = round(start * RATE)
+        self.original[begin:begin + len(line)] = line
+
+    def report(self):
+        return json.loads((self.job / render.REPORT_NAME).read_text(encoding="utf-8"))["toneMatch"]
+
+    def skipped(self):
+        return {row["turnId"]: row["reason"] for row in self.report()["skipped"]}
 
     def export(self, call=None):
         """Run the export (or `call`) with fake media tools; return the placed takes by turn ID."""
-        info = dict(duration=5.0, videoStart=0, videoDuration=5.0, audioStart=0, audioDuration=5.0)
+        seconds = self.seconds
+        info = dict(duration=seconds, videoStart=0, videoDuration=seconds, audioStart=0, audioDuration=seconds)
         encoded, placed = {}, []
         real_mix = render.mix_audio
 
@@ -310,7 +443,7 @@ class ExportHarness(unittest.TestCase):
 
         def decode(path, *args, **kwargs):
             if path == self.source:
-                return self.original, 5.0
+                return self.original, seconds
             if path.name in self.audio:
                 return self.audio[path.name], len(self.audio[path.name]) / RATE
             return encoded["mix"], len(encoded["mix"]) / RATE
@@ -322,12 +455,19 @@ class ExportHarness(unittest.TestCase):
         with patch.dict("sys.modules", {
             "scipy.io.wavfile": type("WaveIO", (), {"write": write}),
             "app.export.separate": type("Separator", (), {"background": lambda original, _: np.zeros_like(original)}),
-        }), patch.multiple(render, _run=run, _inspect=lambda *args: info, _decode=decode, mix_audio=mix):
+        }), patch.multiple(render, _run=run, _inspect=lambda *args: info, _decode=decode, mix_audio=mix), \
+                patch.object(actor, "load_ecapa", self.load_ecapa):
             if call:
                 call()
             else:
-                render.export_dub(self.source, self.review, self.takes, "egyptian", self.job, separator_model=self.model)
+                render.export_dub(self.source, self.review, self.takes, "egyptian", self.job,
+                                  separator_model=self.model, speaker_model_cache=self.model_cache)
         return dict((cue["turnId"], samples) for cue, samples in placed)
+
+    def load_ecapa(self, cache):
+        if cache != self.model_cache:
+            raise OSError(f"no ECAPA snapshot in {cache}")
+        return self.encoder
 
     def previous_export(self):
         """A prior dub and report the next export must leave alone if it fails."""
@@ -346,7 +486,8 @@ class RenderToneTests(ExportHarness):
 
     def test_takes_are_tone_matched_then_anchored_to_the_dialogue_level(self):
         placed = self.export()
-        anchor = render.dialogue_level(self.original, np.zeros_like(self.original), [(0.5, 2.5), (3.0, 4.0)])
+        windows = [(turn["start"], turn["end"]) for turn in self.review["turns"]]
+        anchor = render.dialogue_level(self.original, np.zeros_like(self.original), windows)
         take = self.audio["t1.wav"]
         self.assertEqual(placed["t1"].shape, take.shape)
         self.assertGreater(high_share_db(placed["t1"]) - high_share_db(take), 6)
@@ -357,23 +498,68 @@ class RenderToneTests(ExportHarness):
 
     def test_the_export_report_lists_skipped_lines_with_the_reason(self):
         self.export()
-        report = json.loads((self.job / render.REPORT_NAME).read_text(encoding="utf-8"))
-        self.assertEqual(report["toneMatch"]["matched"], ["t1"])
-        (skipped,) = report["toneMatch"]["skipped"]
+        report = self.report()
+        self.assertEqual(report["matched"], ["t1"])
+        (skipped,) = report["skipped"]
         self.assertEqual((skipped["turnId"], skipped["start"]), ("t2", 3.0))
         self.assertIn("too little speech", skipped["reason"])
 
-
-    def test_hum_left_where_the_actor_was_leaves_the_take_alone(self):
-        # The separator lost the actor under t1 and kept a second of 120 Hz hum instead (#166 R1, second round).
-        self.original[:] = 0
-        self.original[RATE // 2:RATE // 2 + 2 * RATE] = hum(120)
-        placed = self.export()
-        report = json.loads((self.job / render.REPORT_NAME).read_text(encoding="utf-8"))
-        self.assertEqual(report["toneMatch"]["matched"], [])
-        reasons = {skipped["turnId"]: skipped["reason"] for skipped in report["toneMatch"]["skipped"]}
-        self.assertIn("steady pitch", reasons["t1"])
+    def assert_t1_left_alone(self, placed, reason):
+        self.assertEqual(self.report()["matched"], [])
+        self.assertIn(reason, self.skipped()["t1"])
         self.assertAlmostEqual(high_share_db(placed["t1"]), high_share_db(self.audio["t1.wav"]), places=4)
+
+    def test_tonal_residue_left_where_the_actor_was_leaves_the_take_alone(self):
+        # The separator lost the actor under t1 and kept an effect instead: the reviewer's sweeping alarm
+        # (#166 R1, third round) or 120 Hz hum (second round). Neither is the actor's voice.
+        for name, residue in (("alarm", alarm()), ("hum", hum(120))):
+            with self.subTest(residue=name):
+                self.place(0.5, residue)
+                self.assert_t1_left_alone(self.export(), "does not sound like")
+
+    def test_clean_speech_is_matched_whether_tightly_cut_or_padded_with_silence(self):
+        for where in ("none", "after", "both"):
+            with self.subTest(padding=where):
+                line = padded(tight_voice(1.5), where)
+                self.original[round(0.5 * RATE):round(2.5 * RATE)] = 0
+                self.place(0.5, line)
+                self.encoder.actor(line)
+                placed = self.export()
+                self.assertEqual(self.report()["matched"], ["t1"])
+                self.assertGreater(high_share_db(placed["t1"]) - high_share_db(self.audio["t1.wav"]), 6)
+
+    def test_without_the_speaker_model_every_take_keeps_its_tone(self):
+        self.model_cache = None
+        self.assert_t1_left_alone(self.export(), "could not be confirmed")
+
+    def test_an_actor_with_no_other_line_keeps_the_takes_tone(self):
+        self.review["turns"].pop()  # t3, the actor's other line
+        self.takes["failures"] = []
+        self.assert_t1_left_alone(self.export(), "could not be confirmed")
+
+
+@unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
+class SpeakerModelPlumbingTests(ExportHarness):
+    """The job and the CLI hand the export the analysis's speaker model cache."""
+
+    def test_the_cli_passes_the_speaker_model_cache(self):
+        from app.export import __main__ as command
+
+        argv = ["export", str(self.source), "review.json", "voice.json", "egyptian", str(self.job),
+                "--separator-model", str(self.model), "--speaker-model-cache", str(self.model_cache)]
+        with patch("sys.argv", argv), patch.object(command, "read_json", return_value={}), \
+                patch.object(command, "export_dub", return_value={}) as export, patch("sys.stdout"):
+            command.main()
+        self.assertEqual(export.call_args.kwargs["speaker_model_cache"], self.model_cache)
+
+    def test_the_dub_job_runs_the_export_with_the_speaker_model_cache(self):
+        stages = dub_jobs.LocalStages(Path("/x"), "omnivoice", Path("/x"), self.model,
+                                      speaker_model_cache=self.model_cache)
+        with patch.object(dub_jobs.LocalStages, "run", side_effect=ValueError("stop")) as run, \
+                self.assertRaises(ValueError):
+            stages.export(self.job, self.source, self.review, "egyptian", {})
+        arguments = [str(argument) for argument in run.call_args.args]
+        self.assertEqual(arguments[arguments.index("--speaker-model-cache") + 1], str(self.model_cache))
 
 
 @unittest.skipIf(np is None, "NumPy is unavailable in this Python runtime")
