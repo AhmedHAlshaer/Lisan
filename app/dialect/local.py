@@ -30,12 +30,21 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+# Arabic addresses someone whose gender is not known with masculine forms.
+MASCULINE_DEFAULT = (
+    " When speakerGender is missing, use masculine first-person forms. When listenerGender is missing, "
+    "address the listener with masculine forms, the usual Arabic form for someone whose gender is not known, "
+    "unless the English line itself shows the listener's gender."
+)
+
+
 def gender_agreement(context):
     if not any("speakerGender" in line or "listenerGender" in line for line in context):
-        return ""
+        return MASCULINE_DEFAULT
     return (" Before returning each line, check that first-person forms agree with speakerGender "
             "and second-person forms agree with listenerGender, wherever those fields are supplied. "
-            "Apply these fields only to the speaker and the person addressed, not to third parties.")
+            "Apply these fields only to the speaker and the person addressed, not to third parties."
+            + MASCULINE_DEFAULT)
 
 
 def translate(dialect, context, targets, *, model=DEFAULT_MODEL):

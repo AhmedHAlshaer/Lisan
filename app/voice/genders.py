@@ -6,8 +6,11 @@ import wave
 from array import array
 from pathlib import Path
 
+from app.gender_labels import GENDERS
+
 from .designed import (
-    FEMALE_OVERRIDE_HZ, MALE_OVERRIDE_HZ, MIN_GENDER_SHARE, design_gender, gender_vote, speaker_gender_shares,
+    FEMALE_OVERRIDE_HZ, MALE_OVERRIDE_HZ, MIN_GENDER_SHARE, design_gender, gender_vote, line_votes,
+    speaker_gender_shares,
 )
 from .local import CACHE, load_gender_classifier
 from .manifest import read_json
@@ -126,10 +129,31 @@ def relative_pitch_genders(pitches, decided):
             yield speaker, "male"
 
 
+# A line whose classifier probability reaches this is a strong vote for that gender.
+STRONG_LINE_VOTE = 0.8
+# Weakly calibrated (set on one test clip; calibrate on more before trusting it): when this share of a
+# speaker's strongly voted speech strongly says the other gender, their classifier vote is not trusted.
+MAX_OPPOSITE_SHARE = 0.15
+
+
+def disagreeing_speakers(votes):
+    """Speakers whose strongly voted lines say both genders, the minority at least MAX_OPPOSITE_SHARE."""
+    strong = {}
+    for speaker, seconds, scores in votes:
+        for gender in GENDERS:
+            if scores[gender] >= STRONG_LINE_VOTE:
+                tally = strong.setdefault(speaker, dict.fromkeys(GENDERS, 0.0))
+                tally[gender] += seconds
+    return {speaker for speaker, tally in strong.items()
+            if min(tally.values()) / sum(tally.values()) >= MAX_OPPOSITE_SHARE}
+
+
 def classify_speakers(source_wav, review, classify, *, separated_dialogue=False):
     signal, rate = read_mono_pcm16(source_wav)
     turns = review["turns"]
-    shares = speaker_gender_shares(signal, rate, turns, classify)
+    votes = list(line_votes(signal, rate, turns, classify))
+    abstaining = disagreeing_speakers(votes)
+    shares = {speaker: share for speaker, share in speaker_gender_shares(votes).items() if speaker not in abstaining}
     pitches = speaker_pitches(signal, rate, turns) if separated_dialogue else {}
     decided = {
         speaker: gender for speaker in shares.keys() | pitches.keys()
