@@ -32,7 +32,7 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 5  # Clues in the words override the voice, which abstains when its lines disagree.
+GENDER_CACHE_VERSION = 6  # Clue words ignore typographic apostrophes and punctuation; cut-short answers are refused.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3

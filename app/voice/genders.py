@@ -6,8 +6,10 @@ import wave
 from array import array
 from pathlib import Path
 
+from app.gender_labels import GENDERS
+
 from .designed import (
-    FEMALE_OVERRIDE_HZ, GENDERS, MALE_OVERRIDE_HZ, MIN_GENDER_SHARE, design_gender, gender_vote, line_votes,
+    FEMALE_OVERRIDE_HZ, MALE_OVERRIDE_HZ, MIN_GENDER_SHARE, design_gender, gender_vote, line_votes,
     speaker_gender_shares,
 )
 from .local import CACHE, load_gender_classifier

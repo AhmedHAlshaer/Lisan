@@ -8,11 +8,15 @@ import json
 import logging
 import re
 
-from app.voice.designed import GENDERS
+from app.gender_labels import GENDERS
 
 from .local import QWEN35_MODEL, request_ollama
 
 CLUE_KINDS = ("address", "self")
+# Typographic apostrophes that transcripts and subtitles write in place of ' (ma’am, maʼam).
+APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "`": "'"})
+# Ollama's only done_reason for an answer that finished on its own; any other answer may be cut short.
+FINISHED = "stop"
 # Gendered words that say who is addressed or speaking even when written in lowercase.
 TITLE_WORDS = {
     "sir", "ma'am", "maam", "madam", "mister", "mr", "mrs", "miss", "ms", "lady", "ladies", "gentleman",
@@ -51,6 +55,8 @@ def ask_for_clues(texts):
         "options": {"temperature": 0, "seed": 17},
         "messages": [{"role": "system", "content": CLUE_DIRECTIONS}, {"role": "user", "content": numbered}],
     })
+    if not isinstance(answer, dict) or answer.get("done_reason") != FINISHED:
+        raise ValueError("The local model did not finish listing gender clues.")
     try:
         clues = json.loads(answer["message"]["content"])["clues"]
     except (TypeError, KeyError, json.JSONDecodeError) as error:
@@ -60,26 +66,35 @@ def ask_for_clues(texts):
     return clues
 
 
-def occurs(word, text, flags=0):
-    return re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, flags) is not None
+def bare(word):
+    """The clue word with plain apostrophes and without the punctuation around it."""
+    return re.sub(r"^\W+|\W+$", "", word.translate(APOSTROPHES))
+
+
+def occurrences(word, text):
+    """Every case-insensitive whole-word match of the word in the text."""
+    return re.findall(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.IGNORECASE)
 
 
 def is_title(word):
-    return word.lower().rstrip(".") in TITLE_WORDS
+    return word.lower() in TITLE_WORDS
 
 
-def is_name(word, text):
-    return word[:1].isupper() and word.lower() not in PRONOUNS and occurs(word, text)
+def is_name(word, found):
+    """A name has no pronoun in it and is capitalised where the line writes it."""
+    pronoun = any(part.lower() in PRONOUNS for part in re.findall(r"[\w']+", word))
+    return not pronoun and any(match[:1].isupper() for match in found)
 
 
 def kept_clue(clue, texts):
     if not isinstance(clue, dict) or clue.get("kind") not in CLUE_KINDS or clue.get("gender") not in GENDERS:
         return False
     line, word = clue.get("line"), clue.get("word")
-    if type(line) is not int or not 1 <= line <= len(texts) or not isinstance(word, str) or not word.strip():
+    if type(line) is not int or not 1 <= line <= len(texts) or not isinstance(word, str) or not bare(word):
         return False
-    text = texts[line - 1]
-    return occurs(word, text, re.IGNORECASE) and (is_title(word) or is_name(word, text))
+    word = bare(word)
+    found = occurrences(word, texts[line - 1].translate(APOSTROPHES))
+    return bool(found) and (is_title(word) or is_name(word, found))
 
 
 def kept_clues(clues, texts):

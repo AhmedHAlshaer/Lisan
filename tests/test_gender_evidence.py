@@ -1,5 +1,6 @@
 """Speaker gender from clues in the words, an abstaining voice, and a masculine default (#160)."""
 
+import ast
 import json
 import sys
 import tempfile
@@ -27,8 +28,12 @@ def clue(line, word, kind="address", gender="male"):
     return {"line": line, "word": word, "kind": kind, "gender": gender}
 
 
-def answer(clues):
-    return {"done_reason": "stop", "message": {"content": json.dumps({"clues": clues})}}
+def answer(clues, **status):
+    return {"done": True, "done_reason": "stop", "message": {"content": json.dumps({"clues": clues})}} | status
+
+
+# Ollama answers that parse as a clue list but did not finish normally.
+INCOMPLETE = ({"done_reason": "length"}, {"done": False, "done_reason": None}, {"done_reason": "load"})
 
 
 def decide(rows, clues):
@@ -57,6 +62,24 @@ class ClueGuardTest(unittest.TestCase):
 
     def test_pronouns_are_never_names(self):
         self.assertDropped(clue(3, "your"), clue(3, "Your"), clue(4, "him"), clue(4, "Him"))
+
+    def test_a_title_with_a_typographic_apostrophe_is_kept(self):
+        for text in ("Good evening, ma\u2019am.", "Good evening, ma'am.", "Good evening, ma\u02bcam."):
+            for word in ("ma\u2019am", "ma'am", "ma\u02bcam"):
+                with self.subTest(text=text, word=word):
+                    found = clue(1, word, gender="female")
+                    self.assertEqual(kept_clues([found], [text]), [found])
+
+    def test_punctuation_never_lets_a_pronoun_pass_as_a_name(self):
+        texts = ["Her.", "Him!", "(Her)", "\u201cYou,\u201d she said."]
+        clues = [clue(1, "Her."), clue(1, "Her"), clue(2, "Him!"), clue(3, "(Her)"), clue(3, "Her)"),
+                 clue(4, "\u201cYou,\u201d"), clue(4, "You,")]
+        self.assertEqual(kept_clues(clues, texts), [])
+
+    def test_a_name_matches_its_line_in_any_case_but_must_be_capitalised_there(self):
+        texts = ["My name is JOHN.", "My name is John.", "my name is john."]
+        kept = [clue(1, "John", "self"), clue(2, "JOHN", "self"), clue(2, "John.", "self")]
+        self.assertEqual(kept_clues(kept + [clue(3, "John", "self")], texts), kept)
 
     def test_a_bad_line_index_or_malformed_clue_is_dropped(self):
         self.assertDropped(clue(0, "sir"), clue(5, "sir"), clue(-4, "sir"), clue("1", "sir"), clue(True, "sir"),
@@ -113,6 +136,30 @@ class AddresseeTest(unittest.TestCase):
                     patch.object(gender_clues, "request_ollama", side_effect=failure,
                                  return_value={"done_reason": "stop", "message": {"content": "not json"}}):
                 self.assertIsNone(text_genders(rows))
+
+    def test_an_unfinished_model_answer_gives_no_text_decisions(self):
+        rows = turns(("a", "Is it ready?"), ("b", "Yes, sir."))
+        for status in INCOMPLETE:
+            with self.subTest(status=status), self.assertLogs(level="WARNING"), \
+                    patch.object(gender_clues, "request_ollama", return_value=answer([clue(2, "sir")], **status)):
+                self.assertIsNone(text_genders(rows))
+
+
+class SharedLabelsTest(unittest.TestCase):
+    def test_dialect_code_never_imports_voice_code(self):
+        for path in Path("app/dialect").glob("*.py"):
+            tree = ast.parse(path.read_text(), str(path))
+            imported = [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+            imported += [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+            with self.subTest(path=path.name):
+                self.assertEqual([name for name in imported if name.startswith("app.voice")], [])
+
+    def test_dialect_and_voice_share_one_set_of_gender_labels(self):
+        from app import gender_labels
+        from app.voice import designed
+        self.assertIs(designed.GENDERS, gender_labels.GENDERS)
+        self.assertEqual(gender_clues.CLUE_SCHEMA["properties"]["clues"]["items"]["properties"]["gender"]["enum"],
+                         list(gender_labels.GENDERS))
 
 
 def line(speaker, start, seconds):
@@ -177,9 +224,10 @@ class CombinedDecisionTest(unittest.TestCase):
         self.review = {"sourceId": "c" * 64, "turns": turns(
             ("a", "Is it ready?"), ("b", "Yes, sir."), ("b", "Here it is."), ("c", "Thanks."), ("b", "Bye."))}
 
-    def find(self, voice, clues=None, failure=None):
+    def find(self, voice, clues=None, failure=None, status=None):
+        response = answer(clues or [], **(status or {}))
         with patch.object(LocalStages, "classify_genders", return_value=voice), \
-                patch.object(gender_clues, "request_ollama", return_value=answer(clues or []), side_effect=failure):
+                patch.object(gender_clues, "request_ollama", return_value=response, side_effect=failure):
             return self.stages.find_genders(self.wav, self.review)
 
     def test_text_overrides_voice(self):
@@ -188,6 +236,12 @@ class CombinedDecisionTest(unittest.TestCase):
     def test_a_model_failure_keeps_the_voice_decision_and_is_not_saved(self):
         with self.assertLogs(level="WARNING"):
             self.assertEqual(self.find({"a": "female"}, failure=ValueError("down")), {"a": "female"})
+        self.assertEqual(list((self.root / "speaker-genders").glob("*.json")), [])
+
+    def test_a_length_cut_answer_keeps_the_voice_decision_and_is_not_saved(self):
+        status = {"done": True, "done_reason": "length"}
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.find({"a": "female"}, [clue(2, "sir")], status=status), {"a": "female"})
         self.assertEqual(list((self.root / "speaker-genders").glob("*.json")), [])
 
     def test_the_combined_decision_is_the_one_saved_decision(self):

@@ -10,6 +10,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from app.gender_labels import GENDERS
+
 # OmniVoice voice-design ages and pitches, most natural for a lead first.
 _STYLES = {
     "male": [("middle-aged", "low"), ("young adult", "moderate"), ("elderly", "low"), ("young adult", "low"),
@@ -41,7 +43,6 @@ def pitch_band(gender, pitch):
     return "low" if pitch < low else "high" if pitch > high else "moderate"
 
 
-GENDERS = ("male", "female")
 # A gender is chosen only when at least this share of the weighted vote agrees.
 MIN_GENDER_SHARE = 0.65
 # A dialect-neutral greeting long enough (about 5 s) to carry a voice.
