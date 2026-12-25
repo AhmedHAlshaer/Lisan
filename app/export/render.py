@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
+from .media import compile_media_helper
 
 RATE = 48_000
 PEAK_LIMIT = 0.995
@@ -297,10 +298,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
 
     with TemporaryDirectory(prefix=".export-", dir=job_dir) as workspace:
         work = Path(workspace)
-        helper = work / "media"
-        native_source = Path(__file__).with_name("media.swift")
-        _run(["/usr/bin/swiftc", "-parse-as-library", native_source, "-o", helper],
-             "The export helper could not compile. Check the installed Swift tools.")
+        helper = compile_media_helper(work / "media")
         source_error = "The original MP4 is unreadable or has no playable audio and video."
         info = _inspect(helper, source, source_error)
         takes, slot_ends = end_cues_with_clip(takes, slot_ends, info["duration"], turns[-1]["end"])

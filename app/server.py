@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.dub_jobs import DubError, DubJobs, LocalStages
+from app.gender_model import readiness as gender_readiness
 from app.one_click import QuickDubs, clean_and_approve
 from app.analyze import UNRELIABLE_TRANSCRIPT_EXIT, analysis_timeout
 from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
@@ -530,6 +532,8 @@ def main():
                              tuple(option for option, chosen in (("--clean-references", args.clean_references),
                                                                  ("--convert-to-actor", args.convert_to_actor))
                                    if chosen) + (("--voices", args.voices) if args.voices else ()))
+    if (note := gender_readiness()) is not None:
+        logging.warning(note)
 
     with tempfile.TemporaryDirectory(prefix="language-converter-") as work_dir:
         work_dir = Path(work_dir)

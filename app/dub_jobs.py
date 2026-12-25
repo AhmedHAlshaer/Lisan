@@ -24,6 +24,7 @@ from app.dialect.names import (ask_model_for_names, cache_name, choose_names, ed
                                required_names, valid_names, with_arabic_names, with_overrides)
 from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
+from app.gender_model import GENDER_MODEL, decide_genders
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
@@ -32,7 +33,8 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 6  # Clue words ignore typographic apostrophes and punctuation; cut-short answers are refused.
+ORIGINAL_NAME = "original.mp4"
+GENDER_CACHE_VERSION = 7  # The local multimodal model hears and sees each line in place of the voice classifier.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
@@ -83,8 +85,8 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
-    # Speaker genders kept for this server session only: a classification the disk cache could
-    # not hold, or the empty result of a classifier that could not run (a restart tries again).
+    # Speaker genders kept for this server session only: a decision the disk cache could not hold,
+    # or one made without the gender model or the clue model (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def adapt(self, review, dialect, *, wav=None):
@@ -119,13 +121,22 @@ class LocalStages:
             return None
 
     def voice_genders(self, wav, review):
-        """Return the voice's decisions, or None when the classifier could not run."""
+        """Return (decisions, final): the model's are final; the classifier's fallback or None is not."""
         try:
-            return self.classify_genders(wav, review)
+            return self.listen_and_look(wav, review), True
+        except (OSError, ValueError) as error:
+            logging.warning("%s could not decide speaker genders; using the voice classifier until the server "
+                            "restarts: %s", GENDER_MODEL, error)
+        try:
+            return self.classify_genders(wav, review), False
         except (OSError, ValueError) as error:
             logging.warning("Speaker genders could not be found from the voice; deciding without it "
                             "until the server restarts: %s", error)
-            return None
+            return None, False
+
+    def listen_and_look(self, wav, review):
+        """The model's decisions from the audio the voice stage clones and the original video's frames."""
+        return decide_genders(self.dialogue_stem(wav), wav.with_name(ORIGINAL_NAME), review["turns"])
 
     def find_genders(self, wav, review):
         """Decide once per transcript: clues in the words override the voice's decisions."""
@@ -133,13 +144,13 @@ class LocalStages:
         genders = self.saved_genders(path, review)
         if genders is not None:  # an empty result is a decision, not a cache miss
             return genders
-        voice, text = self.voice_genders(wav, review), text_genders(review["turns"])
+        (voice, final), text = self.voice_genders(wav, review), text_genders(review["turns"])
         genders = (voice or {}) | (text or {})
         unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
         if unknown:
             logging.warning("No clear gender evidence for %d reviewed speaker(s); omitting their genders.",
                             len(unknown))
-        if voice is None or text is None:
+        if not final or text is None:
             # Not a full decision: never save it, so a restart with working models decides again.
             self.unsaved_genders[path] = genders
             return genders
@@ -612,7 +623,7 @@ class DubJobs:
                 raise ValueError("The transcript changed. Approve it again before exporting.")
             with self.lock:
                 job.stage = "exporting"
-            output = self.stages.export(job.directory, job.upload / "original.mp4", review, dialect, voice)
+            output = self.stages.export(job.directory, job.upload / ORIGINAL_NAME, review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
             job.needs_review = [

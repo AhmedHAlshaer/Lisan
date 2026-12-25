@@ -4,6 +4,18 @@
 
 On the Mac running Language Converter, install the offline NVIDIA Sortformer v2.1 runtime once with `tools/install-sortformer.sh` (Swift 6.2+). New analyses then use it automatically. It can label up to four speakers per clip. The model and audio stay on the Mac during analysis.
 
+### Speaker gender model
+
+Dubs decide each speaker's gender (for Arabic gendered forms) with a local multimodal model in Ollama
+that hears each line of the dialogue and looks at the video frame in its middle. Install it once:
+
+```sh
+ollama pull gemma4:12b-it-qat
+```
+
+The server notes at start when the model is missing. Until it is installed, or when it fails, each dub
+uses the voice classifier for that run and does not save its decision, so a later run decides again.
+
 ### Optional voice-similarity check
 
 Install **SpeechBrain 1.1.2** into the Python environment used by `--analysis-python`.

@@ -92,7 +92,7 @@ class ExportManifestTests(unittest.TestCase):
                         "background": lambda original, _: original,
                     }),
                 }), patch.multiple(
-                    render, _run=run, _inspect=inspect, _decode=decode,
+                    render, _run=run, _inspect=inspect, _decode=decode, compile_media_helper=lambda output: output,
                     mix_audio=lambda *args: np.full((render.RATE, 2), 0.97, dtype=np.float32),
                 ):
                     failure = ""

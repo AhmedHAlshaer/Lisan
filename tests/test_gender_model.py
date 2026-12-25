@@ -61,8 +61,8 @@ class FakeOllama:
                 index = array("h", clip.readframes(1))[0] - 1
             answer = self.voice[index]
         else:
-            middle = float(image.decode().split()[-1])
-            index = next(i for i, row in enumerate(self.rows) if (row["start"] + row["end"]) / 2 == middle)
+            index = next(i for i, row in enumerate(self.rows)
+                         if FRAME.format((row["start"] + row["end"]) / 2) == image.decode())
             answer = self.sight[index]
         return {"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": answer}}
 

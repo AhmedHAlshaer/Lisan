@@ -136,6 +136,10 @@ class GenderPipelineTest(unittest.TestCase):
         clues = patch("app.dialect.gender_clues.request_ollama", return_value=no_clues)
         clues.start()
         self.addCleanup(clues.stop)
+        # The gender model is not installed here, so the voice classifier decides unless a test installs it.
+        model = patch("app.dub_jobs.decide_genders", side_effect=ValueError("The gender model is not installed."))
+        self.model = model.start()
+        self.addCleanup(model.stop)
 
     def stages(self):
         return LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), None,
@@ -254,12 +258,10 @@ class GenderPipelineTest(unittest.TestCase):
             self.assertEqual(stages.find_genders(self.wav, self.review), {"a": "male"})
         classify.assert_called_once()
 
-    def test_one_analysis_wav_classification_is_reused_by_retries_dialects_and_voice(self):
+    def test_one_model_decision_is_reused_by_retries_dialects_and_voice(self):
+        self.model.side_effect, self.model.return_value = None, GENDERS
+
         def runtime(command, **kwargs):
-            if command[3] == "app.voice.genders":
-                self.assertIn(self.wav, command)
-                self.assertEqual(command[0], Path(sys.executable))
-                return subprocess.CompletedProcess(command, 0, stdout=json.dumps(GENDERS))
             self.assertEqual(command[3], "app.voice")
             self.assertEqual(Path(command[command.index("--source-wav") + 1]).name, "dialogue.wav")
             saved = Path(command[command.index("--speaker-genders") + 1])
@@ -274,14 +276,15 @@ class GenderPipelineTest(unittest.TestCase):
             # Deliberately use a fresh stages instance to verify that the result was saved.
             job = self.adapt_job(self.stages(), "saudi")
             self.adapt_job(stages, "egyptian")
-            self.assertEqual(len(run.call_args_list), 1)
+            self.model.assert_called_once()
+            run.assert_not_called()
             self.assertEqual([gender_fields(context) for context in self.contexts],
                              [[("male", "female"), ("female", "male")]] * 3)
             dialogue = self.wav.with_name("dialogue.wav")
             with self.assertRaisesRegex(ValueError, "Stop after inspecting voice subprocess inputs"):
                 stages.screen(self.job_dir, dialogue, self.review, job.dialect, job.adapted,
                               {"turn-0"}, stages.voice_python, stages.voice_provider)
-            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_count, 1)
 
     def test_dialogue_pitch_decides_both_translation_and_voice_descriptions(self):
         import numpy as np
@@ -324,7 +327,7 @@ class GenderPipelineTest(unittest.TestCase):
         self.assertEqual({s: d.split(",")[0] for s, d in voice_descriptions(decided, self.review["turns"]).items()},
                          {"a": "male", "b": "female"})
 
-    def test_failed_classification_is_not_saved_and_a_restart_classifies_again(self):
+    def test_decisions_without_the_model_are_not_saved_and_a_restart_decides_again(self):
         failure = subprocess.CalledProcessError(1, ["python"], stderr="classifier failed")
         success = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))
         saved = self.root / "speaker-genders"
@@ -339,13 +342,16 @@ class GenderPipelineTest(unittest.TestCase):
             self.assertEqual(list(saved.glob("*")), [], "A failed classification must not be saved.")
             self.adapt_job(self.stages(), "egyptian")  # a restart, e.g. after installing the classifier
             self.assertEqual(run.call_count, 2, "A restart classifies again.")
-            self.assertEqual(len(list(saved.glob("*.json"))), 1, "A real classification is saved.")
+            self.assertEqual(list(saved.glob("*")), [], "The classifier's fallback decision is not saved.")
+            self.model.side_effect, self.model.return_value = None, GENDERS  # the gender model is installed
             self.adapt_job(self.stages(), "saudi")
-            self.assertEqual(run.call_count, 2, "The saved classification is reused.")
+            self.assertEqual(len(list(saved.glob("*.json"))), 1, "The model's decision is saved.")
+            self.adapt_job(self.stages(), "egyptian")
+            self.assertEqual((run.call_count, self.model.call_count), (2, 3), "The saved decision is reused.")
         self.assertIn("classifier failed", "\n".join(logs.output))
         known = [("male", "female"), ("female", "male")]
         self.assertEqual([gender_fields(context) for context in self.contexts],
-                         [[(None, None)] * 2] * 2 + [known] * 2)
+                         [[(None, None)] * 2] * 2 + [known] * 3)
 
     def test_gender_runtime_falls_back_to_the_installed_voice_runtime(self):
         missing = self.root / "missing" / "python"
