@@ -377,6 +377,23 @@ class ShorterLineTests(unittest.TestCase):
             rows = json.loads((job / "out" / "timing.json").read_text())["lines"]
         self.assertEqual([row["unresolved"] for row in rows], [True, False])
 
+    def test_the_timing_report_marks_a_take_voiced_without_its_pause(self):
+        """Sol review 4: the dropped-pause note reaches timing.json, not only the take manifest."""
+        review = review_of((0.0, 1.0, "Wait — come here."), (1.2, 3.0, "Fine."))
+        adapted = adapted_for(review, WAIT_ARABIC, FINE)
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            fit.write_take(job / "a.wav", measure.Audio(np.full(800, 2000, dtype=np.int16), 8000))
+            checks = {"t1": ["decoded_pcm", generate.PAUSE_DROPPED], "t2": ["decoded_pcm"]}
+            takes = [dict(turnId=turn["id"], audioPath="a.wav", start=turn["start"], end=turn["end"], duration=.1,
+                          checks=checks[turn["id"]]) for turn in review["turns"]]
+            manifest = dict(sourceId="s", reviewRevision=1, dialect="egyptian", takes=takes,
+                            failures=[])
+            fit.fit_timing(job, review, manifest, out=job / "out", adapted=adapted)
+            rows = json.loads((job / "out" / "timing.json").read_text())["lines"]
+        self.assertEqual([row["pauseDropped"] for row in rows], [True, False])
+        self.assertFalse(fit.failure_row(dict(turnId="t1"), None)["pauseDropped"], "an unvoiced line paused nothing")
+
     def test_the_prompts_state_the_maximum_letters(self):
         from app.dialect import local
 
@@ -1403,6 +1420,10 @@ OVERLAPPED = review_of((0.0, 0.38, "Got any?"), (0.30, 1.6, "Yes, a few."), (2.0
 OVERLAPPED_ARABIC = {"t1": "عندك", "t2": "أيوه، شوية", "t3": "عايزة كام؟", "t4": "عايزة تمانية", "t5": "ماشي"}
 
 
+LISTEN = review_of((0.0, 1.2, "Listen."), (1.4, 3.0, "Fine."))
+LISTEN_ARABIC = "اسمعني كويس"  # "listen to me well": too long for 1.20 s; "اسمع" alone is a whole word
+
+
 class MeaningfulShorterTests(unittest.TestCase):
     """Mac finding: a shorter wording is never a stub or a cut word; with no room for one the line stays."""
 
@@ -1451,10 +1472,26 @@ class MeaningfulShorterTests(unittest.TestCase):
         context = [{"id": "t1", "text": "I want eight.", "maxArabicLetters": 6, "tooLongArabic": "عايزة تمانية"}]
         self.assertIn("whole words", local.shorter_wording(context))
 
-    def test_a_cut_word_is_told_apart_from_a_shorter_wording(self):
-        self.assertTrue(adaptation.cuts_word("عا", "عايزة تمانية"))
-        self.assertTrue(adaptation.cuts_word("عايزة تما", "عايزة تمانية"))
-        self.assertTrue(adaptation.cuts_word("ع", "عندك"))
-        self.assertFalse(adaptation.cuts_word("عايزة", "عايزة تمانية"))
-        self.assertFalse(adaptation.cuts_word(TURN2_SHORTER, TURN2_ARABIC))
-        self.assertFalse(adaptation.cuts_word("استنى، تعالى", WAIT_ARABIC))
+    def test_a_fragment_is_told_apart_from_a_shorter_wording(self):
+        """Sol review 4: whole words, not prefixes, decide; a short word the line already said is a word."""
+        self.assertTrue(adaptation.has_fragment("عا", "عايزة تمانية"))
+        self.assertTrue(adaptation.has_fragment("ع", "عندك"))
+        self.assertTrue(adaptation.has_fragment("اسمع نف", TOO_LONG))
+        self.assertFalse(adaptation.has_fragment("عايزة", "عايزة تمانية"))
+        self.assertFalse(adaptation.has_fragment("اسمع", LISTEN_ARABIC), "a complete shorter imperative")
+        self.assertFalse(adaptation.has_fragment("يا سارة", "يا سارة استنى"), "a kept two-letter word")
+        self.assertFalse(adaptation.has_fragment(TURN2_SHORTER, TURN2_ARABIC))
+        self.assertFalse(adaptation.has_fragment("استنى، تعالى", WAIT_ARABIC))
+
+    def test_a_shorter_complete_word_is_accepted_and_voiced_in_arabic(self):
+        """Sol review 4 probe: "اسمعني كويس" in a 1.20 s cue; the retry "اسمع" is a whole word and fits."""
+        limit = letter_limit(LISTEN_ARABIC, 1.2, character_budget(LISTEN["turns"][0]))
+        self.assertGreaterEqual(limit, letters("اسمع"))
+        result = adapt_with_fallback(LISTEN, "egyptian",
+                                     [("jais", model({"t1": LISTEN_ARABIC, "t2": FINE}, {"t1": "اسمع"}))])
+        line = result["lines"][0]
+        self.assertEqual((line["text"], line["oldWording"]), ("اسمع", LISTEN_ARABIC))
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), LISTEN, result, DurationProvider())
+        self.assertEqual(manifest["failures"], [], "no cue falls back to the English voice")
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1", "t2"])
