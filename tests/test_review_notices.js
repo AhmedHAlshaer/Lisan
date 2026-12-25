@@ -26,16 +26,18 @@ test("review renders every applicable speaker notice on its own turn", () => {
     },
   };
   const draft = {
-    speakers: [{ id: "s1", name: "One" }, { id: "s2", name: "Two" }],
+    speakers: [{ id: "s1", name: "One" }, { id: "s2", name: "Two" }, { id: "s3", name: "Three" }],
     turns: [
       { id: "t1", speakerId: "s1", start: 0, end: 1, text: "Hello" },
       { id: "t2", speakerId: "s2", start: 1, end: 2, text: "Hi" },
+      { id: "t3", speakerId: "s3", start: 2, end: 3, text: "Answer the phone" },
     ],
     speakerChecks: [
       { turnId: "t1", kind: "note", from: "s1" },
       { turnId: "t2", kind: "move", from: "s1", to: "s2" },
       { turnId: "t1", kind: "note", from: "s1", reason: "speaker changed mid-sentence" },
       { turnId: "t1", kind: "note", from: "s2", reason: "stale notice" },
+      { turnId: "t3", kind: "split", from: "s1", to: "s3" },
     ],
   };
   const script = fs.readFileSync(path.join(__dirname, "../app/static/review.js"), "utf8");
@@ -43,5 +45,5 @@ test("review renders every applicable speaker notice on its own turn", () => {
   const notices = nodes.get("#dialogue-turns").children.map((row) =>
     row.children[1].children.filter((child) => child.tagName === "span" && !child.hidden)
       .map((child) => child.textContent));
-  assert.deepEqual(notices, [["Check speaker", "speaker changed mid-sentence"], ["Moved from One"]]);
+  assert.deepEqual(notices, [["Check speaker", "speaker changed mid-sentence"], ["Moved from One"], ["Moved from One"]]);
 });

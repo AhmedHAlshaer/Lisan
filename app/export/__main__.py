@@ -16,10 +16,12 @@ def main():
     parser.add_argument("dialect")
     parser.add_argument("job_dir", type=Path)
     parser.add_argument("--separator-model", type=Path, required=True)
+    parser.add_argument("--soundtrack", type=Path, help="the dub job's saved separation of this original")
     args = parser.parse_args()
     try:
         result = export_dub(args.source, read_json(args.review), read_json(args.takes),
-                            args.dialect, args.job_dir, separator_model=args.separator_model)
+                            args.dialect, args.job_dir, separator_model=args.separator_model,
+                            saved_soundtrack=args.soundtrack)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Export failed: {error}\n")
     print(json.dumps(result))

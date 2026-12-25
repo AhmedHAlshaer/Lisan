@@ -2,6 +2,9 @@
 
 import numpy as np
 
+# background() subtracts this multiple of the model's vocal estimate; stems divide it back out.
+VOCAL_SCALE = 1.021
+
 
 def background(original, model):
     import onnxruntime
@@ -47,4 +50,4 @@ def background(original, model):
     valid = slice(overlap, overlap + stereo.shape[1])
     speech = vocals[:, valid] / np.maximum(1e-5, weights[valid])
     estimate = resample_poly(speech, 160, 147, axis=1).T[:len(original)]
-    return original - 1.021 * estimate
+    return original - VOCAL_SCALE * estimate

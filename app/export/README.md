@@ -15,6 +15,18 @@ python3 -B -m app.export ORIGINAL.mp4 REVIEW.json TAKES.json palestinian JOB_DIR
   --separator-model VOICE_SEPARATOR.onnx
 ```
 
+`--soundtrack SOUNDTRACK.wav` reuses a separation of the same original with the
+same model instead of separating again; one that does not fit is ignored. The
+dub job makes it with the 48 kHz dialogue stem the voices copy actors from:
+
+```sh
+python3 -B -m app.export.stem ORIGINAL.mp4 DIALOGUE.wav --soundtrack SOUNDTRACK.wav \
+  --separator-model VOICE_SEPARATOR.onnx
+```
+
+Without `--soundtrack`, `app.export.stem` separates a 16 kHz analysis WAV, the
+dub job's fallback when the original cannot be separated.
+
 The runtime uses the installed NumPy, SciPy, PyTorch, ONNX Runtime, and macOS
 Swift and Core Audio tools. It loads the model from disk and runs offline.
 Success returns the v1 manifest (one JSON object on stdout for the CLI).

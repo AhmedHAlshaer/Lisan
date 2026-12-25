@@ -17,7 +17,10 @@ line. It falls back to a shouted turn only when the speaker has nothing calmer,
 and never uses a turn more than 25 dB below the speaker's loudest one (near
 silence). It also extracts a second clean turn of at least 1 s for retry when
 available. A dialogue
-stem on the same timeline can improve the reference. Use
+stem on the same timeline can improve the reference; samples keep the source's
+rate, so the dub passes the 48 kHz stem it separates from the original media
+(the actor's voice above 8 kHz is in the sample) and models that need 16 kHz
+resample it themselves. Use
 `--references "$job_dir/references.json"` with already extracted clean WAVs.
 The JSON is the v1 array of rows with `speakerId`, `start`, `end`, and
 `audioPath`. Each reference window must be inside a reviewed, non-overlapping
