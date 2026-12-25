@@ -108,13 +108,14 @@ class GenderContextTest(unittest.TestCase):
                 self.assertIn("first-person forms agree with speakerGender", instructions)
                 self.assertIn("second-person forms agree with listenerGender", instructions)
 
-    def test_prompts_without_gender_fields_have_no_agreement_rule(self):
+    def test_prompts_without_gender_fields_have_no_agreement_check_but_the_masculine_default(self):
         context = [{"id": "turn-0", "speakerId": "a", "text": "Are you ready?"}]
         for model in (DEFAULT_MODEL, QWEN35_MODEL):
             with self.subTest(model=model):
                 instructions = self.instructions(model, context)
-                self.assertNotIn("speakerGender", instructions)
-                self.assertNotIn("listenerGender", instructions)
+                self.assertNotIn("agree with speakerGender", instructions)
+                self.assertNotIn("agree with listenerGender", instructions)
+                self.assertIn("When speakerGender is missing, use masculine", instructions)
 
 
 class GenderPipelineTest(unittest.TestCase):
@@ -130,6 +131,11 @@ class GenderPipelineTest(unittest.TestCase):
         self.review = transcript("a", "b")
         save_review(self.job_dir / "review.json", self.review)
         self.contexts = []
+        # These lines carry no gendered words; the local clue model is never contacted.
+        no_clues = {"done_reason": "stop", "message": {"content": json.dumps({"clues": []})}}
+        clues = patch("app.dialect.gender_clues.request_ollama", return_value=no_clues)
+        clues.start()
+        self.addCleanup(clues.stop)
 
     def stages(self):
         return LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), None,
