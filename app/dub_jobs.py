@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import subprocess
 import uuid
 import wave
@@ -25,13 +26,16 @@ from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, w
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.export.render import RATE as FULL_BAND_RATE  # the separator's rate: keeps the voice above 8 kHz
 from app.review import read_json, save_review
+from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
 from app.voice.generate import VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 2
+GENDER_CACHE_VERSION = 4  # Relative pitch must satisfy every opposite-gender anchor and the midpoint.
+GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
+VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
 # Each later model retries only the lines the earlier ones flagged.
 # Transcripts whose name lookup failed this session; every dialect then translates without names.
@@ -164,6 +168,11 @@ class LocalStages:
             logging.warning("Could not save speaker genders to disk: %s", error)
             self.unsaved_genders[path] = genders
         return genders
+
+    def gender_review_flags(self, wav, review):
+        genders = self.saved_genders(self.genders_path(wav, review), review) or {}
+        return [{"turnId": turn["id"], "reason": GENDER_UNKNOWN}
+                for turn in review["turns"] if turn["speakerId"] not in genders]
 
     def classify_genders(self, wav, review):
         """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""
@@ -326,11 +335,28 @@ class LocalStages:
             save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
             pitch_options = ("--separated-dialogue",) if wav.name == DIALOGUE_STEM_NAME else ()
-            self.run(python, "voice", job, job / "review.json", dialect, adaptation,
-                     "--source-wav", wav, "--provider", provider,
-                     "--speaker-genders", gender_input,
-                     "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options, timeout=3600)
-            return manifest.read_manifest(output, review, dialect, pending, job)
+            try:
+                self.run(python, "voice", job, job / "review.json", dialect, adaptation,
+                         "--source-wav", wav, "--provider", provider,
+                         "--speaker-genders", gender_input, "--stage-timeout", str(VOICE_STAGE_TIMEOUT),
+                         "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options,
+                         timeout=VOICE_STAGE_TIMEOUT)
+                screened = manifest.read_manifest(output, review, dialect, pending, job)
+            except ValueError:
+                checkpoint = Path(work) / "screened.json"
+                if not checkpoint.is_file():
+                    raise
+                shutil.rmtree(job / ("timing-" + Path(work).name), ignore_errors=True)
+                logging.warning("Timing fit did not finish; keeping screened takes.")
+                return manifest.read_manifest(checkpoint, review, dialect, pending, job)
+            sidecar = Path(work) / SIDECAR_NAME
+            if sidecar.is_file():
+                try:
+                    sidecar.replace(job / SIDECAR_NAME)
+                except OSError as error:
+                    logging.warning("Could not save timing metrics: %s", error)
+            return screened
+
 
     def dialogue_stem(self, wav):
         """Clone voices from separated dialogue when the separator is installed; else the mix."""
@@ -409,6 +435,10 @@ class LocalStages:
             detail = error.stderr.strip().splitlines()
             raise ValueError(f"Local {stage} failed. " + (detail[-1] if detail else
                              "Check the installed runtime and model and try again.")) from error
+        if stage == "voice":
+            for message in result.stderr.splitlines():
+                if message.startswith(("INFO:app.timing", "WARNING:root:Timing fit")):
+                    logging.info("Voice: %s", message)
         return result.stdout
 
 
@@ -449,6 +479,7 @@ class DubJob:
     error: str | None = None
     kept: list = field(default_factory=list)
     needs_review: list = field(default_factory=list)
+    gender_review: list = field(default_factory=list)
     published: int = 0
     # Start times of lines every model translated without their character name.
     lost_names: list = field(default_factory=list)
@@ -466,9 +497,13 @@ class DubJob:
             version = f"?v={self.published}"
             result.update(videoUrl=self.url + "/preview" + version,
                           downloadUrl=self.url + "/download" + version, keptOriginal=self.kept,
-                          needsReview=self.needs_review)
+                          needsReview=self.gender_review + self.needs_review)
             result["voiceNotMatchedCount"] = sum(
                 row["reason"] == VOICE_NOT_MATCHED for row in self.needs_review)
+        elif self.gender_review:
+            result["needsReview"] = self.gender_review
+        if self.adapted is not None:
+            result["genderUnknownCount"] = len(self.gender_review)
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.error:
@@ -593,8 +628,10 @@ class DubJobs:
         try:
             if stage == "adapting":
                 adapted = validate_manifest(self.stages.adapt(review, dialect, wav=wav), review, dialect)
+                gender_review = self.stages.gender_review_flags(wav, review)
                 with self.lock:
                     job.adapted = adapted
+                    job.gender_review = gender_review
                     job.lost_names = [line["start"] for line in adapted["lines"] if "missing_name" in line["issues"]]
                     if any(line["issues"] for line in adapted["lines"]):
                         next_stage = "review"

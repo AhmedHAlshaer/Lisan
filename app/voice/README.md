@@ -194,13 +194,21 @@ least two clips.
 With `--voices designed` (the default) every speaker is voiced from a clean designed
 voice instead of a copy of the actor. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
-speaker's non-overlapping turns of at least 0.5 s, weighted by length; a gender is
-chosen only when at least 65% of the vote agrees. On separated dialogue only,
+speaker's non-overlapping turns of at least 0.5 s, weighted by length; a
+decisive vote needs at least 65% agreement. On separated dialogue only,
 median F0 above 200 Hz chooses female and below 135 Hz chooses male, overriding
-a conflicting vote. The inclusive 135–200 Hz band keeps the classifier label
-(or leaves it unknown if the vote was inconclusive). With no dialogue stem, the
-classifier alone decides. Translation and voice design use the same gender
-decision; pitch also helps select a distinct description within that gender.
+a conflicting vote. Within the inclusive 135–200 Hz band, a decisive vote stands.
+Otherwise, relative pitch can decide female only above the band midpoint (167.5 Hz)
+and at least 1.5× the highest decided male's F0. It can decide male only below
+the midpoint and at most 1/1.5× the lowest decided female's F0. A relative
+decision requires a measured opposite-gender anchor and cannot override a
+classifier leaning (at least 55%). Pitch alone may decide when there is no
+classifier vote (for example, all turns are too short or overlapped), with the
+same ratio and midpoint requirements for relative pitch. With no dialogue stem,
+the classifier alone decides. Unknown speakers' lines get a visible,
+non-blocking review note and count toward `genderUnknownCount` in the run summary.
+Translation and voice design use the same gender decision;
+pitch also helps select a distinct description within that gender.
 For standalone voice runs, pass `--separated-dialogue` only when the source WAV
 is a dialogue stem. OmniVoice designs one sample per description, reused across
 that speaker's lines.

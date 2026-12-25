@@ -58,12 +58,10 @@ def validate_genders(genders, review):
     return genders
 
 
-def speaker_genders(signal, rate, turns, classify):
-    """Return {speakerId: "male" | "female"} from duration-weighted votes over each speaker's turns.
+def speaker_gender_shares(signal, rate, turns, classify):
+    """Return each speaker's duration-weighted classifier probabilities.
 
-    `classify(samples, rate)` returns {"male": p, "female": p}. Overlapping turns (another
-    voice may be louder) and turns too short to judge do not vote. A speaker without a clear
-    majority is left out, so the caller copies that actor rather than risk the wrong gender.
+    Overlapping turns (another voice may be louder) and turns too short to judge do not vote.
     """
     votes = {}
     for turn in turns:
@@ -75,13 +73,16 @@ def speaker_genders(signal, rate, turns, classify):
         tally = votes.setdefault(turn["speakerId"], {"male": 0.0, "female": 0.0})
         for label in tally:
             tally[label] += max(0.0, float(scores.get(label, 0.0))) * seconds
-    genders = {}
-    for speaker, tally in votes.items():
-        total = tally["male"] + tally["female"]
-        winner = max(tally, key=tally.get)
-        if total > 0 and tally[winner] / total >= MIN_GENDER_SHARE:
-            genders[speaker] = winner
-    return genders
+    return {speaker: {label: score / total for label, score in tally.items()}
+            for speaker, tally in votes.items() if (total := sum(tally.values())) > 0}
+
+
+def gender_vote(shares, minimum):
+    if shares:
+        winner = max(shares, key=shares.get)
+        if shares[winner] >= minimum:
+            return winner
+    return None
 
 
 def voice_descriptions(genders, turns, pitches=None):

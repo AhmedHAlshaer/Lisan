@@ -15,6 +15,16 @@ from app.dialect.manifest import DIALECTS
 from app.dub_jobs import MIN_VOICE_SECONDS, DubBusy, DubError, check_dub_timeline, script_lines
 from app.review import ReviewError, apply_edit
 
+# Measure speech alone so silence after a clipped phrase cannot hide it.
+FRAGMENT_SECONDS = 1.0
+# Limit a join to a brief pause within a sentence.
+FRAGMENT_MAX_GAP_SECONDS = 0.8
+# Short clauses with more words may already stand on their own.
+FRAGMENT_MAX_WORDS = 2
+# A finished short reply is not a fragment.
+SENTENCE_ENDINGS = (".", "?", "!", "…", "؟")
+MID_SENTENCE_NOTE = "speaker changed mid-sentence"
+
 RUNNING_STAGES = {"adapting", "voice", "exporting"}
 # How long an accepted run waits for a manual dub to free the voice slot.
 BUSY_WAIT_SECONDS = 2 * 60 * 60
@@ -39,11 +49,58 @@ def _join_target(turns, index):
 
     if index > 0 and turn["start"] < turns[index - 1]["end"]:
         return index - 1 if compatible(turns[index - 1]) else None
+    if speaker is None and 0 < index < len(turns) - 1 and _is_fragment(turn):
+        before, after = turns[index - 1]["speakerId"], turns[index + 1]["speakerId"]
+        if before is not None and after is not None and before != after:
+            # Even mandatory slot repair cannot safely place these words.
+            return None
     if index + 1 < len(turns) and compatible(turns[index + 1]):
         return index
     if index > 0 and compatible(turns[index - 1]):
         return index - 1
     return None
+
+
+def _ends_sentence(text):
+    return text.rstrip("\"'”’»)] ").endswith(SENTENCE_ENDINGS)
+
+
+def _is_fragment(turn, chain_seconds=None):
+    text = turn["text"].strip()
+    if chain_seconds is not None:
+        # The word limit starts a chain, not each continuation of that chain.
+        short = chain_seconds < FRAGMENT_SECONDS
+    else:
+        short = (turn["end"] < turn["start"] + FRAGMENT_SECONDS
+                 and 0 < len(text.split()) <= FRAGMENT_MAX_WORDS)
+    return short and not _ends_sentence(text)
+
+
+def _fragment_join(turn, following, chain_seconds):
+    return (not turn.get("speakerGuessedByCleanup") and not following.get("speakerGuessedByCleanup")
+            and turn["speakerId"] == following["speakerId"]
+            and following["start"] < turn["end"] + FRAGMENT_MAX_GAP_SECONDS
+            and _is_fragment(turn, chain_seconds))
+
+
+def _note_speaker_changes(review):
+    existing = {(check["turnId"], check["from"]) for check in review.get("speakerChecks", [])
+                if check.get("reason") == MID_SENTENCE_NOTE}
+    turns = review["turns"]
+    for previous, turn, following in zip(turns, turns[1:], turns[2:]):
+        speaker = turn["speakerId"]
+        key = (turn["id"], speaker)
+        if (previous["speakerId"] == following["speakerId"] != speaker
+                and _is_fragment(turn) and key not in existing):
+            review.setdefault("speakerChecks", []).append({
+                "turnId": turn["id"], "from": speaker, "to": following["speakerId"],
+                "kind": "note", "reason": MID_SENTENCE_NOTE,
+            })
+
+
+def _repair_error(turn):
+    return ReviewError(f"The line at {turn['start']:.2f} s is too short, empty or overlaps "
+                       "another speaker. Open Edit, fix it, then press Dub it again.")
 
 
 def _needs_join(turns, index):
@@ -53,26 +110,23 @@ def _needs_join(turns, index):
     return crosses or too_short or not turn["text"].strip()
 
 
-def auto_clean(review):
-    """Fix what blocks a dub without a person: fragments, crossings, empty and unassigned lines.
-
-    Each fix is an ordinary review edit, so the revision history stays honest. Two
-    known speakers' words are never merged; a line with no safe join raises a
-    ReviewError naming it for repair in Edit. The overlap flag stays a note.
-    Returns the number of edits applied.
-    """
+def _repair_structure(review):
+    # Mandatory timeline repairs are independent of fragment eligibility.
+    turns = review["turns"]
     edits = 0
     while True:
-        turns = review["turns"]
         index = next((i for i in range(len(turns)) if _needs_join(turns, i)), None)
         if index is None:
-            break
-        target = _join_target(turns, index) if len(turns) > 1 else None
+            return edits
+        target = _join_target(turns, index)
         if target is None:
-            raise ReviewError(f"The line at {turns[index]['start']:.2f} s is too short, empty or overlaps "
-                              "another speaker. Open Edit, fix it, then press Dub it again.")
+            raise _repair_error(turns[index])
         apply_edit(review, {"turnId": turns[target]["id"], "joinNext": True})
         edits += 1
+
+
+def _assign_speakers(review):
+    edits = 0
     # Use only the speakers the draft assigned, so one guess never feeds the next.
     known = [(turn["start"], turn["speakerId"]) for turn in review["turns"] if turn["speakerId"] is not None]
     new_speaker = None
@@ -84,9 +138,33 @@ def auto_clean(review):
         else:
             speaker = new_speaker or "new"
         apply_edit(review, {"turnId": turn["id"], "speakerId": speaker})
+        # Keep the guess visible, but distinguish it from analyzer suggestions.
+        turn["speakerSuggested"] = True
+        turn["speakerGuessedByCleanup"] = True
         if speaker == "new":
             new_speaker = turn["speakerId"]
         edits += 1
+    return edits
+
+
+def auto_clean(review):
+    """Repair and join via review edits, then note possible diarization changes."""
+    edits = _repair_structure(review) + _assign_speakers(review)
+    turns = review["turns"]
+    index = 0
+    chain_seconds = None
+    while index + 1 < len(turns):
+        turn, following = turns[index:index + 2]
+        if _fragment_join(turn, following, chain_seconds):
+            if chain_seconds is None:
+                chain_seconds = turn["end"] - turn["start"]
+            chain_seconds += following["end"] - following["start"]
+            apply_edit(review, {"turnId": turn["id"], "joinNext": True})
+            edits += 1
+        else:
+            chain_seconds = None
+            index += 1
+    _note_speaker_changes(review)
     return edits
 
 
@@ -112,6 +190,7 @@ class DialectRun:
     download_url: str | None = None
     kept: list = field(default_factory=list)
     needs_review: list = field(default_factory=list)
+    gender_unknown_count: int | None = None
     # Start times of lines finished although every model dropped a character name.
     lost_names: list = field(default_factory=list)
     script: list = field(default_factory=list)
@@ -121,6 +200,8 @@ class DialectRun:
         result = {"dialect": self.dialect, "step": self.step, "keptOriginal": self.kept}
         if self.needs_review:
             result["needsReview"] = self.needs_review
+        if self.gender_unknown_count is not None:
+            result["genderUnknownCount"] = self.gender_unknown_count
         if self.lost_names:
             result["lostNames"] = self.lost_names
         if self.script:
@@ -263,6 +344,7 @@ class QuickDubs:
             dialect_run.download_url = snapshot.get("downloadUrl")
             dialect_run.kept = snapshot.get("keptOriginal", [])
             dialect_run.needs_review = snapshot.get("needsReview", [])
+            dialect_run.gender_unknown_count = snapshot.get("genderUnknownCount")
             dialect_run.lost_names = snapshot.get("lostNames", [])
             if snapshot.get("script"):
                 dialect_run.script = snapshot["script"]

@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest import mock
 
 from app.voice import __main__ as voice_cli
-from app.voice.designed import VARIANTS, load_voices, save_voices, speaker_genders, voice_descriptions
+from app.voice.designed import VARIANTS, load_voices, save_voices, voice_descriptions
+from app.voice.genders import classify_speakers
 
 
 def turn(speaker, start, end):
@@ -16,6 +17,10 @@ def turn(speaker, start, end):
 
 
 class GenderTests(unittest.TestCase):
+    def classify(self, signal, rate, turns, model):
+        with mock.patch("app.voice.genders.read_mono_pcm16", return_value=(signal, rate)):
+            return classify_speakers("unused.wav", {"turns": turns}, model)
+
     def test_votes_are_weighted_by_duration_and_short_turns_are_skipped(self):
         turns = [turn("a", 0.0, 3.0), turn("a", 3.0, 3.4), turn("a", 4.0, 5.0), turn("b", 6.0, 8.0),
                  turn("c", 9.0, 9.3)]
@@ -30,18 +35,18 @@ class GenderTests(unittest.TestCase):
             return scores[start]
 
         signal = [i for i in range(10 * 100)]  # sample value = index, so the classifier can see the start
-        self.assertEqual(speaker_genders(signal, 100, turns, classify), {"a": "male", "b": "female"})
+        self.assertEqual(self.classify(signal, 100, turns, classify), {"a": "male", "b": "female"})
         self.assertNotIn(3.0, calls)
 
     def test_a_tied_unsure_empty_or_overlapping_vote_copies_the_actor(self):
         signal = [0.0] * 1000
         for scores in ({"male": 0.5, "female": 0.5}, {"male": 0.51, "female": 0.49}, {}):
-            self.assertEqual(speaker_genders(signal, 100, [turn("a", 0.0, 2.0)], lambda s, r: scores), {})
+            self.assertEqual(self.classify(signal, 100, [turn("a", 0.0, 2.0)], lambda s, r: scores), {})
         overlap = dict(turn("a", 2.0, 8.0), overlap=True)
         clean = turn("a", 0.0, 2.0)
         classify = lambda samples, rate: ({"male": 0.0, "female": 1.0} if len(samples) > 300
                                           else {"male": 1.0, "female": 0.0})
-        self.assertEqual(speaker_genders(signal, 100, [clean, overlap], classify), {"a": "male"},
+        self.assertEqual(self.classify(signal, 100, [clean, overlap], classify), {"a": "male"},
                          "a louder voice in an overlap does not vote")
 
     def test_same_gender_speakers_never_share_a_description(self):

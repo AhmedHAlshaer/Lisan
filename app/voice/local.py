@@ -10,6 +10,8 @@ from threading import Lock
 
 from tools.take_selection import OMNIVOICE_PADDING_SECONDS, StopReason, generation_stop
 
+from app.timing.policy import TARGET_SPEECH_KEY
+
 from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
 
 VOICE_HOME = Path.home() / "Library/Application Support/Language Converter/Voice Test"
@@ -65,7 +67,7 @@ def chatterbox_settings(line, strategy):
     """Return the token budget, temperature and repetition penalty for one attempt."""
     budget = round(25 * max(7, (line["end"] - line["start"]) * 2 + 0.75))
     if strategy is Strategy.FIT_CUE:
-        budget = min(budget, max(12, round(25 * cue_frames(line) / EXPORT_RATE) + 8))
+        budget = min(budget, max(12, round(25 * line.get(TARGET_SPEECH_KEY, cue_frames(line) / EXPORT_RATE)) + 8))
     temperature = 0.64 if strategy is Strategy.DEFAULT else 0.54
     repetition_penalty = 2.8 if strategy is Strategy.STABLE_DECODE else 2.55
     return budget, temperature, repetition_penalty
@@ -112,7 +114,7 @@ def omnivoice_options(line, attempt, strategy):
     options = {"num_step": 32, "duration": target}
     if strategy is Strategy.FIT_CUE:
         scale = FIT_CUE_SCALES[0 if attempt == 2 else 1]
-        options["duration"] = omnivoice_duration(line, target * scale)
+        options["duration"] = omnivoice_duration(line, line.get(TARGET_SPEECH_KEY, target * scale))
     elif strategy is Strategy.EXTEND_ENDING:
         options.update(num_step=40, duration=omnivoice_duration(line, target + (attempt - 1) * CUT_RETRY_SECONDS))
     elif strategy is Strategy.CLEAR_SPEECH:
@@ -300,6 +302,7 @@ def load_transcriber(cache):
 
 class OmniVoice:
     checks_cut_ending = True
+    clamp_retake_duration = staticmethod(omnivoice_duration)
     name = "lahgtna-omnivoice-v2"
     languages = {"palestinian": "Palestinian Lahgtna", "egyptian": "Egyptian Lahgtna",
                  "saudi": "Saudi Lahgtna"}

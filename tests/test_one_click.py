@@ -35,6 +35,143 @@ class AutoCleanTests(unittest.TestCase):
         self.assertEqual(turns[3]["speakerId"], "speaker-2")
         self.assertTrue(turns[1]["overlap"], "the overlap flag stays a note")
 
+    def test_subminimum_slots_are_repaired_and_approved_as_on_main(self):
+        for rows, expected in (
+            ([(1, 0, 3, "Here it"), (1, 3.2, 3.4, "comes")], ["Here it comes"]),
+            ([(1, 0, .2, "Yes."), (1, .25, 2, "I will.")], ["Yes. I will."]),
+            ([(1, 0, .2, "No!"), (1, .25, 2, "I won't.")], ["No! I won't."]),
+            ([(1, 0, 1.5, "Wait."), (1, 2, 2.2, "Hi"), (2, 2.25, 4, "Go.")],
+             ["Wait. Hi", "Go."]),
+            ([(2, 2, 2.2, "Yes."), (2, 2.25, 4, "We are.")], ["Yes. We are."]),
+            ([(1, 0, .25, "I am here"), (1, .28, 2, "Let's go.")], ["I am here Let's go."]),
+        ):
+            with self.subTest(rows=rows):
+                review = review_with([
+                    dict(speakerId=f"speaker-{speaker}", start=start, end=end, text=text)
+                    for speaker, start, end, text in rows
+                ])
+                self.assertTrue(clean_and_approve(review))
+                self.assertTrue(review["approved"])
+                self.assertEqual([turn["text"] for turn in review["turns"]], expected)
+                self.assert_clean_again(review)
+
+    def test_fragment_chain_does_not_stop_at_the_initial_word_limit(self):
+        review = review_with([
+            dict(speakerId="speaker-1", start=start, end=end, text=text)
+            for start, end, text in (
+                (0, .2, "A"), (.3, .5, "very"), (.6, .8, "long"),
+                (.9, 1.1, "and"), (1.2, 3, "winding road."),
+            )
+        ])
+        self.assertTrue(clean_and_approve(review))
+        self.assertEqual([(t["start"], t["end"], t["text"]) for t in review["turns"]],
+                         [(0, 3, "A very long and winding road.")])
+        self.assert_clean_again(review)
+
+    def test_a_guessed_fragment_does_not_join_a_known_speaker(self):
+        for next_start in (2.39, 2.4):
+            with self.subTest(next_start=next_start):
+                review = review_with([
+                    dict(speakerId="speaker-1", start=0, end=2, text="Hello"),
+                    dict(speakerId=None, start=2.1, end=2.3, text="you"),
+                    dict(speakerId="speaker-2", start=next_start, end=4, text="Hi there."),
+                ])
+                if next_start == 2.39:
+                    # An ambiguous, unvoiceable slot needs a human edit, not a forced guess.
+                    with self.assertRaisesRegex(ReviewError, r"2\.10 s.*Open Edit, fix it, then press Dub it again"):
+                        clean_and_approve(review)
+                else:
+                    self.assertTrue(clean_and_approve(review))
+                    self.assertEqual([t["speakerId"] for t in review["turns"]],
+                                     ["speaker-1", "speaker-2", "speaker-2"])
+                    self.assert_clean_again(review)
+                self.assertEqual([t["text"] for t in review["turns"]], ["Hello", "you", "Hi there."])
+
+    def test_sentence_endings_before_closing_quotes_and_brackets_are_kept(self):
+        for reply in ('"Yes."', "Yes.'", "Yes?”", "Yes!’", "Yes.…»", "Yes.)", "Yes.]", '("Yes.")'):
+            with self.subTest(reply=reply):
+                self.assert_clean_again(review_with([
+                    dict(speakerId="speaker-1", start=0, end=.2, text=reply),
+                    dict(speakerId="speaker-1", start=.4, end=2, text="Go."),
+                ]))
+
+    def test_sintel_fragment_uses_spoken_duration_not_the_slot(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 43.2, "end": 43.5, "text": "A"},
+            {"speakerId": "speaker-1", "start": 44.1, "end": 46.0, "text": "dangerous quest…"},
+        ])
+
+        self.assertEqual(auto_clean(review), 1)
+
+        turn, = review["turns"]
+        self.assertEqual((turn["id"], turn["start"], turn["end"], turn["text"]),
+                         ("turn-1", 43.2, 46.0, "A dangerous quest…"))
+        self.assertEqual(review["revision"], 1)
+        self.assertEqual([t["text"] for t in review["originalDraft"]["turns"]], ["A", "dangerous quest…"])
+        self.assert_clean_again(review)
+
+    def test_short_replies_and_other_nonfragments_are_kept(self):
+        for text, end, next_start, next_speaker in (
+            ("Thank you.", 0.2, 0.4, "speaker-1"),
+            ("Yes?", 0.2, 0.4, "speaker-1"),
+            ("Yes!", 0.2, 0.4, "speaker-1"),
+            ("A dragon.", 0.2, 0.4, "speaker-1"),
+            ("Hi…", 0.2, 0.4, "speaker-1"),
+            ("نعم؟", 0.2, 0.4, "speaker-1"),
+            ("Hi", 0.2, 0.4, "speaker-2"),
+            ("Hi", 0.2, 1.0, "speaker-1"),  # Exactly the gap limit.
+            ("Hi", 0.2, 1.5, "speaker-1"),
+            ("Hi", 1.0, 1.1, "speaker-1"),  # Exactly the speech limit.
+            ("I can go", 0.7, 0.8, "speaker-1"),
+        ):
+            with self.subTest(text=text, end=end, next_start=next_start, next_speaker=next_speaker):
+                self.assert_clean_again(review_with([
+                    {"speakerId": "speaker-1", "start": 0.0, "end": end, "text": text},
+                    {"speakerId": next_speaker, "start": next_start, "end": 3.0, "text": "Let's go."},
+                ]))
+
+    def test_fragment_before_a_different_speaker_does_not_join_backwards(self):
+        self.assert_clean_again(review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 2.0, "text": "Wait."},
+            {"speakerId": "speaker-1", "start": 2.0, "end": 2.3, "text": "Hi"},
+            {"speakerId": "speaker-2", "start": 2.4, "end": 4.0, "text": "Come back."},
+        ]))
+
+    def test_sandwiched_fragment_gets_only_a_non_blocking_speaker_note(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 2.0, "text": "Listen to"},
+            {"speakerId": "speaker-2", "start": 2.0, "end": 2.4, "text": "the"},
+            {"speakerId": "speaker-1", "start": 2.5, "end": 4.0, "text": "wind."},
+        ])
+        turns = copy.deepcopy(review["turns"])
+
+        self.assertTrue(clean_and_approve(review))
+
+        self.assertTrue(review["approved"])
+        self.assertEqual(review["turns"], turns)
+        note, = review["speakerChecks"]
+        self.assertEqual((note["turnId"], note["kind"], note["reason"]),
+                         ("turn-2", "note", "speaker changed mid-sentence"))
+        self.assert_clean_again(review)
+
+    def test_cleanup_reaches_a_fixed_point_after_assigning_speakers(self):
+        review = review_with([
+            {"speakerId": "speaker-1", "start": 0.0, "end": 0.2, "text": "A"},
+            {"speakerId": None, "start": 0.4, "end": 0.7, "text": "very"},
+            {"speakerId": "speaker-1", "start": 0.9, "end": 2.5, "text": "dangerous quest."},
+        ])
+
+        auto_clean(review)
+
+        self.assertEqual([turn["text"] for turn in review["turns"]], ["A", "very", "dangerous quest."])
+        self.assertTrue(review["turns"][1]["speakerSuggested"])
+        self.assert_clean_again(review)
+
+    def assert_clean_again(self, review):
+        before = copy.deepcopy(review)
+        self.assertEqual(auto_clean(review), 0)
+        self.assertEqual(review, before)
+
     def test_crossing_and_empty_lines_are_joined_into_their_neighbour(self):
         review = review_with([
             {"speakerId": "speaker-1", "start": 0.0, "end": 3.0, "text": "First"},
@@ -161,12 +298,14 @@ class QuickDubTests(unittest.TestCase):
         self.assertEqual(saudi_updates, [("update", "saudi", "t1"), ("update", "saudi", None),
                                          ("update", "saudi", None)])
 
-    def test_ending_review_flags_reach_the_script_without_triggering_an_english_retry(self):
-        flags = [{"turnId": "t1", "reason": "ending_unconfirmed"}]
-        jobs = FakeJobs({"egyptian": [dict(done("egyptian"), needsReview=flags)]})
+    def test_review_flags_and_unknown_count_reach_the_run_without_triggering_an_english_retry(self):
+        flags = [{"turnId": "t1", "reason": "ending_unconfirmed"},
+                 {"turnId": "t1", "reason": "gender unknown, Arabic may use masculine forms"}]
+        jobs = FakeJobs({"egyptian": [dict(done("egyptian"), needsReview=flags, genderUnknownCount=1)]})
         snapshot = self.run_quick(jobs, ["egyptian"])
         run, = snapshot["dialects"]
         self.assertEqual(run["needsReview"], flags)
+        self.assertEqual(run["genderUnknownCount"], 1)
         self.assertEqual(run["keptOriginal"], [])
         self.assertFalse(any(call[0] == "update" for call in jobs.calls))
 
