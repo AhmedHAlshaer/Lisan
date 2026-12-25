@@ -392,9 +392,9 @@ runTest("gender review reason is included in visible note text", () => {
 });
 
 runTest("result summary reports the active run's unknown-gender line count", () => {
-  assert.equal(genderUnknownSummary({ genderUnknownCount: 2 }), "2 lines with unknown gender");
-  assert.equal(genderUnknownSummary({ genderUnknownCount: 1 }), "1 line with unknown gender");
-  assert.equal(genderUnknownSummary({ genderUnknownCount: 0 }), "0 lines with unknown gender");
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 2 }), "2 speakers with unknown gender");
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 1 }), "1 speaker with unknown gender");
+  assert.equal(genderUnknownSummary({ genderUnknownCount: 0 }), "0 speakers with unknown gender");
   assert.equal(genderUnknownSummary({}), "");
 });
 

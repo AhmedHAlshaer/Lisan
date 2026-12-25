@@ -17,6 +17,7 @@ from threading import Lock, Thread
 
 from app.dialect.adapt import adapt_with_fallback, review_line
 from app.dialect.arat5 import MODEL_ID as ARAT5_MODEL
+from app.dialect.gender_clues import text_genders
 from app.dialect import local as dialect_local
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
 from app.dialect.names import (ask_model_for_names, cache_name, choose_names, editable_names, english_text_hash,
@@ -32,7 +33,7 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 4  # Relative pitch must satisfy every opposite-gender anchor and the midpoint.
+GENDER_CACHE_VERSION = 6  # Clue words ignore typographic apostrophes and punctuation; cut-short answers are refused.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
@@ -101,9 +102,10 @@ class LocalStages:
                                    required=required, genders=genders, media_end=media_end)
 
     def genders_path(self, wav, review):
-        # Text edits, name substitutions and dialect choices cannot change an audio vote.
-        # Retime or reassign a speaker and the old votes no longer apply.
-        cues = [(turn["speakerId"], turn["start"], turn["end"], turn["overlap"]) for turn in review["turns"]]
+        # Name substitutions and dialect choices cannot change a decision. Retime or reassign a
+        # speaker and the old votes no longer apply; edit a line and its clues may change.
+        cues = [(turn["speakerId"], turn["start"], turn["end"], turn["overlap"], turn["text"])
+                for turn in review["turns"]]
         digest = hashlib.sha256(json.dumps([GENDER_CACHE_VERSION, cues]).encode()).hexdigest()
         root = self.names_dir.parent if self.names_dir is not None else wav.parent
         return root / "speaker-genders" / f"{review['sourceId']}-{digest}.json"
@@ -119,23 +121,31 @@ class LocalStages:
             logging.warning("Could not read the transcript's saved speaker genders: %s", error)
             return None
 
+    def voice_genders(self, wav, review):
+        """Return the voice's decisions, or None when the classifier could not run."""
+        try:
+            return self.classify_genders(wav, review)
+        except (OSError, ValueError) as error:
+            logging.warning("Speaker genders could not be found from the voice; deciding without it "
+                            "until the server restarts: %s", error)
+            return None
+
     def find_genders(self, wav, review):
+        """Decide once per transcript: clues in the words override the voice's decisions."""
         path = self.genders_path(wav, review)
         genders = self.saved_genders(path, review)
         if genders is not None:  # an empty result is a decision, not a cache miss
             return genders
-        try:
-            genders = self.classify_genders(wav, review)
-        except (OSError, ValueError) as error:
-            # Not a vote: never save it, so a restart with a working classifier votes again.
-            logging.warning("Speaker genders could not be found; translating without them "
-                            "until the server restarts: %s", error)
-            self.unsaved_genders[path] = {}
-            return {}
+        voice, text = self.voice_genders(wav, review), text_genders(review["turns"])
+        genders = (voice or {}) | (text or {})
         unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
         if unknown:
-            logging.warning("No clear gender vote for %d reviewed speaker(s); omitting their genders.",
+            logging.warning("No clear gender evidence for %d reviewed speaker(s); omitting their genders.",
                             len(unknown))
+        if voice is None or text is None:
+            # Not a full decision: never save it, so a restart with working models decides again.
+            self.unsaved_genders[path] = genders
+            return genders
         try:
             save_review(path, genders)
         except OSError as error:
@@ -144,9 +154,13 @@ class LocalStages:
         return genders
 
     def gender_review_flags(self, wav, review):
+        """One note per unknown speaker, on that speaker's first turn."""
         genders = self.saved_genders(self.genders_path(wav, review), review) or {}
-        return [{"turnId": turn["id"], "reason": GENDER_UNKNOWN}
-                for turn in review["turns"] if turn["speakerId"] not in genders]
+        first_turns = {}
+        for turn in review["turns"]:
+            if turn["speakerId"] not in genders:
+                first_turns.setdefault(turn["speakerId"], turn["id"])
+        return [{"turnId": turn_id, "reason": GENDER_UNKNOWN} for turn_id in first_turns.values()]
 
     def classify_genders(self, wav, review):
         """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""

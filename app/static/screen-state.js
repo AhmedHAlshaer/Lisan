@@ -129,7 +129,7 @@
 
   function genderUnknownSummary(run) {
     const count = run?.genderUnknownCount;
-    return Number.isInteger(count) ? `${count} ${count === 1 ? "line" : "lines"} with unknown gender` : "";
+    return Number.isInteger(count) ? `${count} ${count === 1 ? "speaker" : "speakers"} with unknown gender` : "";
   }
 
   const api = Object.freeze({
