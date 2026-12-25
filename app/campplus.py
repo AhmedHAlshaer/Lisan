@@ -6,6 +6,8 @@ import sys
 REPO = "funasr/campplus"
 WEIGHTS = "campplus_cn_common.bin"
 CHECKPOINTS = "checkpoints"
+# Seed-VC's own CAM++ source, which builds the model the weights belong to.
+SOURCE = "modules/campplus/DTDNN.py"
 # CAM++ was trained on 80-bin Kaldi filterbanks and gives 192-value voice embeddings.
 MEL_BINS = 80
 EMBEDDING_SIZE = 192
@@ -16,7 +18,13 @@ def load_model(seed_vc):
     from huggingface_hub import hf_hub_download
     import torch
 
-    weights = hf_hub_download(REPO, WEIGHTS, cache_dir=seed_vc / CHECKPOINTS, local_files_only=True)
+    if not (seed_vc / SOURCE).is_file():
+        raise FileNotFoundError(f"no Seed-VC checkout with CAM++ at {seed_vc}")
+    cache = seed_vc / CHECKPOINTS
+    try:
+        weights = hf_hub_download(REPO, WEIGHTS, cache_dir=cache, local_files_only=True)
+    except OSError as error:
+        raise FileNotFoundError(f"CAM++ weights {REPO}/{WEIGHTS} are not cached in {cache}: {error}") from error
     if str(seed_vc) not in sys.path:
         sys.path.append(str(seed_vc))
     from modules.campplus.DTDNN import CAMPPlus

@@ -12,13 +12,13 @@ from typing import NamedTuple
 
 if __package__:
     from . import campplus
-    from .hidden_speakers import hidden_candidates, split_hidden_speakers
-    from .speaker_check import check_speakers, embed_turns, needs_check
+    from .hidden_speakers import hidden_candidates, voice_checks
+    from .speaker_check import embed_turns, needs_check, record_checks
     from .sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 else:
     import campplus
-    from hidden_speakers import hidden_candidates, split_hidden_speakers
-    from speaker_check import check_speakers, embed_turns, needs_check
+    from hidden_speakers import hidden_candidates, voice_checks
+    from speaker_check import embed_turns, needs_check, record_checks
     from sortformer import SORTFORMER_TIMEOUT_EXIT, SortformerTimeout, diarize, diarize_timeout
 
 SAMPLE_RATE = 16_000
@@ -629,8 +629,7 @@ def check_voices(draft, waveform, scores, seed_vc):
     embeddings = embed_turns(draft["turns"], waveform, lambda: campplus.load_embedder(seed_vc, SAMPLE_RATE),
                              sample_rate=SAMPLE_RATE)
     if embeddings is not None:
-        check_speakers(draft, embeddings)
-        split_hidden_speakers(draft, candidates, embeddings)
+        record_checks(draft, voice_checks(draft, candidates, embeddings))
 
 
 def analyze(path, cache, seed_vc):

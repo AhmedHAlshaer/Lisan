@@ -59,7 +59,8 @@ class SpeakerCheckTests(unittest.TestCase):
             embeddings = speaker_check.embed_turns(draft()["turns"], np.zeros(88000), load,
                                                    sample_rate=analyze.SAMPLE_RATE)
         self.assertIsNone(embeddings)
-        self.assertIn("Speaker check skipped: campplus_cn_common.bin is not cached", logs.output[0])
+        self.assertEqual(logs.output, ["WARNING:speaker_check:Speaker check skipped: the voice model could not load: "
+                                       "campplus_cn_common.bin is not cached"])
 
     def test_encode_error_preserves_draft(self):
         review = draft()
@@ -67,7 +68,8 @@ class SpeakerCheckTests(unittest.TestCase):
         with (patch.object(campplus, "load_embedder", return_value=encode),
               self.assertLogs("speaker_check", "WARNING") as logs):
             analyze.check_voices(review, np.zeros(88000), NO_HIDDEN_VOICE, Path("seed-vc"))
-        self.assertIn("invalid embedding", logs.output[0])
+        self.assertEqual(logs.output, ["WARNING:speaker_check:Speaker check skipped: "
+                                       "the voice model could not embed this audio: invalid embedding"])
         self.assertEqual(review, draft())
 
     def test_analysis_audio_format_does_not_depend_on_speaker_check(self):
@@ -96,7 +98,8 @@ class SpeakerCheckTests(unittest.TestCase):
         original["turns"][0]["overlap"] = False
         signal = np.zeros(88000)
         signal[:24000] = 1
-        speaker_check.check_speakers(original, {"judge": [0, 1], "own": [1, 0], "other": [0, 1]})
+        speaker_check.record_checks(original, speaker_check.speaker_checks(
+            original["turns"], {"judge": [0, 1], "own": [1, 0], "other": [0, 1]}))
         review = make_review("source", original)
         self.assertEqual(review["turns"][0]["speakerId"], "b")
         self.assertEqual(review["speakerChecks"][0]["from"], "a")

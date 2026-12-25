@@ -73,15 +73,23 @@ def needs_check(turns):
     return len({turn["speakerId"] for turn in turns if eligible(turn, MIN_ANCHOR_SECONDS)}) >= 2
 
 
+def skipped(reason, error):
+    """Log why the voice checks did not run, in the line the server passes on, and return None."""
+    LOG.warning("Speaker check skipped: %s: %s", reason, error)
+    return None
+
+
 def embed_turns(turns, waveform, load_embedder, *, sample_rate):
     """Embed every turn long enough to check, or log why the check is skipped and return None."""
     try:
         embed = load_embedder()
+    except EMBEDDER_ERRORS as error:
+        return skipped("the voice model could not load", error)
+    try:
         return {turn["id"]: embed(waveform[round(turn["start"] * sample_rate):round(turn["end"] * sample_rate)])
                 for turn in turns if eligible(turn, MIN_TURN_SECONDS)}
     except EMBEDDER_ERRORS as error:
-        LOG.warning("Speaker check skipped: %s", error)
-        return None
+        return skipped("the voice model could not embed this audio", error)
 
 
 def record_checks(draft, checks):
@@ -94,7 +102,6 @@ def record_checks(draft, checks):
     draft.setdefault("speakerChecks", []).extend(checks)
 
 
-def check_speakers(draft, embeddings):
+def speaker_checks(turns, embeddings):
     """Move a turn whose voice clearly matches another speaker; note a closer call."""
-    if needs_check(draft["turns"]):
-        record_checks(draft, score_turns(draft["turns"], embeddings))
+    return score_turns(turns, embeddings) if needs_check(turns) else []

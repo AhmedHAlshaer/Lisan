@@ -16,9 +16,13 @@ download. The `--analysis-python` environment needs `torchaudio`.
 - **Hidden speaker.** Sortformer sometimes hears a second voice below its own
   threshold and leaves the turn with the main speaker. Such a turn gets a new speaker
   when a Sortformer channel that never became a speaker is active in it and its voice
-  is unlike the rest of its speaker's turns. Turns that point at the same hidden
-  channel share one new speaker.
+  is unlike the rest of its speaker's turns (cosine below 0.4 to the centroid of all
+  its speaker's other clean turns). Turns that point at the same hidden channel share
+  one new speaker.
 
-Moved turns show “Moved from …” and can be undone in Edit details. If CAM++ or its
-weights are missing, analysis logs “Speaker check skipped” and continues. Existing
-drafts and reviews are not rechecked.
+Both checks judge the speakers as diarization assigned them. A turn that gets a hidden
+speaker keeps only that change, even if its voice also resembles another speaker.
+Moved turns show “Moved from …” and can be undone back to their original speaker in
+Edit details. If CAM++, its weights or the Seed-VC checkout are missing, analysis logs
+“Speaker check skipped: …” with the path it looked in, and continues. Existing drafts
+and reviews are not rechecked.
