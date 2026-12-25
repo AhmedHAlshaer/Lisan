@@ -307,6 +307,11 @@ def judged(verdicts, asked=None, **answer):
     return patch.object(completeness, "request_ollama", side_effect=judging_model(verdicts, asked, **answer))
 
 
+def complete(english, arabic):
+    """A judge that finds every shorter wording complete, for tests about letters and pauses."""
+    return True
+
+
 def asked_arabic(asked):
     return [json.loads(payload["messages"][-1]["content"])["arabic"] for _, payload in asked]
 
@@ -315,7 +320,7 @@ class ShorterLineTests(unittest.TestCase):
     def adapt(self, review, *models, media_end=None, genders=None):
         logged = []
         result = adapt_with_fallback(review, "egyptian", list(models), log=logged.append, genders=genders,
-                                     media_end=media_end)
+                                     media_end=media_end, judge=complete)
         validate_manifest(result, review, "egyptian")
         return result, logged
 
@@ -671,7 +676,7 @@ class LastResortTests(unittest.TestCase):
     def test_the_shorter_line_retry_triggers_for_turn_2_and_is_recorded(self):
         seen, logged = [], []
         translate = obedient({"t1": FINE, "t2": TURN2_ARABIC, "t3": "بص"}, {"t2": (TURN2_SHORTER,)}, seen)
-        result = adapt_with_fallback(TURN2, "egyptian", [("jais", translate)], log=logged.append)
+        result = adapt_with_fallback(TURN2, "egyptian", [("jais", translate)], log=logged.append, judge=complete)
         self.assertEqual(len(seen), 2, "one shorter-wording request")
         retry = seen[1]["t2"]
         # The cue's character budget (11) is above the 10 letters it has: asking for that changes nothing.
@@ -1047,7 +1052,7 @@ class HesitationBudgetTests(unittest.TestCase):
         seen, logged = [], []
         translate = obedient({"t1": WAIT_ARABIC, "t2": FINE}, {"t1": ("استنى، تعالى", "تعالى")}, seen)
         review = review_of((0.0, 1.0, "Wait — come here."), (2.6, 3.6, "Fine."))
-        result = adapt_with_fallback(review, "egyptian", [("jais", translate)], log=logged.append)
+        result = adapt_with_fallback(review, "egyptian", [("jais", translate)], log=logged.append, judge=complete)
         self.assertEqual(len(seen), 2, "one shorter-wording request, for the pause")
         retry = seen[1]["t1"]
         self.assertEqual(retry["tooLongArabic"], WAIT_ARABIC)
@@ -1104,7 +1109,7 @@ class LetterLimitTests(unittest.TestCase):
     def test_a_reply_within_the_requested_letters_is_adopted(self):
         seen = []
         first = model({"t1": TOO_LONG, "t2": FINE}, {"t1": SHORTER}, seen=seen)
-        result = adapt_with_fallback(SHORT_ROOM, "egyptian", [("jais", first)])
+        result = adapt_with_fallback(SHORT_ROOM, "egyptian", [("jais", first)], judge=complete)
         self.assertLessEqual(letters(SHORTER), {row["id"]: row for row in seen[1][1]}["t1"]["maxArabicLetters"])
         self.assertEqual(result["lines"][0]["oldWording"], TOO_LONG)
 
@@ -1529,8 +1534,8 @@ class CompletePhraseTests(unittest.TestCase):
     def shorten(self, review, first, shorter, verdicts, **answer):
         asked, logged = [], []
         with judged(verdicts, asked, **answer):
-            result = adapt_with_fallback(review, "egyptian", [("jais", model({"t1": first, "t2": FINE}, {"t1": shorter}))],
-                                         log=logged.append)
+            translate = model({"t1": first, "t2": FINE}, {"t1": shorter})
+            result = adapt_with_fallback(review, "egyptian", [("jais", translate)], log=logged.append)
         validate_manifest(result, review, "egyptian")
         return result["lines"][0], asked, logged, result
 

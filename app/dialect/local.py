@@ -12,6 +12,8 @@ from .arat5 import MODEL_ID as ARAT5_MODEL, translate_arat5
 DEFAULT_MODEL = "hf.co/IFM/Jais-3-7B-GGUF:Q4_K_M"
 JAIS_BATCH_TURNS = 4
 QWEN35_MODEL = "qwen3.5:4b-q4_K_M"
+# Ollama's only done_reason for an answer that finished on its own; any other answer may be cut short.
+FINISHED = "stop"
 MODELS = (DEFAULT_MODEL, ARAT5_MODEL, "qwen3:4b-instruct", QWEN35_MODEL, "llama3.2:latest")
 JAIS_DIALECTS = {
     "palestinian": "urban Palestinian spoken Arabic, using vocabulary natural to Palestine",
