@@ -4,14 +4,13 @@ Both signals' long-term average spectra are measured over their speech (Welch se
 that carry speech), averaged into third-octave bands, and compared. The bounded difference
 is applied to the take as a zero-phase EQ, so its length and timing in the cue never change.
 Overall level is left to the export's loudness anchoring, which runs after this. A line is
-only copied when the speaker check (`actor.py`) confirms it is the actor's own voice.
+only copied when speech recognition and the speaker check (`actor.py`) confirm it is the actor speaking.
 """
 
 from collections import namedtuple
 from math import log, log2
 
 from ..audio.activity import active_frames, frame_length, frame_power, reaches, speech_runs
-from .actor import unconfirmed_reason
 from .speech import FRAME_SECONDS, SPEECH_RANGE_DB
 
 # Third-octave bands (close to the ear's critical bands) from the lowest voice
@@ -237,12 +236,12 @@ def apply_curve(samples, curve, rate):
     return filtered[pad:pad + len(samples)].astype(samples.dtype)
 
 
-def match_tone(take, line, rate, actor_score):
+def match_tone(take, line, rate, unconfirmed):
     """Return (take shaped toward `line`, None), or (the take unchanged, the reason it was skipped).
 
-    `actor_score` is the speaker check's score for `line` (None without one); see actor.py.
+    `unconfirmed` says why `line` is not confirmed as the actor speaking, or is None; see actor.py.
     """
-    reason = skip_reason(take, line, rate) or unconfirmed_reason(actor_score)
+    reason = skip_reason(take, line, rate) or unconfirmed
     if reason:
         return take, reason
     return apply_curve(take, tone_curve(take, line, rate), rate), None

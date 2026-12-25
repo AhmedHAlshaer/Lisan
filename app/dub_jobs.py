@@ -28,6 +28,7 @@ from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
 from app.voice.generate import VOICE_NOT_MATCHED
+from app.voice.heard import HEARD_NAME, heard_lines, read_heard
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
@@ -259,7 +260,35 @@ class LocalStages:
                 raise ValueError(f"Audio for {take['turnId']} is unavailable. Retry voice generation.")
         save_review(checkpoint, {"adapted": adapted, "voice": combined})
         manifest.write_manifest(job / "voice.json", combined, review, dialect, adapted, job)
+        self.save_heard_lines(job, wav, review)
         return combined
+
+    def save_heard_lines(self, job, wav, review):
+        """Save what the voice runtime's speech recognizer hears of each line in the dialogue stem.
+
+        Export tone-matches only the lines it heard. Without a separated stem there is no evidence:
+        the mix still holds the actor's words where the separator lost them. A failed pass costs
+        only the tone match, never the dub.
+        """
+        target = job / HEARD_NAME
+        stem = self.dialogue_stem(wav)
+        if stem.name != DIALOGUE_STEM_NAME:
+            target.unlink(missing_ok=True)
+            return
+        try:
+            read_heard(target, review)
+            return  # this review revision was already heard
+        except ValueError:
+            target.unlink(missing_ok=True)
+        try:
+            output = self.run(self.voice_runtime()[0], "voice.heard", stem, job / "review.json", timeout=900)
+            heard_lines(json.loads(output), review)
+            partial = target.with_name(f"{HEARD_NAME}.partial")
+            partial.write_text(output, encoding="utf-8")
+            partial.replace(target)
+        except (ValueError, OSError) as error:
+            logging.warning("Speech recognition of the dialogue stem failed; no take's tone will be matched: %s",
+                            error)
 
     def voice_chain(self):
         chain = [(self.voice_python, self.voice_provider)]
@@ -369,9 +398,10 @@ class LocalStages:
         if self.separator_model is None or not self.separator_model.is_file():
             raise ValueError("Set --separator-model to the installed voice-separation ONNX model and try again.")
         speaker_model = ("--speaker-model-cache", self.speaker_model_cache) if self.speaker_model_cache else ()
+        heard = ("--heard", job / HEARD_NAME) if (job / HEARD_NAME).is_file() else ()
         output = self.run(self.export_python, "export", original, job / "review.json",
                           job / "voice.json", dialect, job, "--separator-model",
-                          self.separator_model, *speaker_model, timeout=900)
+                          self.separator_model, *speaker_model, *heard, timeout=900)
         return validate_export(json.loads(output), review, dialect, job)
 
     @staticmethod

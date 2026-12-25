@@ -88,6 +88,16 @@ and writer can also be imported directly. The result describes automated
 screening. Listen to the source and each accepted take to check speaker
 resemblance, emotion, continuity, dialect pronunciation and any ASR errors.
 
+## Speech evidence for tone match
+
+After voicing, the dub server runs `python3 -B -m app.voice.heard dialogue.wav
+review.json` over the separated dialogue stem. The speech recognizer listens to
+each reviewed cue in English and prints, per turn ID, how many of the line's
+English words it heard. The job saves this as `heard.json` for the export, which
+copies an actor's tone only for lines heard well enough (see
+`app/export/README.md`). There is no evidence, and no tone match, without a
+separated stem or when the recognizer cannot run; the dub still finishes.
+
 ## Voice model fallback
 
 The dub server runs the provider chosen with `--voice-provider` (default `omnivoice`) first. Lines that

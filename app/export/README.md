@@ -12,8 +12,21 @@ as a subprocess from the repository root.
 
 ```sh
 python3 -B -m app.export ORIGINAL.mp4 REVIEW.json TAKES.json palestinian JOB_DIR \
-  --separator-model VOICE_SEPARATOR.onnx --speaker-model-cache MODEL_CACHE
+  --separator-model VOICE_SEPARATOR.onnx --speaker-model-cache MODEL_CACHE --heard JOB_DIR/heard.json
 ```
+
+`heard.json` comes from the voice runtime, which runs its speech recognizer in
+English over each cue of the separated dialogue stem:
+
+```sh
+python3 -B -m app.voice.heard JOB_DIR/dialogue.wav REVIEW.json > JOB_DIR/heard.json
+```
+
+It names the review's `sourceId` and `reviewRevision` and, per turn ID, the
+line's English `words` and how many of them the recognizer `heard`. The
+export refuses one made for another review revision. The dub job writes it
+after voicing, only from a separated stem (the mix would still hold the
+actor's words where the separator lost them).
 
 The runtime uses the installed NumPy, SciPy, PyTorch, ONNX Runtime, and macOS
 Swift and Core Audio tools. It loads the model from disk and runs offline.
@@ -43,17 +56,22 @@ zero-phase EQ, so the take keeps its length and timing. A line is left as is
 when the Arabic take is silent, when the English line has under 0.5 s of
 speech, when it has no voiced speech (only noise or effects), when its
 pauses are within 15 dB of its speech (too noisy to measure), or when it is
-not confirmed as the actor's own voice.
+not confirmed as the actor speaking.
 
-The actor's voice is confirmed with the analysis's ECAPA speaker model
-(`actor.py`), loaded offline from `--speaker-model-cache`. Each reviewed line's
-separated English audio, resampled to 16 kHz, is embedded and compared with its
-speaker's reference: the centroid of their other lines of at least 1.5 s, as in
-the analysis's speaker check. A line is confirmed at a cosine of 0.25 or more,
-SpeechBrain's verification threshold for this model. An alarm, hum or another
-actor left by the separator falls below it. Without the model, or for a speaker
-with no other line to compare with, there is no evidence, so the take keeps its
-own tone and the report says so.
+Confirming the actor takes two independent checks (`actor.py`). First, speech
+recognition (`--heard`) must have heard at least half of the line's English
+words, and at least two, in the dialogue stem under its cue. An alarm, hum or
+other effect the separator kept yields no words, even when the same effect
+sits under several of the actor's lines and sounds identical in each, which a
+speaker model alone would confirm against itself. Second, among the heard
+lines only, the analysis's ECAPA speaker model, loaded offline from
+`--speaker-model-cache`, embeds each line's separated English audio, resampled
+to 16 kHz, and compares it with its speaker's reference: the centroid of their
+other heard lines of at least 1.5 s, as in the analysis's speaker check. A line
+is confirmed at a cosine of 0.25 or more, SpeechBrain's verification threshold
+for this model; another actor left by the separator falls below it. Without
+speech evidence or the model, or for a speaker with no other heard line to
+compare with, the take keeps its own tone and the report says so.
 
 Voiced speech is recognised by the valleys between its harmonics: in each
 375 Hz window of every 85 ms segment, the quietest tenth of the bins, measured
@@ -69,7 +87,7 @@ gives no evidence of noise either way.
 The export writes `export-report.json` next to `dubbed.mp4` with the
 source identity and `toneMatch`: the `matched` turn IDs and the `skipped`
 lines, each with `turnId`, `start` and `reason`. The report is refused if its
-path is an input (source, takes, separator model, review or takes manifest)
+path is an input (source, takes, separator model, review, takes manifest or speech evidence)
 or a folder, and it is saved before the MP4: if either cannot be saved, the
 previous dub and report stay as they were.
 

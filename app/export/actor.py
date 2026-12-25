@@ -1,10 +1,13 @@
 """Confirm that the English line under a cue is its own actor speaking before tone match copies it (#166).
 
 Signal measures cannot tell a voice from an effect that also has harmonics and a moving pitch,
-such as an alarm the separator left in the actor's place. So each reviewed line's separated
-English audio is embedded with the analysis's ECAPA speaker model and compared, as the
-analysis's speaker check does, with its speaker's reference: the centroid of their other lines.
-A line far from it, or with no reference, gives no evidence that the actor is speaking.
+such as an alarm the separator left in the actor's place, and a speaker model cannot either
+when the same effect is left under two of the actor's lines: it embeds identically in both.
+So two independent checks must agree. First, the voice stage's speech recognizer must have
+heard the line's English words in the dialogue stem under its cue (app/voice/heard.py); an
+effect yields none of them. Second, among the lines that pass, each line's separated English
+audio is embedded with the analysis's ECAPA speaker model and compared, as the analysis's
+speaker check does, with its speaker's reference: the centroid of their other heard lines.
 """
 
 import logging
@@ -16,6 +19,10 @@ from ..speaker_check import (MIN_TURN_SECONDS, eligible, load_encoder as load_ec
 ENCODER_RATE = 16_000
 # SpeechBrain's verification threshold for this ECAPA model: lower cosine scores are judged different speakers.
 SAME_SPEAKER_MIN_SCORE = 0.25
+# Half the line's words: a recognizer drops some under music or a raised voice, but hears none in an effect.
+MIN_HEARD_SHARE = 0.5
+# One word can be a recognizer's guess on noise (Whisper's "you"); two of the line's own words rarely are.
+MIN_HEARD_WORDS = 2
 
 LOG = logging.getLogger(__name__)
 
@@ -41,22 +48,40 @@ def resample(samples, rate):
     return (np.fft.irfft(spectrum, count) * count / max(len(mono), 1)).astype(np.float32)
 
 
-def actor_scores(turns, line_of, encode, rate):
+def unheard_reason(evidence):
+    """Why the recognizer's `evidence` ({"words", "heard"} or None) does not show the line spoken, or None."""
+    if evidence is None:
+        return ("speech recognition gave no evidence that the original line is spoken under the cue "
+                "(no separated dialogue, or the recognizer could not run)")
+    if evidence["heard"] < max(MIN_HEARD_WORDS, MIN_HEARD_SHARE * evidence["words"]):
+        return (f"speech recognition heard {evidence['heard']} of the line's {evidence['words']} words "
+                "in the separated dialogue, so it may be an effect rather than the actor")
+    return None
+
+
+def heard_turns(turns, heard):
+    """The turns whose line the recognizer heard: the only ones checked, or used as a reference."""
+    return [turn for turn in turns if unheard_reason(heard.get(turn["id"])) is None]
+
+
+def actor_scores(turns, line_of, encode, rate, heard):
     """Per reviewed turn ID, the cosine between its English line's voice and its speaker's reference.
 
-    `line_of(turn)` gives the turn's separated English audio. A turn without a reference scores None,
-    and without an encoder (or if it fails) there are no scores at all.
+    `line_of(turn)` gives the turn's separated English audio and `heard` the recognizer's evidence by
+    turn ID. A turn not heard, or without a heard reference, scores None, and without an encoder
+    (or if it fails) there are no scores at all.
     """
     if encode is None:
         return {}
+    spoken = heard_turns(turns, heard)
     try:
         embeddings = {turn["id"]: encode(resample(line_of(turn), rate))
-                      for turn in turns if eligible(turn, MIN_TURN_SECONDS)}
+                      for turn in spoken if eligible(turn, MIN_TURN_SECONDS)}
     except Exception as error:
         LOG.warning("Speaker check failed, so no line's tone is matched: %s", error)
         return {}
-    vectors = unit_vectors(turns, embeddings)
-    anchors = speaker_anchors(turns, vectors)
+    vectors = unit_vectors(spoken, embeddings)
+    anchors = speaker_anchors(spoken, vectors)
     scores = {}
     for turn in turns:
         centroid = reference(anchors.get(turn["speakerId"], []), turn["id"])
@@ -69,7 +94,12 @@ def unconfirmed_reason(score):
     """Why the line is not confirmed as its actor's voice, or None when it is."""
     if score is None:
         return ("the original actor's voice could not be confirmed "
-                "(no speaker model, or no other line of theirs to compare with)")
+                "(no speaker model, or no other heard line of theirs to compare with)")
     if score < SAME_SPEAKER_MIN_SCORE:
         return f"the original line does not sound like this actor's other lines (voice match {score:.2f})"
     return None
+
+
+def missing_evidence(evidence, score):
+    """Why the line is not confirmed as its actor speaking, given both checks, or None when it is."""
+    return unheard_reason(evidence) or unconfirmed_reason(score)

@@ -31,5 +31,9 @@ continues. Existing drafts and reviews are not rechecked.
 The export uses the same cached model to confirm that each English line is its
 actor's voice before matching the Arabic take's tone to it. Install
 `speechbrain==1.1.2` into the `--export-python` environment too (the server
-passes it `--model-cache`). Without it the export still finishes, but every take
-keeps its own tone and `export-report.json` says why.
+passes it `--model-cache`). A line also needs speech evidence: after voicing,
+the voice runtime's speech recognizer listens to each cue of the separated
+dialogue stem, and the export matches only lines where it heard at least half
+of the English words (and at least two). Without the model, the stem or the
+recognizer, the export still finishes, but every take keeps its own tone and
+`export-report.json` says why.

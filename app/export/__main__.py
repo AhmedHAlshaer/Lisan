@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
+from ..voice.heard import read_heard
 from .manifest import read_json
 from .render import export_dub
 
@@ -18,11 +19,17 @@ def main():
     parser.add_argument("--separator-model", type=Path, required=True)
     parser.add_argument("--speaker-model-cache", type=Path,
                         help="model cache holding the analysis's ECAPA speaker model; tone match needs it")
+    parser.add_argument("--heard", type=Path,
+                        help="the voice stage's speech recognition of each line in the dialogue stem; "
+                             "tone match needs it")
     args = parser.parse_args()
     try:
-        result = export_dub(args.source, read_json(args.review), read_json(args.takes),
-                            args.dialect, args.job_dir, separator_model=args.separator_model,
-                            inputs=(args.review, args.takes), speaker_model_cache=args.speaker_model_cache)
+        review = read_json(args.review)
+        heard = read_heard(args.heard, review) if args.heard else None
+        result = export_dub(args.source, review, read_json(args.takes), args.dialect, args.job_dir,
+                            separator_model=args.separator_model,
+                            inputs=tuple(path for path in (args.review, args.takes, args.heard) if path),
+                            speaker_model_cache=args.speaker_model_cache, heard=heard)
     except (OSError, ValueError) as error:
         parser.exit(1, f"Export failed: {error}\n")
     print(json.dumps(result))

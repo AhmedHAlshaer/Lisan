@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
-from .actor import actor_scores, load_encoder
+from .actor import actor_scores, load_encoder, missing_evidence
 from .speech import FRAME_SECONDS, SPEECH_RANGE_DB
 from .tone import match_tone
 
@@ -185,23 +185,26 @@ def match_speaker_levels(takes, target=0):
     return level_takes(takes, target, match_speakers=True)
 
 
-def tone_match_takes(takes, original, background, turns, encode):
+def tone_match_takes(takes, original, background, turns, encode, heard):
     """Shape each take toward the original line under its cue; return the takes and the report of it.
 
-    `encode` is the speaker model that confirms each line is its actor's voice (None: nothing is matched).
+    `heard` holds, by turn ID, what speech recognition heard of each line in the dialogue stem, and
+    `encode` is the speaker model; both must confirm the actor speaking (see actor.py).
     """
     def line_of(turn):
         return original_speech(original, background, turn["start"], turn["end"])
 
-    scores = actor_scores(turns, line_of, encode, RATE)
+    scores = actor_scores(turns, line_of, encode, RATE, heard)
     shaped, report = [], {"matched": [], "skipped": []}
     for cue, samples in takes:
-        samples, reason = match_tone(samples, line_of(cue), RATE, scores.get(cue["turnId"]))
+        turn_id = cue["turnId"]
+        unconfirmed = missing_evidence(heard.get(turn_id), scores.get(turn_id))
+        samples, reason = match_tone(samples, line_of(cue), RATE, unconfirmed)
         shaped.append((cue, samples))
         if reason:
-            report["skipped"].append({"turnId": cue["turnId"], "start": cue["start"], "reason": reason})
+            report["skipped"].append({"turnId": turn_id, "start": cue["start"], "reason": reason})
         else:
-            report["matched"].append(cue["turnId"])
+            report["matched"].append(turn_id)
     return shaped, report
 
 
@@ -329,12 +332,14 @@ def _publish(report, report_target, candidate, target):
 
 
 def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, inputs=(),
-               speaker_model_cache=None):
+               speaker_model_cache=None, heard=None):
     """Return the v1 manifest after verifying and atomically publishing dubbed.mp4 and its report.
 
     Use an isolated job directory per export. The source and review are read-only; `inputs`
     names any other files the caller read (such as manifests), which the export never overwrites.
-    `speaker_model_cache` holds the analysis's ECAPA snapshot; without it no take's tone is matched.
+    `speaker_model_cache` holds the analysis's ECAPA snapshot, and `heard` the voice stage's speech
+    recognition of each line in the dialogue stem (app/voice/heard.py); a take's tone is matched
+    only with both.
     Caller-facing failures are ValueErrors and leave any prior export intact.
     """
     job_dir = Path(job_dir).resolve()
@@ -395,7 +400,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         anchor = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
         # Tone first: the EQ changes a take's level, and anchoring then sets it to the dialogue's.
         dialogue, tone_report = tone_match_takes(dialogue, original, bed, turns,
-                                                 load_encoder(speaker_model_cache))
+                                                 load_encoder(speaker_model_cache), heard or {})
         mixed = mix_audio(original, bed, match_speaker_levels(dialogue, anchor), kept)
         report = work / REPORT_NAME
         report.write_text(json.dumps({**source_identity(review, dialect), "toneMatch": tone_report}, indent=2),
