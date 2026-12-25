@@ -66,12 +66,51 @@ natural EOS without a forced stop. OmniVoice checks that its fixed-length
 decoder filled the codec tokens. Its fixed-length check records decoder
 completion. The tests for spoken completeness are still based on ASR.
 The decoded take must fit between its cue start and the next line's start (the
-silence after a cue is usable; the last line keeps its own end), after rounding
-to 48 kHz frames and accounting for the export resampler's output length.
-An overlong take triggers a retry. OmniVoice targets the shorter of that room
-and an estimated natural length for the text (0.35 s plus 13 characters per
+silence after a cue is usable; the last line runs on to the end of the video),
+after rounding to 48 kHz frames and accounting for the export resampler's output
+length. An overlong take triggers a retry. OmniVoice targets the shorter of that
+room and an estimated natural length for the text (0.35 s plus 13 characters per
 second), so a one-word line is not stretched across a long cue, and budgets for
-its built-in padding. Screening compares digits 0 to 99 as Arabic number words.
+its built-in padding. A forced duration (first pass, cue-fit and ending retries,
+timing retakes) is never shorter than that natural length divided by
+`MAX_SQUEEZE` (`app/pacing.py`). A line too long for its room at that pace, even
+after the shorter-wording request, fills its room as a last resort, but its speech
+is never faster than `MAX_SQUEEZE_LAST_RESORT` (1.35; a bounded pace the owner keeps
+for now so a line stays Arabic, pending their policy decision). Both paces are
+measured on speech: the provider's padding is never counted as room to speak in.
+`timing.json` reports that line unresolved. A line too long even for that is not
+voiced: its one attempt fails as `too_long_for_slot` (the slot is the same on every
+attempt, so it is not retried), never as a `take_exceeds_cue` the floor caused, and
+the original audio stays. `timing.json` lists it unresolved, and is written even
+when no line kept a take. Timing retakes and stretches keep the speech (the take
+less its padding) at or above the `MAX_SQUEEZE` floor. Screening compares digits 0
+to 99 as Arabic number words.
+
+The last line's slot ends at the video's end as probed at upload (`media-end` in
+the upload folder, passed as `--media-end`), not where an audio file ends: an MP4's
+audio track, and so its analysis WAV and dialogue stem, may stop before its video.
+An upload without that file (older uploads) keeps the last line within its cue.
+
+When the English line hesitates or corrects itself (commas around "I mean", a
+repeated word, "uh"/"um", an ellipsis or a dash) and the Arabic has pause
+punctuation (، , … — –), OmniVoice and Chatterbox voice the line phrase by
+phrase with the same voice, reference and seed, joined with
+`HESITATION_PAUSE_SECONDS` of silence. Each Arabic mark takes the nearest English
+pause mark (or unmarked hesitation) by how far into the line it falls, counted in
+words, so a comma the Arabic drops or adds does not shift the others. A mark nearest
+English punctuation outside the hesitation, such as the comma after "Emo" in "Emo,
+look. But I mean, listen.", gets no pause; in "Listen, friend. I mean, leave now."
+the one Arabic comma, at the self-correction, pauses even though the Arabic drops the
+vocative comma. The joined take is screened, converted and timed as one take. Only a
+joined take's ending check looks at its last phrase alone, so the joins' digital
+silence is not taken for background noise; any other take is judged whole. Each
+phrase is seeded alike, and the generators are restored afterwards, so the takes
+after it draw as they would have. When the phrases cannot fit their share of the
+room at `MAX_SQUEEZE` (the same check adaptation used to ask for a shorter wording),
+the line is not marked as phrased: it is voiced and screened whole, and the log says
+its pauses were dropped. The phrased try comes first and is not counted as an
+attempt. If it fails screening or cannot be built, the line gets its usual attempts,
+spoken in one go.
 
 When all attempts fail strict screening, the stage keeps the closest attempt
 whose only issues are missing words, transcript mismatch, or an unconfirmed

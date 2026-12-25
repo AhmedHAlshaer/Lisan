@@ -333,6 +333,12 @@ h1 em, .s3 h2 em {
   overflow-wrap: anywhere;
 }
 
+.old-wording {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+}
+
 .error {
   color: var(--error);
 }

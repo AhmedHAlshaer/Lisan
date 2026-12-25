@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 
 DIALECTS = ("palestinian", "egyptian", "saudi")
 ISSUES = {"missing", "missing_name", "overlong", "uncertain"}
+OLD_WORDING = "oldWording"  # optional: the longer wording a line replaced to fit its time
 
 
 def source_identity(review, dialect):
@@ -51,7 +52,8 @@ def validate_manifest(manifest, review, dialect):
         raise ValueError("Expected one adapted line per reviewed turn.")
     for turn, line in zip(turns, lines):
         expected = line_identity(turn)
-        if (not isinstance(line, dict) or set(line) != {*expected, "text", "issues"}
+        fields = {*expected, "text", "issues"}
+        if (not isinstance(line, dict) or set(line) not in (fields, fields | {OLD_WORDING})
                 or any(line[key] != value or isinstance(line[key], bool) != isinstance(value, bool)
                        for key, value in expected.items())):
             raise ValueError("An adapted line changed its turn identity or timing.")
@@ -60,7 +62,9 @@ def validate_manifest(manifest, review, dialect):
                 or any(not isinstance(issue, str) or issue not in ISSUES for issue in issues)
                 or len(set(issues)) != len(issues)
                 or (text is None and issues != ["missing"])
-                or (text is not None and (not isinstance(text, str) or not text.strip() or "missing" in issues))):
+                or (text is not None and (not isinstance(text, str) or not text.strip() or "missing" in issues))
+                or (OLD_WORDING in line
+                    and not (isinstance(line[OLD_WORDING], str) and line[OLD_WORDING].strip()))):
             raise ValueError("An adapted line has invalid dialogue or issue flags.")
     return manifest
 

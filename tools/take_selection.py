@@ -18,6 +18,9 @@ _FADED_END_RANGE_DB = 8  # Allow the linear fade's loss without accepting the cl
 _FADE_REFERENCE_RANGE_DB = 35  # Reject references too quiet relative to the loudest word.
 _NOISE_FLOOR_PERCENTILE = 10  # Quiet pre-fade frames estimate the bed without using padding.
 _FADE_REFERENCE_SNR_DB = 15  # Require the reference to stand above steady room tone or music.
+# A take joined from phrases has digital silence at least this long between them (the 0.25 s hesitation
+# pause plus padding). Only takes marked as joined are searched for it; any other is judged whole.
+_SPLICE_SILENCE_SECONDS = 0.2
 
 
 def ending_powers(samples, rate):
@@ -30,8 +33,20 @@ def ending_powers(samples, rate):
     return power, slice(-_END_WINDOW_FRAMES, None)
 
 
-def has_cut_ending(samples, rate, *, has_fade):
-    """Detect a sustained cut, compensating for the decoder fade only when present."""
+def last_phrase_start(samples, rate, stop):
+    """The first sample after the last digital-silence run of _SPLICE_SILENCE_SECONDS before `stop`, or 0."""
+    import numpy
+
+    sounding = numpy.flatnonzero(samples[:stop])
+    gaps = numpy.flatnonzero(numpy.diff(sounding) > frame_length(rate, _SPLICE_SILENCE_SECONDS))
+    return int(sounding[gaps[-1] + 1]) if len(gaps) else 0
+
+
+def has_cut_ending(samples, rate, *, has_fade, phrased=False):
+    """Detect a sustained cut, compensating for the decoder fade only when present.
+
+    `phrased` marks a take joined from phrases: it is judged on its last phrase alone.
+    """
     import numpy
 
     power, tail = ending_powers(samples, rate)
@@ -51,11 +66,14 @@ def has_cut_ending(samples, rate, *, has_fade):
     reference = power[-fade_frames - 2:-fade_frames].max()
     if reference <= 0 or reference < power.max() * 10 ** (-_FADE_REFERENCE_RANGE_DB / 10):
         return False
-    # Skip frames touching the leading pad as well as the trailing fade.
+    # Skip frames touching the leading pad as well as the trailing fade. A take joined from
+    # phrases is judged on its last phrase, as that phrase's own take would be: the joins'
+    # digital silence is not the bed under the speech.
     hop = frame_length(rate, _END_FRAME_SECONDS)
     pad = frame_length(rate, OMNIVOICE_PADDING_SECONDS)
     stop = len(samples) - pad
-    first = (pad - stop % hop + hop - 1) // hop
+    begin = (last_phrase_start(samples, rate, stop) if phrased else 0) + pad
+    first = max(0, (begin - stop % hop + hop - 1) // hop)
     floor_frames = power[first:-fade_frames]
     if not len(floor_frames):
         return False

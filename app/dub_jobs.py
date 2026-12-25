@@ -23,13 +23,14 @@ from app.dialect import local as dialect_local
 from app.dialect.local import DEFAULT_MODEL, QWEN35_MODEL, translate
 from app.dialect.names import (ask_model_for_names, cache_name, choose_names, editable_names, english_text_hash,
                                required_names, valid_names, with_arabic_names, with_overrides)
-from app.dialect.manifest import DIALECTS, source_identity, validate_manifest, write_manifest
+from app.dialect.manifest import DIALECTS, OLD_WORDING, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.export.render import RATE as FULL_BAND_RATE  # the separator's rate: keeps the voice above 8 kHz
+from app.pacing import read_media_end
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
 from app.voice.designed import validate_genders
-from app.voice.generate import VOICE_NOT_MATCHED
+from app.voice.generate import PAUSE_DROPPED, VOICE_NOT_MATCHED
 from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
@@ -115,6 +116,11 @@ class LocalStages:
     # Uploads whose original could not be separated at full band this session; a restart tries again.
     unseparated: set = field(default_factory=set, init=False, repr=False, compare=False)
 
+    @staticmethod
+    def unavailable_reason():
+        """Why no dub can start on this machine, with the command that fixes it, or None."""
+        return dialect_local.missing_prerequisites()
+
     def adapt(self, review, dialect, *, wav=None):
         translators = [(model, partial(translate, model=model)) for model in TRANSLATION_CHAIN]
         genders = self.find_genders(wav, review) if wav is not None else None
@@ -123,8 +129,10 @@ class LocalStages:
         required = required_names(review, names) if names else None
         if names:
             review = with_arabic_names(review, names)
+        # The last line may use the rest of the video, so it is only shortened when that is too little.
+        media_end = read_media_end(wav.parent) if wav is not None else None
         return adapt_with_fallback(review, dialect, translators, log=logging.info,
-                                   required=required, genders=genders)
+                                   required=required, genders=genders, media_end=media_end)
 
     def genders_path(self, wav, review):
         # Name substitutions and dialect choices cannot change a decision. Retime or reassign a
@@ -349,12 +357,15 @@ class LocalStages:
             save_review(gender_input, genders or {})
             write_manifest(adaptation, pending, review, dialect)
             pitch_options = ("--separated-dialogue",) if wav.name == DIALOGUE_STEM_NAME else ()
+            # The probed video end, kept with the upload: the voice WAV (perhaps a stem) may end sooner.
+            media_end = read_media_end(job.parent)
+            media_options = ("--media-end", repr(media_end)) if media_end is not None else ()
             try:
                 self.run(python, "voice", job, job / "review.json", dialect, adaptation,
                          "--source-wav", wav, "--provider", provider,
                          "--speaker-genders", gender_input, "--stage-timeout", str(VOICE_STAGE_TIMEOUT),
-                         "--output", str(output.relative_to(job)), *pitch_options, *self.voice_options,
-                         timeout=VOICE_STAGE_TIMEOUT)
+                         "--output", str(output.relative_to(job)), *pitch_options, *media_options,
+                         *self.voice_options, timeout=VOICE_STAGE_TIMEOUT)
                 screened = manifest.read_manifest(output, review, dialect, pending, job)
             except ValueError:
                 checkpoint = Path(work) / "screened.json"
@@ -463,6 +474,8 @@ def script_lines(review, adapted=None):
         {line["turnId"]: line.get("text") or "" for line in adapted.get("lines", [])}
         if adapted is not None else None
     )
+    # The longer wording a line replaced to fit its time, so the reviewer sees what changed.
+    replaced = {line["turnId"]: line[OLD_WORDING] for line in (adapted or {}).get("lines", []) if OLD_WORDING in line}
     rows = []
     for turn in review.get("turns", []):
         row = {
@@ -475,8 +488,25 @@ def script_lines(review, adapted=None):
         }
         if arabic_by_turn is not None:
             row["arabic"] = arabic_by_turn.get(turn["id"], "")
+        if turn["id"] in replaced:
+            row[OLD_WORDING] = replaced[turn["id"]]
         rows.append(row)
     return rows
+
+
+def review_notes(takes):
+    """Reviewer notes for accepted takes: the main screening reason of a best-effort or unmatched take,
+    and a hesitation pause the take was voiced without."""
+    notes = []
+    for take in takes:
+        checks = take["checks"]
+        if {"best_effort", VOICE_NOT_MATCHED}.intersection(checks):
+            reason = next((issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in checks),
+                          "best_effort")
+            notes.append({"turnId": take["turnId"], "reason": reason})
+        if PAUSE_DROPPED in checks:
+            notes.append({"turnId": take["turnId"], "reason": PAUSE_DROPPED})
+    return notes
 
 
 @dataclass
@@ -559,6 +589,7 @@ class DubJobs:
             if key in self.by_revision:
                 return self.by_revision[key].snapshot()
             self.check_idle()
+            self.check_ready()
             check_dub_timeline(review["turns"])
             job_id = uuid.uuid4().hex
             directory = upload / job_id
@@ -622,12 +653,23 @@ class DubJobs:
                 if job.adapted and any(line["issues"] for line in job.adapted["lines"]):
                     raise DubError("Confirm every flagged Arabic line before generating voices.", HTTPStatus.CONFLICT)
                 self.check_idle()
+                if not job.adapted:
+                    self.check_ready()
                 self.launch(job, "voice" if job.adapted else "adapting")
             return HTTPStatus.ACCEPTED, job.snapshot()
 
     def check_idle(self):
         if self.running:
             raise DubBusy()
+
+    def unavailable_reason(self):
+        """Why the stages cannot dub on this machine, or None; test stages need no setup."""
+        return self.stages.unavailable_reason() if hasattr(self.stages, "unavailable_reason") else None
+
+    def check_ready(self):
+        reason = self.unavailable_reason()
+        if reason is not None:
+            raise DubError(reason, HTTPStatus.SERVICE_UNAVAILABLE)
 
     def launch(self, job, stage):
         job.stage, job.error = stage, None
@@ -677,11 +719,7 @@ class DubJobs:
             output = self.stages.export(job.directory, job.upload / ORIGINAL_NAME, review, dialect, voice)
             video = self.export_path(output, job)
             job.kept = kept
-            job.needs_review = [
-                {"turnId": take["turnId"], "reason": next(
-                    (issue for issue in (VOICE_NOT_MATCHED, *SOFT_SCREENING_ISSUES) if issue in take["checks"]), "best_effort")}
-                for take in voice["takes"] if {"best_effort", VOICE_NOT_MATCHED}.intersection(take["checks"])
-            ]
+            job.needs_review = review_notes(voice["takes"])
             job.published += 1
             next_stage = "done"
         except (DubError, ValueError) as failure:
