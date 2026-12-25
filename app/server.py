@@ -23,7 +23,7 @@ else:
     from review import ReviewError, apply_edit, make_review, parse_edit, read_json, save_review
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.dub_jobs import DubError, DubJobs, LocalStages
+from app.dub_jobs import ORIGINAL_NAME, DubError, DubJobs, LocalStages
 from app.gender_model import readiness as gender_readiness
 from app.one_click import QuickDubs, clean_and_approve
 from app.analyze import UNRELIABLE_TRANSCRIPT_EXIT, analysis_timeout
@@ -32,7 +32,7 @@ from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
 APP_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD_BYTES = 150 * 1024 * 1024
 BLOCK_BYTES = 64 * 1024
-MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/original\.mp4")
+MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/" + re.escape(ORIGINAL_NAME))
 ANALYSIS_ROUTE = re.compile(r"/media/([0-9a-f]{32})/analyze")
 REVIEW_ROUTE = re.compile(r"/media/([0-9a-f]{32})/review")
 QUICK_ROUTE = re.compile(r"/media/([0-9a-f]{32})/quick")
@@ -300,7 +300,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             return
         match = MEDIA_ROUTE.fullmatch(route)
         if match:
-            original = self.server.work_dir / match[1] / "original.mp4"
+            original = self.server.work_dir / match[1] / ORIGINAL_NAME
             if original.is_file():
                 self.serve_video(original)
                 return
@@ -463,7 +463,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
         digest = hashlib.sha256()
         with tempfile.TemporaryDirectory(prefix="upload-", dir=self.server.work_dir) as staging:
             working = Path(staging)
-            original = working / "original.mp4"
+            original = working / ORIGINAL_NAME
             with original.open("wb") as stream:
                 while remaining:
                     block = self.rfile.read(min(BLOCK_BYTES, remaining))
@@ -479,7 +479,7 @@ class IntakeHandler(BaseHTTPRequestHandler):
             warning = None if review is not None else self.server.analysis_unavailable_reason()
             working.rename(self.server.work_dir / upload_id)
         return {
-            "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/original.mp4",
+            "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/{ORIGINAL_NAME}",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
             "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",

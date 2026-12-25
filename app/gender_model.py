@@ -9,18 +9,16 @@ import io
 import logging
 import re
 import subprocess
-import wave
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from app.audio.pcm16 import RATE, SAMPLE_BYTES, read_pcm16, write_pcm16
 from app.dialect.local import request_ollama
 from app.export.media import compile_media_helper
 from app.gender_labels import GENDERS
 
 GENDER_MODEL = "gemma4:12b-it-qat"
-LINE_RATE = 16_000  # the model hears 16 kHz mono PCM16, the format of the analysis audio and its dialogue stem
-SAMPLE_BYTES = 2  # PCM16
 MIN_LINE_SECONDS = 0.6  # a shorter clip gives the model too little voice to judge
 MIN_VOTES = 2  # one vote is not a decision
 MIN_SHARE = 0.6  # the winning gender's share of the male and female votes
@@ -29,7 +27,9 @@ FRAMES_TIMEOUT = 300  # seconds for the media helper to grab every frame of a cl
 ANSWER_TOKENS = 8  # room for a one-word answer
 KEEP_ALIVE = "2m"  # keep the model loaded between the questions of one clip
 SEED = 1  # the same clip gets the same answers on every run
-# Answer words that vote; tokens are whole words, so "woman" never reads as "man" nor "female" as "male".
+FINISHED = "stop"  # Ollama's only done_reason for an answer that ended on its own; any other may be cut short
+ROUNDING_SAMPLES = 1  # the stem's length and the line's end each round to whole samples
+# Whole one-word replies that vote, so "woman" never reads as "man" nor "female" as "male".
 ANSWER_GENDERS = {"man": "male", "male": "male", "woman": "female", "female": "female"}
 VOICE_SYSTEM = "You judge voices. Answer with exactly one word: man, woman, child, or unclear."
 VOICE_QUESTION = "Is this speaker a man, a woman, or a child?"
@@ -39,9 +39,9 @@ FRAME_QUESTION = ('At this moment a character says: "{text}". Is the character w
 
 
 def answer_gender(answer):
-    """The gender of the first voting word in the model's answer, or None (child, unclear, anything else)."""
-    return next((ANSWER_GENDERS[word] for word in re.findall(r"[a-z]+", answer.lower()) if word in ANSWER_GENDERS),
-                None)
+    """The gender of a one-word answer, or None for child, unclear and any longer or hedged reply."""
+    words = re.findall(r"[a-z]+", answer.lower())
+    return ANSWER_GENDERS.get(words[0]) if len(words) == 1 else None
 
 
 def decide(votes):
@@ -60,22 +60,21 @@ def heard(turn):
 
 
 def read_pcm(path):
+    """The whole dialogue stem's samples; raise ValueError when it is not complete 16 kHz mono PCM16."""
     try:
-        with wave.open(str(path), "rb") as stream:
-            if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, SAMPLE_BYTES, LINE_RATE):
-                raise ValueError("The gender model needs the 16 kHz mono PCM16 dialogue audio.")
-            return stream.readframes(stream.getnframes())
-    except (wave.Error, EOFError) as error:
-        raise ValueError("The dialogue audio could not be read for the gender model.") from error
+        return read_pcm16(path)
+    except ValueError as error:
+        raise ValueError(f"The gender model cannot hear the dialogue stem: {error}") from error
 
 
 def line_clip(pcm, turn):
-    """The line's samples as a WAV file."""
-    start, end = (round(turn[key] * LINE_RATE) * SAMPLE_BYTES for key in ("start", "end"))
+    """The line's samples as a WAV file; raise ValueError when the audio does not cover the whole line."""
+    start, end = (round(turn[key] * RATE) for key in ("start", "end"))
+    samples = pcm[start * SAMPLE_BYTES:end * SAMPLE_BYTES]
+    if len(samples) // SAMPLE_BYTES < end - start - ROUNDING_SAMPLES:
+        raise ValueError(f"The dialogue stem does not cover the line from {turn['start']} s to {turn['end']} s.")
     clip = io.BytesIO()
-    with wave.open(clip, "wb") as stream:
-        stream.setparams((1, SAMPLE_BYTES, LINE_RATE, 0, "NONE", "not compressed"))
-        stream.writeframes(pcm[start:end])
+    write_pcm16(clip, samples)
     return clip.getvalue()
 
 
@@ -105,6 +104,8 @@ def ask(system, question, attachment):
         "messages": [{"role": "system", "content": system},
                      {"role": "user", "content": question, "images": [base64.b64encode(attachment).decode()]}],
     })
+    if not isinstance(answer, dict) or answer.get("done_reason") != FINISHED:
+        raise ValueError("The gender model did not finish its answer.")
     try:
         content = answer["message"]["content"]
     except (TypeError, KeyError) as error:

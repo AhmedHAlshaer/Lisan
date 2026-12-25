@@ -122,21 +122,25 @@ class LocalStages:
 
     def voice_genders(self, wav, review):
         """Return (decisions, final): the model's are final; the classifier's fallback or None is not."""
+        audio = self.dialogue_stem(wav)
         try:
-            return self.listen_and_look(wav, review), True
+            return self.listen_and_look(wav, audio, review), True
         except (OSError, ValueError) as error:
             logging.warning("%s could not decide speaker genders; using the voice classifier until the server "
                             "restarts: %s", GENDER_MODEL, error)
         try:
-            return self.classify_genders(wav, review), False
+            return self.classify_genders(wav, review, audio), False
         except (OSError, ValueError) as error:
             logging.warning("Speaker genders could not be found from the voice; deciding without it "
                             "until the server restarts: %s", error)
             return None, False
 
-    def listen_and_look(self, wav, review):
-        """The model's decisions from the audio the voice stage clones and the original video's frames."""
-        return decide_genders(self.dialogue_stem(wav), wav.with_name(ORIGINAL_NAME), review["turns"])
+    @staticmethod
+    def listen_and_look(wav, audio, review):
+        """The model's decisions from the separated dialogue and the original video's frames, never the mix."""
+        if audio == wav:
+            raise ValueError("The gender model hears only separated dialogue, and separation is unavailable.")
+        return decide_genders(audio, wav.with_name(ORIGINAL_NAME), review["turns"])
 
     def find_genders(self, wav, review):
         """Decide once per transcript: clues in the words override the voice's decisions."""
@@ -170,9 +174,8 @@ class LocalStages:
                 first_turns.setdefault(turn["speakerId"], turn["id"])
         return [{"turnId": turn_id, "reason": GENDER_UNKNOWN} for turn_id in first_turns.values()]
 
-    def classify_genders(self, wav, review):
+    def classify_genders(self, wav, review, audio):
         """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""
-        audio = self.dialogue_stem(wav)
         with TemporaryDirectory(prefix="speaker-genders-") as work:
             transcript = Path(work) / "review.json"
             save_review(transcript, review)

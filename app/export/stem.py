@@ -6,19 +6,15 @@ from pathlib import Path
 
 import numpy as np
 
+from ..audio.pcm16 import read_pcm16, write_pcm16
 from .separate import background
 
-ANALYSIS_RATE = 16_000
 SEPARATOR_RATE = 48_000
 VOCAL_SCALE = 1.021  # background() subtracts this multiple of its vocal estimate
 
 
 def read_pcm16_mono(path):
-    with wave.open(str(path), "rb") as stream:
-        if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, ANALYSIS_RATE):
-            raise ValueError("The analysis audio must be 16 kHz mono PCM16.")
-        raw = stream.readframes(stream.getnframes())
-    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+    return np.frombuffer(read_pcm16(path), dtype="<i2").astype(np.float32) / 32768
 
 
 def dialogue_stem(samples, model):
@@ -31,9 +27,7 @@ def dialogue_stem(samples, model):
 
 
 def write_pcm16_mono(path, samples):
-    with wave.open(str(path), "wb") as stream:
-        stream.setparams((1, 2, ANALYSIS_RATE, 0, "NONE", "not compressed"))
-        stream.writeframes((samples * 32768).astype("<i2").tobytes())
+    write_pcm16(path, (samples * 32768).astype("<i2").tobytes())
 
 
 def main():

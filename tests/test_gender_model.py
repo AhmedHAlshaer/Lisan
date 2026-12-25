@@ -18,7 +18,8 @@ from unittest.mock import patch
 from app import gender_model
 from app.dialect import gender_clues
 from app.dub_jobs import GENDER_CACHE_VERSION, LocalStages
-from app.gender_model import GENDER_MODEL, LINE_RATE, answer_gender, decide, decide_genders, readiness, run_frames
+from app.audio.pcm16 import RATE as LINE_RATE
+from app.gender_model import GENDER_MODEL, answer_gender, decide, decide_genders, line_clip, read_pcm, readiness, run_frames
 
 FRAME = "frame at {:.2f}"
 
@@ -49,8 +50,9 @@ def fake_frames(_original, times, _work):
 class FakeOllama:
     """Answer each voice question from the clip's line and each frame question from the frame's time."""
 
-    def __init__(self, rows, voice, sight):
-        self.rows, self.voice, self.sight, self.payloads = rows, voice, sight, []
+    def __init__(self, rows, voice, sight, unfinished=()):
+        """`unfinished` answers stop at the token limit, as Ollama reports with done_reason "length"."""
+        self.rows, self.voice, self.sight, self.unfinished, self.payloads = rows, voice, sight, unfinished, []
 
     def __call__(self, endpoint, payload):
         assert endpoint == "chat", endpoint
@@ -64,18 +66,19 @@ class FakeOllama:
             index = next(i for i, row in enumerate(self.rows)
                          if FRAME.format((row["start"] + row["end"]) / 2) == image.decode())
             answer = self.sight[index]
-        return {"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": answer}}
+        reason = "length" if answer in self.unfinished else "stop"
+        return {"done": True, "done_reason": reason, "message": {"role": "assistant", "content": answer}}
 
 
 class Run:
     """Decide genders for rows with scripted voice and frame answers, one per row."""
 
-    def __init__(self, test, rows, voice, sight):
+    def __init__(self, test, rows, voice, sight, unfinished=()):
         work = tempfile.TemporaryDirectory()
         test.addCleanup(work.cleanup)
         self.stem = Path(work.name) / "dialogue.wav"
         write_stem(self.stem, rows)
-        self.ollama = FakeOllama(rows, voice, sight)
+        self.ollama = FakeOllama(rows, voice, sight, unfinished)
         with patch.object(gender_model, "request_ollama", side_effect=self.ollama), \
                 patch.object(gender_model, "grab_frames", side_effect=fake_frames):
             self.genders = decide_genders(self.stem, Path(work.name) / "original.mp4", rows)
@@ -86,7 +89,7 @@ class Run:
 
 class AnswerTest(unittest.TestCase):
     def test_woman_is_read_before_man(self):
-        for answer in ("woman", "Woman.", " a WOMAN\n"):
+        for answer in ("woman", "Woman.", " WOMAN\n"):
             with self.subTest(answer=answer):
                 self.assertEqual(answer_gender(answer), "female")
 
@@ -102,6 +105,12 @@ class AnswerTest(unittest.TestCase):
 
     def test_child_unclear_and_other_words_do_not_vote(self):
         for answer in ("child", "Unclear.", "", "human", "manly", "I cannot tell."):
+            with self.subTest(answer=answer):
+                self.assertIsNone(answer_gender(answer))
+
+    def test_a_reply_that_is_not_one_answer_word_abstains(self):
+        # Only a one-word answer votes; a gender word is never mined out of a longer or hedged reply.
+        for answer in ("man or woman, I cannot tell", "Not a man.", "woman? man?", "It is a man", "male female"):
             with self.subTest(answer=answer):
                 self.assertIsNone(answer_gender(answer))
 
@@ -216,6 +225,68 @@ class ListenAndLookTest(unittest.TestCase):
                     decide_genders(stem, Path(work) / "original.mp4", rows)
                 request.assert_not_called()
 
+    def test_an_answer_cut_off_at_the_token_limit_fails_the_whole_decision(self):
+        # A reply that stopped at the token limit never votes, even if it already holds a gender word.
+        rows = turns(("a", 0, 1), ("a", 2, 3))
+        with self.assertRaisesRegex(ValueError, "did not finish"):
+            Run(self, rows, voice=["man or woman, I cannot tell", "man"], sight=["male", "male"],
+                unfinished=("man or woman, I cannot tell",))
+
+    def test_an_answer_without_a_done_reason_fails_the_decision(self):
+        rows = turns(("a", 0, 1))
+        with tempfile.TemporaryDirectory() as work:
+            stem = Path(work) / "dialogue.wav"
+            write_stem(stem, rows)
+            with patch.object(gender_model, "request_ollama", return_value={"message": {"content": "man"}}), \
+                    patch.object(gender_model, "grab_frames", side_effect=fake_frames), \
+                    self.assertRaisesRegex(ValueError, "did not finish"):
+                decide_genders(stem, Path(work) / "original.mp4", rows)
+
+
+class TruncatedAudioTest(unittest.TestCase):
+    """Broken audio never reaches the model: the decision fails, so the caller falls back unsaved."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+
+    def stem(self, seconds, *, kept_seconds=None):
+        """A silent stem whose header declares `seconds`; only `kept_seconds` of its samples are on disk."""
+        path = self.work / "dialogue.wav"
+        with wave.open(str(path), "wb") as stream:
+            stream.setparams((1, 2, LINE_RATE, 0, "NONE", "not compressed"))
+            stream.writeframes(bytes(round(seconds * LINE_RATE) * 2))
+        if kept_seconds is not None:
+            header = path.stat().st_size - round(seconds * LINE_RATE) * 2
+            os.truncate(path, header + round(kept_seconds * LINE_RATE) * 2)
+        return path
+
+    def test_a_payload_shorter_than_its_header_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            read_pcm(self.stem(2, kept_seconds=0.1))
+
+    def test_a_truncated_stem_never_reaches_the_model(self):
+        rows = turns(("a", 0.25, 1.25))
+        with patch.object(gender_model, "request_ollama") as request, \
+                patch.object(gender_model, "grab_frames", side_effect=fake_frames), \
+                self.assertRaisesRegex(ValueError, "truncated"):
+            decide_genders(self.stem(2, kept_seconds=0.1), self.work / "original.mp4", rows)
+        request.assert_not_called()
+
+    def test_a_line_past_the_end_of_the_audio_is_refused(self):
+        pcm = read_pcm(self.stem(1))
+        for start, end in ((0.25, 1.25), (1.5, 2.5), (0.5, 1 + 2 / LINE_RATE)):
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, "does not cover"):
+                line_clip(pcm, {"start": start, "end": end})
+
+    def test_a_line_ending_on_the_last_sample_is_cut_whole(self):
+        # The stem's length and the line's end each round to whole samples, so part of a sample past the end is kept.
+        pcm = read_pcm(self.stem(1))
+        for end in (1, 1 + 0.6 / LINE_RATE):
+            with self.subTest(end=end), wave.open(io.BytesIO(line_clip(pcm, {"start": 0.25, "end": end}))) as clip:
+                self.assertEqual(clip.getnframes(), round(0.75 * LINE_RATE))
+
 
 class FrameHelperTest(unittest.TestCase):
     def helper(self, work, body):
@@ -258,14 +329,82 @@ class StagesTest(unittest.TestCase):
         self.review = {"sourceId": "d" * 64, "turns": [
             {"id": "turn-0", "speakerId": "a", "text": "Is it ready?", "start": 0, "end": 1, "overlap": False},
             {"id": "turn-1", "speakerId": "b", "text": "Yes, sir.", "start": 1, "end": 2, "overlap": False}]}
+        self.stem = self.wav.with_name("dialogue.wav")  # the separator already wrote the dialogue stem
+        write_stem(self.stem, self.review["turns"])
         no_clues = {"done_reason": "stop", "message": {"content": json.dumps({"clues": []})}}
         self.clues = patch.object(gender_clues, "request_ollama", return_value=no_clues)
         self.clues.start()
         self.addCleanup(self.clues.stop)
 
-    def stages(self):
-        return LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), None,
+    def stages(self, separator=None):
+        return LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), separator,
                            names_dir=self.root / "names")
+
+    def separation(self, *, works):
+        """An installed separator whose run writes the dialogue stem, or fails like a transient crash."""
+        separator = self.root / "separator.onnx"
+        separator.write_bytes(b"model")
+        self.stem.unlink(missing_ok=True)
+
+        def run(_python, stage, source, partial, *args, timeout):
+            self.assertEqual(stage, "export.stem")
+            if not works:
+                raise ValueError("Local export.stem failed. The separator crashed.")
+            write_stem(partial, self.review["turns"])
+        return separator, patch.object(LocalStages, "run", side_effect=run)
+
+    def real_path(self, ollama, classify):
+        """find_genders through the real gender model with fake frames and a fake Ollama."""
+        return (patch.object(gender_model, "request_ollama", side_effect=ollama),
+                patch.object(gender_model, "grab_frames", side_effect=fake_frames),
+                patch.object(LocalStages, "classify_genders", return_value=classify))
+
+    def test_a_failed_separation_never_sends_the_mix_to_the_model_and_is_not_saved(self):
+        separator, separate = self.separation(works=False)
+        ollama = FakeOllama(self.review["turns"], voice=["man", "man"], sight=["male", "male"])
+        model, frames, classify = self.real_path(ollama, {"a": "female"})
+        with separate, model as request, frames, classify as classifier, self.assertLogs(level="WARNING") as logs:
+            self.assertEqual(self.stages(separator).find_genders(self.wav, self.review), {"a": "female"})
+        request.assert_not_called()
+        classifier.assert_called_once()
+        self.assertIn("separated dialogue", "\n".join(logs.output))
+        self.assertEqual(list(self.saved.glob("*")), [], "A decision without the dialogue stem is not saved.")
+        # Once the separator works, a restart decides again with the model and saves it.
+        separator, separate = self.separation(works=True)
+        with separate, patch("app.dub_jobs.decide_genders", return_value={"a": "male"}) as model:
+            self.assertEqual(self.stages(separator).find_genders(self.wav, self.review), {"a": "male"})
+        self.assertEqual(model.call_args.args[0], self.stem)
+        self.assertEqual(len(list(self.saved.glob("*.json"))), 1)
+
+    def test_without_a_separator_the_mix_never_reaches_the_model(self):
+        self.stem.unlink()
+        with patch("app.dub_jobs.decide_genders") as model, \
+                patch.object(LocalStages, "classify_genders", return_value={"b": "male"}) as classify, \
+                self.assertLogs(level="WARNING"):
+            self.assertEqual(self.stages().find_genders(self.wav, self.review), {"b": "male"})
+        model.assert_not_called()
+        classify.assert_called_once()
+        self.assertEqual(list(self.saved.glob("*")), [])
+
+    def test_an_answer_cut_off_at_the_token_limit_falls_back_unsaved(self):
+        hedge = "man or woman, I cannot tell"
+        ollama = FakeOllama(self.review["turns"], voice=[hedge, "woman"], sight=["male", "female"], unfinished=(hedge,))
+        model, frames, classify = self.real_path(ollama, {})
+        with model, frames, classify as classifier, self.assertLogs(level="WARNING"):
+            self.assertEqual(self.stages().find_genders(self.wav, self.review), {})
+        classifier.assert_called_once()
+        self.assertEqual(list(self.saved.glob("*")), [], "A cut-off answer never decides nor is saved.")
+
+    def test_a_truncated_stem_falls_back_unsaved(self):
+        size = self.stem.stat().st_size
+        os.truncate(self.stem, size - (size - 44) * 19 // 20)  # the header still declares the full length
+        ollama = FakeOllama(self.review["turns"], voice=["man", "woman"], sight=["male", "female"])
+        model, frames, classify = self.real_path(ollama, {"a": "male"})
+        with model as request, frames, classify as classifier, self.assertLogs(level="WARNING"):
+            self.assertEqual(self.stages().find_genders(self.wav, self.review), {"a": "male"})
+        request.assert_not_called()
+        classifier.assert_called_once()
+        self.assertEqual(list(self.saved.glob("*")), [])
 
     def test_text_clues_still_override_the_model(self):
         sir = {"done_reason": "stop", "message": {"content": json.dumps(

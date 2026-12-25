@@ -13,8 +13,10 @@ that hears each line of the dialogue and looks at the video frame in its middle.
 ollama pull gemma4:12b-it-qat
 ```
 
-The server notes at start when the model is missing. Until it is installed, or when it fails, each dub
-uses the voice classifier for that run and does not save its decision, so a later run decides again.
+The model hears only the separated dialogue stem, so it needs `--separator-model` too. The server notes at
+start when the model is missing. Until it is installed, or when it fails, gives a cut-off answer, or has no
+complete dialogue stem (separation missing or failed, or a truncated stem), each dub uses the voice
+classifier for that run and does not save its decision, so a later run decides again.
 
 ### Optional voice-similarity check
 

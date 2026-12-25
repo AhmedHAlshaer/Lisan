@@ -260,6 +260,7 @@ class GenderPipelineTest(unittest.TestCase):
 
     def test_one_model_decision_is_reused_by_retries_dialects_and_voice(self):
         self.model.side_effect, self.model.return_value = None, GENDERS
+        write_wav(self.wav.with_name("dialogue.wav"), 3)  # the model hears only separated dialogue
 
         def runtime(command, **kwargs):
             self.assertEqual(command[3], "app.voice")
@@ -331,6 +332,7 @@ class GenderPipelineTest(unittest.TestCase):
         failure = subprocess.CalledProcessError(1, ["python"], stderr="classifier failed")
         success = subprocess.CompletedProcess([], 0, stdout=json.dumps(GENDERS))
         saved = self.root / "speaker-genders"
+        write_wav(self.wav.with_name("dialogue.wav"), 3)  # the model hears only separated dialogue
         with patch.object(LocalStages, "names", return_value={}), \
                 patch("app.dub_jobs.translate", side_effect=self.translate), \
                 patch("app.dub_jobs.subprocess.run", side_effect=[failure, success]) as run, \
