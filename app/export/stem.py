@@ -14,11 +14,10 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from . import render
-from .separate import background
+from .separate import VOCAL_SCALE, background
 
 ANALYSIS_RATE = 16_000
 SEPARATOR_RATE = render.RATE
-VOCAL_SCALE = 1.021  # background() subtracts this multiple of its vocal estimate
 
 
 def read_pcm16_mono(path):

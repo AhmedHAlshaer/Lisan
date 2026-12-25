@@ -30,6 +30,32 @@ PITCH_MIN_RMS = 0.005
 PITCH_MIN_PERIODICITY = 0.75
 PITCH_PEAK_FRACTION = 0.9
 PITCH_MIN_FRAMES = 5
+# Keep the decimated band clear of its Nyquist so energy above it cannot alias into F0.
+PITCH_CUTOFF_FRACTION = 0.4
+# Filter length per output sample: about a 340 Hz Blackman transition at the 4 kHz pitch rate.
+PITCH_FILTER_PERIODS = 64
+
+
+def anti_alias_taps(stride):
+    """Windowed-sinc low-pass for keeping every `stride`-th sample, unity gain at DC."""
+    import numpy as np
+
+    count = PITCH_FILTER_PERIODS * stride + 1
+    taps = np.sinc(2 * PITCH_CUTOFF_FRACTION / stride * (np.arange(count) - count // 2)) * np.blackman(count)
+    return taps / taps.sum()
+
+
+def decimate(samples, stride):
+    """Low-pass then keep every `stride`-th sample, so only the pitch band reaches the lower rate."""
+    import numpy as np
+
+    signal = np.asarray(samples, dtype=float)
+    if stride == 1 or not signal.size:
+        return signal
+    taps = anti_alias_taps(stride)
+    size = 1 << (len(signal) + len(taps) - 2).bit_length()
+    filtered = np.fft.irfft(np.fft.rfft(signal, size) * np.fft.rfft(taps, size), size)
+    return filtered[len(taps) // 2:len(taps) // 2 + len(signal):stride]
 
 
 def frame_pitches(samples, rate):
@@ -37,7 +63,7 @@ def frame_pitches(samples, rate):
 
     stride = max(1, rate // PITCH_RATE)
     rate = rate / stride
-    signal = np.asarray(samples[::stride])
+    signal = decimate(samples, stride)
     size = round(rate * PITCH_FRAME_SECONDS)
     lo, hi = max(1, int(rate / PITCH_MAX_HZ)), round(rate / PITCH_MIN_HZ)
     for start in range(0, len(signal) - size + 1, size):

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import struct
 import subprocess
 import warnings
 from math import ceil, gcd
@@ -290,7 +291,7 @@ def read_saved_soundtrack(path, shape):
 
     try:
         rate, samples = read(path)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, struct.error) as error:  # a truncated header fails to unpack
         logging.warning("The saved soundtrack could not be read (%s); separating the original again.", error)
         return None
     if rate != RATE or samples.shape != shape or samples.dtype != np.float32 or not np.isfinite(samples).all():
