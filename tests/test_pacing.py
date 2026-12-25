@@ -14,6 +14,7 @@ import numpy as np
 
 from app import pacing
 from app.dialect import adapt as adaptation
+from app.dialect import completeness
 from app.dialect.adapt import adapt_with_fallback, character_budget, letter_limit, letters
 from app.dialect.manifest import validate_manifest
 from app.timing import fit, measure, retake
@@ -288,6 +289,26 @@ def model(*replies, seen=None):
         reply = next(answers)
         return {turn: {"text": reply[turn], "uncertain": False} for turn in targets if turn in reply}
     return translate
+
+
+def judging_model(verdicts, asked=None, **answer):
+    """A fake local model answering the completeness check with verdicts[arabic]; `answer` overrides its reply."""
+    def request(endpoint, payload):
+        if asked is not None:
+            asked.append((endpoint, payload))
+        pair = json.loads(payload["messages"][-1]["content"])
+        reply = {"done_reason": "stop", "message": {"content": json.dumps({"complete": verdicts[pair["arabic"]]})}}
+        return {**reply, **answer}
+    return request
+
+
+def judged(verdicts, asked=None, **answer):
+    """Every shorter wording is judged by `judging_model` instead of the real local model."""
+    return patch.object(completeness, "request_ollama", side_effect=judging_model(verdicts, asked, **answer))
+
+
+def asked_arabic(asked):
+    return [json.loads(payload["messages"][-1]["content"])["arabic"] for _, payload in asked]
 
 
 class ShorterLineTests(unittest.TestCase):
@@ -1455,16 +1476,20 @@ class MeaningfulShorterTests(unittest.TestCase):
     def test_a_shorter_reply_that_is_a_stub_or_cuts_a_word_is_refused(self):
         limit = letter_limit(TOO_LONG, 1.2, character_budget(SHORT_ROOM["turns"][0]))
         self.assertGreaterEqual(limit, adaptation.MIN_SHORTER_LETTERS)
-        for stub in ("اسم", "اسمع نف"):  # too few letters; "نف" is the start of "نفسك"
-            with self.subTest(stub=stub):
+        asked = []
+        verdicts = {"اسم": True, "اسمع نف": False, "اسمع": True}  # "نف" is the start of "نفسك"
+        for stub in ("اسم", "اسمع نف"):
+            with self.subTest(stub=stub), judged(verdicts, asked):
                 self.assertLessEqual(letters(stub), limit, "within what was asked")
                 result = adapt_with_fallback(SHORT_ROOM, "egyptian",
                                              [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": stub}))])
                 self.assertEqual(result["lines"][0]["text"], TOO_LONG)
                 self.assertNotIn("oldWording", result["lines"][0])
-        result = adapt_with_fallback(SHORT_ROOM, "egyptian",
-                                     [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": "اسمع"}))])
-        self.assertEqual(result["lines"][0]["text"], "اسمع", "whole words at the minimum are a shorter line")
+        self.assertEqual(asked_arabic(asked), ["اسمع نف"], "the stub under the minimum is never put to the model")
+        with judged(verdicts):
+            result = adapt_with_fallback(SHORT_ROOM, "egyptian",
+                                         [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": "اسمع"}))])
+        self.assertEqual(result["lines"][0]["text"], "اسمع", "a complete phrase at the minimum is a shorter line")
 
     def test_the_shorter_wording_prompt_asks_for_whole_words(self):
         from app.dialect import local
@@ -1472,26 +1497,105 @@ class MeaningfulShorterTests(unittest.TestCase):
         context = [{"id": "t1", "text": "I want eight.", "maxArabicLetters": 6, "tooLongArabic": "عايزة تمانية"}]
         self.assertIn("whole words", local.shorter_wording(context))
 
-    def test_a_fragment_is_told_apart_from_a_shorter_wording(self):
-        """Sol review 4: whole words, not prefixes, decide; a short word the line already said is a word."""
-        self.assertTrue(adaptation.has_fragment("عا", "عايزة تمانية"))
-        self.assertTrue(adaptation.has_fragment("ع", "عندك"))
-        self.assertTrue(adaptation.has_fragment("اسمع نف", TOO_LONG))
-        self.assertFalse(adaptation.has_fragment("عايزة", "عايزة تمانية"))
-        self.assertFalse(adaptation.has_fragment("اسمع", LISTEN_ARABIC), "a complete shorter imperative")
-        self.assertFalse(adaptation.has_fragment("يا سارة", "يا سارة استنى"), "a kept two-letter word")
-        self.assertFalse(adaptation.has_fragment(TURN2_SHORTER, TURN2_ARABIC))
-        self.assertFalse(adaptation.has_fragment("استنى، تعالى", WAIT_ARABIC))
-
     def test_a_shorter_complete_word_is_accepted_and_voiced_in_arabic(self):
         """Sol review 4 probe: "اسمعني كويس" in a 1.20 s cue; the retry "اسمع" is a whole word and fits."""
         limit = letter_limit(LISTEN_ARABIC, 1.2, character_budget(LISTEN["turns"][0]))
         self.assertGreaterEqual(limit, letters("اسمع"))
-        result = adapt_with_fallback(LISTEN, "egyptian",
-                                     [("jais", model({"t1": LISTEN_ARABIC, "t2": FINE}, {"t1": "اسمع"}))])
+        asked = []
+        with judged({"اسمع": True}, asked):
+            result = adapt_with_fallback(LISTEN, "egyptian",
+                                         [("jais", model({"t1": LISTEN_ARABIC, "t2": FINE}, {"t1": "اسمع"}))])
+        self.assertEqual(asked_arabic(asked), ["اسمع"])
         line = result["lines"][0]
         self.assertEqual((line["text"], line["oldWording"]), ("اسمع", LISTEN_ARABIC))
         with tempfile.TemporaryDirectory() as folder:
             manifest = voice(Path(folder), LISTEN, result, DurationProvider())
         self.assertEqual(manifest["failures"], [], "no cue falls back to the English voice")
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1", "t2"])
+
+
+# Sol review 5: a new short word is not a fragment ("مش"), and a long cut word is not a whole one ("تما").
+NOT_NOW = review_of((0.0, 1.5, "Not now."), (1.5, 3.0, "Fine."))
+NOT_NOW_ARABIC = "الوقت دلوقتي غير مناسب"
+NOT_NOW_SHORTER = "مش دلوقتي"  # "مش" is new, two letters, and a complete Egyptian negator
+EIGHT = review_of((0.0, 1.5, "I want eight."), (1.5, 3.0, "Fine."))
+EIGHT_ARABIC = "أنا عايزة تمانية"
+EIGHT_CUT = "عايزة تما"  # "تما" is "تمانية" cut short: long enough to pass any letter count
+
+
+class CompletePhraseTests(unittest.TestCase):
+    """Review 5: code keeps the letter minimum; the local model only says whether the shorter Arabic is complete."""
+
+    def shorten(self, review, first, shorter, verdicts, **answer):
+        asked, logged = [], []
+        with judged(verdicts, asked, **answer):
+            result = adapt_with_fallback(review, "egyptian", [("jais", model({"t1": first, "t2": FINE}, {"t1": shorter}))],
+                                         log=logged.append)
+        validate_manifest(result, review, "egyptian")
+        return result["lines"][0], asked, logged, result
+
+    def test_a_complete_shorter_wording_with_a_new_short_word_is_accepted_and_voiced_in_arabic(self):
+        limit = letter_limit(NOT_NOW_ARABIC, 1.5, character_budget(NOT_NOW["turns"][0]))
+        self.assertLessEqual(letters(NOT_NOW_SHORTER), limit)
+        line, asked, _, result = self.shorten(NOT_NOW, NOT_NOW_ARABIC, NOT_NOW_SHORTER, {NOT_NOW_SHORTER: True})
+        self.assertEqual((line["text"], line["oldWording"]), (NOT_NOW_SHORTER, NOT_NOW_ARABIC))
+        self.assertEqual(asked_arabic(asked), [NOT_NOW_SHORTER])
+        self.assertEqual(json.loads(asked[0][1]["messages"][-1]["content"])["english"], "Not now.")
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), NOT_NOW, result, DurationProvider())
+        self.assertEqual(manifest["failures"], [], "no cue falls back to the English voice")
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1", "t2"])
+
+    def test_a_cut_word_the_model_judges_incomplete_is_refused_and_the_wording_kept(self):
+        limit = letter_limit(EIGHT_ARABIC, 1.5, character_budget(EIGHT["turns"][0]))
+        self.assertLessEqual(letters(EIGHT_CUT), limit, "the letter count alone would let it through")
+        self.assertGreaterEqual(letters(EIGHT_CUT), adaptation.MIN_SHORTER_LETTERS)
+        line, asked, logged, _ = self.shorten(EIGHT, EIGHT_ARABIC, EIGHT_CUT, {EIGHT_CUT: False})
+        self.assertEqual(line["text"], EIGHT_ARABIC)
+        self.assertNotIn("oldWording", line)
+        self.assertEqual(asked_arabic(asked), [EIGHT_CUT])
+        self.assertTrue(any("t1" in message and "not a complete" in message for message in logged))
+
+    def test_a_stub_under_the_minimum_is_refused_even_when_the_model_would_accept_it(self):
+        line, asked, _, _ = self.shorten(SHORT_ROOM, TOO_LONG, "ع", {"ع": True})
+        self.assertEqual(line["text"], TOO_LONG)
+        self.assertNotIn("oldWording", line)
+        self.assertEqual(asked, [], "code refuses it before the model is asked")
+
+    def test_when_the_model_cannot_judge_the_original_wording_is_kept(self):
+        verdicts = {NOT_NOW_SHORTER: True}
+        failures = {"unreachable": ValueError("Local Ollama could not answer."),
+                    "cut short": judging_model(verdicts, done_reason="length"),
+                    "unfinished": judging_model(verdicts, done_reason="load"),
+                    "not json": judging_model(verdicts, message={"content": "yes"}),
+                    "not a boolean": judging_model(verdicts, message={"content": json.dumps({"complete": "true"})}),
+                    "no verdict": judging_model(verdicts, message={"content": "{}"})}
+        for case, failure in failures.items():
+            with self.subTest(case=case):
+                logged = []
+                with patch.object(completeness, "request_ollama", side_effect=failure):
+                    result = adapt_with_fallback(
+                        NOT_NOW, "egyptian",
+                        [("jais", model({"t1": NOT_NOW_ARABIC, "t2": FINE}, {"t1": NOT_NOW_SHORTER}))],
+                        log=logged.append)
+                line = result["lines"][0]
+                self.assertEqual(line["text"], NOT_NOW_ARABIC, "no stub and no English: the first wording stays")
+                self.assertNotIn("oldWording", line)
+                self.assertTrue(any("t1" in message and "could not be checked" in message for message in logged))
+
+    def test_the_check_asks_the_local_model_for_a_deterministic_boolean_verdict(self):
+        asked = []
+        with judged({"اسمع": True}, asked):
+            self.assertTrue(completeness.is_complete_phrase("Listen.", "اسمع"))
+        endpoint, payload = asked[0]
+        self.assertEqual(endpoint, "chat")
+        self.assertEqual(payload["model"], completeness.QWEN35_MODEL)
+        self.assertEqual(payload["options"]["temperature"], 0)
+        self.assertIs(payload["think"], False)
+        self.assertIs(payload["stream"], False)
+        self.assertEqual(payload["format"], {"type": "object", "required": ["complete"], "additionalProperties": False,
+                                             "properties": {"complete": {"type": "boolean"}}})
+        with judged({"اسمع": False}):
+            self.assertFalse(completeness.is_complete_phrase("Listen.", "اسمع"))
+        with judged({"اسمع": True}, done_reason="length"), self.assertRaises(ValueError):
+            completeness.is_complete_phrase("Listen.", "اسمع")
