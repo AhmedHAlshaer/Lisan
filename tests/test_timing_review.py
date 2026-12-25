@@ -12,6 +12,7 @@ import numpy as np
 from app.pacing import squeeze_floor, take_seconds
 from app.timing import fit, measure, retake
 from app.voice import __main__ as cli
+from app.voice import generate
 from app.voice.generate import VOICE_NOT_MATCHED
 from test_timing_retake import Provider, tone
 
@@ -58,6 +59,11 @@ class TimingReviewTests(unittest.TestCase):
         self.assertEqual(result[2], ["timing_stretch"])
         self.assertNotIn("natural_eos", result[3])
         self.assertIn("fixed_length_decode_complete", result[3])
+
+    def test_a_dropped_pause_note_survives_a_timing_edit(self):
+        result, _, _ = self.improve(checks=("fixed_length_decode_complete", generate.PAUSE_DROPPED))
+        self.assertEqual(result[2], ["timing_stretch"])
+        self.assertEqual(result[3].count(generate.PAUSE_DROPPED), 1)
 
     def test_stretch_combined_speed_and_cps_caps(self):
         _, _, edit = self.improve(original_length=2.44)

@@ -13,10 +13,12 @@ from unittest.mock import patch
 import numpy as np
 
 from app import pacing
+from app.dialect import adapt as adaptation
 from app.dialect.adapt import adapt_with_fallback, character_budget, letter_limit, letters
 from app.dialect.manifest import validate_manifest
 from app.timing import fit, measure, retake
 from app.timing.policy import TARGET_SPEECH_KEY
+from app.voice import generate
 from app.voice.generate import (EXPORT_RATE, TOO_LONG_FOR_SLOT, StopReason, Strategy, TakeError, cue_frames,
                                 generate_takes)
 from app.voice.local import OmniVoice, omnivoice_options
@@ -80,11 +82,13 @@ class ToneProvider(RoomProvider):
         return StopReason.COMPLETE
 
 
-def voice(root, review, adapted, provider, *, media_end=None, heard=None):
+def voice(root, review, adapted, provider, *, media_end=None, heard=None, windows=None):
+    """Voice `adapted`; each speaker's reference is its first-two-turn cue, or its (start, end) in `windows`."""
     write_tone(root / "a.wav", 0.5)
     write_tone(root / "b.wav", 0.5)
-    refs = [{"speakerId": speaker, "start": turn["start"], "end": turn["end"], "audioPath": f"{speaker}.wav"}
-            for speaker in ("a", "b") for turn in review["turns"][:2] if turn["speakerId"] == speaker]
+    windows = windows or {turn["speakerId"]: (turn["start"], turn["end"]) for turn in review["turns"][1::-1]}
+    refs = [{"speakerId": speaker, "start": start, "end": end, "audioPath": f"{speaker}.wav"}
+            for speaker, (start, end) in sorted(windows.items())]
     texts = {line["turnId"]: line["text"] for line in adapted["lines"]}
 
     def transcribe(path):
@@ -1037,6 +1041,7 @@ class HesitationBudgetTests(unittest.TestCase):
         self.assertEqual([call["text"] for call in calls], [WAIT_ARABIC])
         self.assertNotIn(pacing.PHRASES_KEY, calls[0], "not marked phrased, so not screened as a joined take")
         self.assertIn("t1", logs.output[0])
+        self.assertIn(generate.PAUSE_DROPPED, manifest["takes"][0]["checks"], "and the review is told")
 
 
 class LetterLimitTests(unittest.TestCase):
@@ -1313,3 +1318,137 @@ class IsolatedPhraseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WAIT_TIGHT_FIT = 2.84  # Sol's re-check: both phrases and the pause need 2.817 s, so they fit
+WAIT_DROPPED_COMMA = "استنى تعالى"  # a shorter wording within the letter limit that loses the pause mark
+
+
+class PauseReserveTests(unittest.TestCase):
+    """Review 3, R2: a pause is kept whenever both phrases fit, and a shorter wording may not lose it."""
+
+    def test_each_phrase_is_given_its_least_room_before_the_spare_time_is_shared(self):
+        phrases = pacing.pause_phrases(WAIT["turns"][0]["text"], WAIT_ARABIC)
+        rooms = pacing.phrase_rooms(phrases, WAIT_TIGHT_FIT)
+        self.assertIsNotNone(rooms, "2.817 s are needed and 2.84 s are there")
+        for phrase, room in zip(phrases, rooms):
+            self.assertGreaterEqual(pacing.speech_room(room), pacing.squeeze_floor(phrase) - 1e-9)
+        self.assertAlmostEqual(sum(rooms) + pacing.HESITATION_PAUSE_SECONDS, WAIT_TIGHT_FIT)
+        self.assertGreater(rooms[1] / rooms[0], 1, "the longer phrase still gets the larger share")
+        self.assertTrue(pacing.fits_line("Wait — come here.", WAIT_ARABIC, WAIT_TIGHT_FIT))
+        self.assertFalse(pacing.fits_line("Wait — come here.", WAIT_ARABIC, 2.80), "below 2.817 s it cannot")
+
+    def test_a_retained_wording_that_fits_with_its_pause_is_not_shortened_and_keeps_the_pause(self):
+        seen, logged = [], []
+        review = review_of((0.0, 1.0, "Wait — come here."), (WAIT_TIGHT_FIT, WAIT_TIGHT_FIT + 1, "Fine."))
+        translate = obedient({"t1": WAIT_ARABIC, "t2": FINE}, {}, seen)
+        result = adapt_with_fallback(review, "egyptian", [("jais", translate)], log=logged.append)
+        self.assertEqual(len(seen), 1, "no shorter-wording request")
+        self.assertNotIn("oldWording", result["lines"][0])
+        provider = RoomProvider()
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), review, result, Phrased(provider))
+        self.assertEqual([call["text"] for call in provider.calls if call["turnId"] == "t1"], ["استنى", "تعالى هنا"])
+        take = {take["turnId"]: take for take in manifest["takes"]}["t1"]
+        self.assertNotIn(generate.PAUSE_DROPPED, take["checks"])
+
+    def test_a_shorter_wording_must_keep_its_split_and_fit_it(self):
+        english = "Wait — come here."
+        self.assertFalse(adaptation.keeps_pauses(english, WAIT_ARABIC, WAIT_DROPPED_COMMA, 2.6), "the pause mark is gone")
+        self.assertFalse(adaptation.keeps_pauses(english, WAIT_ARABIC, WAIT_ARABIC + " بسرعة", 2.6), "split kept, not fitting")
+        self.assertTrue(adaptation.keeps_pauses(english, WAIT_ARABIC, "استنى، تعالى", 2.6))
+        self.assertTrue(adaptation.keeps_pauses("Come here.", WAIT_ARABIC, WAIT_DROPPED_COMMA, 2.6), "no hesitation, no split")
+
+    def test_a_shorter_wording_that_drops_the_pause_is_refused_and_the_drop_is_surfaced(self):
+        seen, logged = [], []
+        review = review_of((0.0, 1.0, "Wait — come here."), (2.6, 3.6, "Fine."))
+        translate = obedient({"t1": WAIT_ARABIC, "t2": FINE}, {"t1": (WAIT_DROPPED_COMMA,)}, seen)
+        result = adapt_with_fallback(review, "egyptian", [("jais", translate)], log=logged.append)
+        self.assertEqual(len(seen), 2)
+        self.assertLessEqual(letters(WAIT_DROPPED_COMMA), seen[1]["t1"]["maxArabicLetters"], "within the limit")
+        line = result["lines"][0]
+        self.assertEqual(line["text"], WAIT_ARABIC)
+        self.assertNotIn("oldWording", line)
+        self.assertTrue(any("t1" in message and "pause" in message for message in logged))
+        provider = RoomProvider()
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), review, result, Phrased(provider))
+        self.assertEqual([call["text"] for call in provider.calls if call["turnId"] == "t1"], [WAIT_ARABIC])
+        take = {take["turnId"]: take for take in manifest["takes"]}["t1"]
+        self.assertIn(generate.PAUSE_DROPPED, take["checks"], "the lost pause reaches the review, not only the log")
+
+    def test_a_phrased_take_retried_whole_is_marked_as_having_dropped_its_pause(self):
+        adapted = adapted_for(HESITANT_LINE, HESITANT_ARABIC, "أيوه")
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice_hearing(Path(folder), HESITANT_LINE, adapted, Phrased(ToneProvider(0.6)),
+                                     lambda name, text: "إنت" if name == "1-1.wav" else text)
+        takes = {take["turnId"]: take for take in manifest["takes"]}
+        self.assertIn(generate.PAUSE_DROPPED, takes["t1"]["checks"])
+        self.assertNotIn(generate.PAUSE_DROPPED, takes["t2"]["checks"], "a line that never hesitated lost nothing")
+
+    def test_the_review_lists_a_dropped_pause_beside_any_screening_note(self):
+        from app.dub_jobs import review_notes
+
+        takes = [dict(turnId="t1", checks=["decoded_pcm", generate.PAUSE_DROPPED]),
+                 dict(turnId="t2", checks=["decoded_pcm", "best_effort", "missing_words", generate.PAUSE_DROPPED]),
+                 dict(turnId="t3", checks=["decoded_pcm"])]
+        self.assertEqual(review_notes(takes), [{"turnId": "t1", "reason": generate.PAUSE_DROPPED},
+                                               {"turnId": "t2", "reason": "missing_words"},
+                                               {"turnId": "t2", "reason": generate.PAUSE_DROPPED}])
+
+
+# Pepper and Carrot on the owner's Mac (2026-12-24): two very short overlapped lines were cut to stubs.
+OVERLAPPED = review_of((0.0, 0.38, "Got any?"), (0.30, 1.6, "Yes, a few."), (2.0, 3.9, "How many do you want?"),
+                       (3.86, 4.66, "I want eight."), (4.50, 6.0, "Okay."))
+OVERLAPPED_ARABIC = {"t1": "عندك", "t2": "أيوه، شوية", "t3": "عايزة كام؟", "t4": "عايزة تمانية", "t5": "ماشي"}
+
+
+class MeaningfulShorterTests(unittest.TestCase):
+    """Mac finding: a shorter wording is never a stub or a cut word; with no room for one the line stays."""
+
+    def test_no_shorter_wording_is_asked_for_when_the_room_is_below_the_minimum(self):
+        seen, logged = [], []
+        translate = model(OVERLAPPED_ARABIC, {"t1": "ع", "t4": "عا"}, seen=seen)
+        result = adapt_with_fallback(OVERLAPPED, "egyptian", [("jais", translate)], log=logged.append)
+        self.assertEqual(len(seen), 1, "neither stub was asked for")
+        lines = {line["turnId"]: line for line in result["lines"]}
+        for turn in ("t1", "t4"):
+            with self.subTest(turn=turn):
+                self.assertEqual(lines[turn]["text"], OVERLAPPED_ARABIC[turn])
+                self.assertNotIn("oldWording", lines[turn])
+                self.assertTrue(any(turn in message and "keeps its wording" in message for message in logged))
+        self.assertIsNone(letter_limit("عندك", 0.38, character_budget(OVERLAPPED["turns"][0])))
+        self.assertIsNone(letter_limit("عايزة تمانية", 0.8, character_budget(OVERLAPPED["turns"][3])))
+
+    def test_the_kept_wording_is_handled_like_any_other_over_long_line(self):
+        adapted = adapted_for(OVERLAPPED, *OVERLAPPED_ARABIC.values())
+        with tempfile.TemporaryDirectory() as folder:
+            manifest = voice(Path(folder), OVERLAPPED, adapted, DurationProvider(),
+                             windows={"a": (2.0, 3.0), "b": (0.5, 1.5)})  # clear of the overlaps
+        failures = {failure["turnId"]: failure for failure in manifest["failures"]}
+        self.assertEqual(sorted(failures), ["t1", "t4"], "the original audio stays, reported unresolved")
+        for failure in failures.values():
+            self.assertIn(TOO_LONG_FOR_SLOT, failure["reason"])
+        self.assertTrue(all(fit.failure_row(failure, None)["unresolved"] for failure in failures.values()))
+
+    def test_a_shorter_reply_that_is_a_stub_or_cuts_a_word_is_refused(self):
+        limit = letter_limit(TOO_LONG, 1.2, character_budget(SHORT_ROOM["turns"][0]))
+        self.assertGreaterEqual(limit, adaptation.MIN_SHORTER_LETTERS)
+        for stub in ("اسم", "اسمع نف"):  # too few letters; "نف" is the start of "نفسك"
+            with self.subTest(stub=stub):
+                self.assertLessEqual(letters(stub), limit, "within what was asked")
+                result = adapt_with_fallback(SHORT_ROOM, "egyptian",
+                                             [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": stub}))])
+                self.assertEqual(result["lines"][0]["text"], TOO_LONG)
+                self.assertNotIn("oldWording", result["lines"][0])
+        result = adapt_with_fallback(SHORT_ROOM, "egyptian",
+                                     [("jais", model({"t1": TOO_LONG, "t2": FINE}, {"t1": "اسمع"}))])
+        self.assertEqual(result["lines"][0]["text"], "اسمع", "whole words at the minimum are a shorter line")
+
+    def test_a_cut_word_is_told_apart_from_a_shorter_wording(self):
+        self.assertTrue(adaptation.cuts_word("عا", "عايزة تمانية"))
+        self.assertTrue(adaptation.cuts_word("عايزة تما", "عايزة تمانية"))
+        self.assertTrue(adaptation.cuts_word("ع", "عندك"))
+        self.assertFalse(adaptation.cuts_word("عايزة", "عايزة تمانية"))
+        self.assertFalse(adaptation.cuts_word(TURN2_SHORTER, TURN2_ARABIC))
+        self.assertFalse(adaptation.cuts_word("استنى، تعالى", WAIT_ARABIC))
