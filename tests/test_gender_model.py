@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import importlib.util
 import io
 import json
 import os
@@ -213,15 +214,48 @@ class ListenAndLookTest(unittest.TestCase):
                     self.assertRaises(ValueError):
                 decide_genders(stem, Path(work) / "original.mp4", rows)
 
-    def test_audio_that_is_not_16_khz_mono_pcm16_is_refused(self):
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "SciPy is needed for full-band resampling")
+    def test_the_full_band_stem_is_sent_as_a_16_khz_clip(self):
         rows = turns(("a", 0, 1))
         with tempfile.TemporaryDirectory() as work:
-            for name, options in (("rate", {"rate": 48000}), ("stereo", {"channels": 2})):
+            stem = Path(work) / "dialogue.wav"
+            write_stem(stem, rows, rate=48000)
+            answer = {"done_reason": "stop", "message": {"content": "man"}}
+            with patch.object(gender_model, "request_ollama", return_value=answer) as request, \
+                    patch.object(gender_model, "grab_frames", side_effect=fake_frames):
+                self.assertEqual(decide_genders(stem, Path(work) / "original.mp4", rows), {"a": "male"})
+            self.assertEqual(request.call_count, 2)
+            message = request.call_args_list[0].args[1]["messages"][1]
+            with wave.open(io.BytesIO(base64.b64decode(message["images"][0]))) as clip:
+                self.assertEqual((clip.getframerate(), clip.getnframes()), (LINE_RATE, LINE_RATE))
+            with wave.open(str(stem), "rb") as original:
+                self.assertEqual(original.getframerate(), 48000)
+
+    def test_missing_resampler_reports_a_fallback_error(self):
+        rows = turns(("a", 0, 1))
+        import_module = __import__
+
+        def without_resampler(name, *args, **kwargs):
+            if name == "scipy.signal":
+                raise ImportError(name)
+            return import_module(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as work:
+            stem = Path(work) / "dialogue.wav"
+            write_stem(stem, rows, rate=48000)
+            with patch("builtins.__import__", side_effect=without_resampler), \
+                    self.assertRaisesRegex(ValueError, "Install NumPy and SciPy"):
+                read_pcm(stem)
+
+    def test_audio_with_an_unsupported_rate_or_channel_count_is_refused(self):
+        rows = turns(("a", 0, 1))
+        with tempfile.TemporaryDirectory() as work:
+            for name, options in (("rate", {"rate": 44100}), ("stereo", {"channels": 2})):
                 stem = Path(work) / f"{name}.wav"
                 write_stem(stem, rows, **options)
                 with self.subTest(name), patch.object(gender_model, "request_ollama") as request, \
                         patch.object(gender_model, "grab_frames", side_effect=fake_frames), \
-                        self.assertRaisesRegex(ValueError, "16 kHz mono"):
+                        self.assertRaisesRegex(ValueError, "mono PCM16"):
                     decide_genders(stem, Path(work) / "original.mp4", rows)
                 request.assert_not_called()
 

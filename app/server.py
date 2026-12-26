@@ -25,6 +25,7 @@ else:
 
 from app.dub_jobs import ORIGINAL_NAME, DubError, DubJobs, LocalStages
 from app.gender_model import readiness as gender_readiness
+from app.pacing import save_media_end
 from app.one_click import QuickDubs, clean_and_approve
 from app.analyze import UNRELIABLE_TRANSCRIPT_EXIT, analysis_timeout
 from app.sortformer import SORTFORMER_TIMEOUT_EXIT, ready as sortformer_ready
@@ -39,6 +40,7 @@ QUICK_ROUTE = re.compile(r"/media/([0-9a-f]{32})/quick")
 DUB_ROUTE = re.compile(r"/media/([0-9a-f]{32})/dub(?:/([0-9a-f]{32})(?:/(preview|download))?)?")
 DATA_DIR = Path.home() / "Library/Application Support/Language Converter"
 VOICE_TEST_DIR = DATA_DIR / "Voice Test"
+SEED_VC_DIR = VOICE_TEST_DIR / "seed-vc-src"
 BYTE_RANGE = re.compile(r"bytes=(\d{0,20})-(\d{0,20})")
 FONT_FILES = {
     f"/fonts/{name}": (f"fonts/{name}", "font/woff2")
@@ -100,7 +102,7 @@ def extract_audio(original, analysis, probe):
                 raise wave.Error("Empty analysis audio")
     except (subprocess.SubprocessError, OSError, wave.Error, EOFError) as error:
         raise UploadError("The audio could not be extracted. Try exporting the clip with AAC audio.") from error
-    return round(duration, 2)
+    return duration
 
 
 def byte_bounds(header, size):
@@ -121,8 +123,10 @@ def byte_bounds(header, size):
 
 
 class IntakeServer(ThreadingHTTPServer):
-    def __init__(self, port, work_dir, probe, analysis_python, model_cache, review_dir, *, dub_stages=None):
+    def __init__(self, port, work_dir, probe, analysis_python, model_cache, review_dir, *, dub_stages=None,
+                 seed_vc=SEED_VC_DIR):
         self.work_dir = work_dir
+        self.seed_vc = seed_vc
         self.probe = probe
         self.analysis_python = analysis_python
         self.model_cache = model_cache
@@ -145,6 +149,11 @@ class IntakeServer(ThreadingHTTPServer):
         if not missing:
             return None
         return "The local speech models are unavailable. Check " + ", ".join(missing) + "."
+
+    def setup_problems(self):
+        """What this machine still needs before a clip can be analyzed and dubbed, each with its fix."""
+        return [reason for reason in (self.analysis_unavailable_reason(), self.dub_jobs.unavailable_reason())
+                if reason is not None]
 
     def analyze_upload(self, upload_id):
         working = self.work_dir / upload_id
@@ -172,7 +181,7 @@ class IntakeServer(ThreadingHTTPServer):
                 deadline = analysis_timeout(track.getnframes() / track.getframerate())
             process = subprocess.run(
                 [self.analysis_python, "-B", APP_DIR / "analyze.py", audio,
-                 "--cache", self.model_cache],
+                 "--cache", self.model_cache, "--seed-vc", self.seed_vc],
                 capture_output=True, check=True, timeout=deadline, env=env,
             )
             for line in process.stderr.splitlines():
@@ -473,13 +482,14 @@ class IntakeHandler(BaseHTTPRequestHandler):
                     digest.update(block)
                     remaining -= len(block)
             duration = extract_audio(original, working / "analysis.wav", self.server.probe)
+            save_media_end(working, duration)  # the video's own end; its audio track may stop sooner
             (working / "sha256").write_text(digest.hexdigest())
             saved = self.review_path(working)
             review = read_json(saved) if saved.is_file() else None
             warning = None if review is not None else self.server.analysis_unavailable_reason()
             working.rename(self.server.work_dir / upload_id)
         return {
-            "name": name, "duration": duration, "videoUrl": f"/media/{upload_id}/{ORIGINAL_NAME}",
+            "name": name, "duration": round(duration, 2), "videoUrl": f"/media/{upload_id}/{ORIGINAL_NAME}",
             "analysisUrl": f"/media/{upload_id}/analyze",
             "reviewUrl": f"/media/{upload_id}/review", "savedReview": review,
             "dubUrl": f"/media/{upload_id}/dub", "quickUrl": f"/media/{upload_id}/quick",
@@ -506,6 +516,8 @@ def make_parser():
     parser.add_argument("--analysis-python", type=Path, default=VOICE_TEST_DIR / "omnivoice-venv/bin/python")
     parser.add_argument("--model-cache", type=Path, default=VOICE_TEST_DIR / "hf-cache/hub")
     parser.add_argument("--review-dir", type=Path, default=DATA_DIR / "Reviews")
+    parser.add_argument("--seed-vc", type=Path, default=SEED_VC_DIR,
+                        help="the Seed-VC checkout; analysis checks speakers with its CAM++ model")
     parser.add_argument("--voice-python", type=Path, help="Python in the installed local voice runtime")
     # OmniVoice first: it designs each speaker's voice, which the Chatterbox fallback reuses.
     parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
@@ -542,8 +554,10 @@ def main():
                         "-o", probe], check=True)
         with IntakeServer(args.port, work_dir, probe, args.analysis_python.absolute(),
                           args.model_cache.absolute(), args.review_dir.absolute(),
-                          dub_stages=dub_stages) as server:
+                          dub_stages=dub_stages, seed_vc=args.seed_vc.absolute()) as server:
             print(f"Language Converter · http://127.0.0.1:{server.server_port}", flush=True)
+            for problem in server.setup_problems():
+                print(f"Setup needed: {problem}", file=sys.stderr, flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

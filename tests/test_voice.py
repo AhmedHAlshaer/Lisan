@@ -910,7 +910,7 @@ class VoiceStageTests(unittest.TestCase):
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
 
     def test_provider_settings_follow_the_retry_strategy(self):
-        line = {"start": 0, "end": 2, "text": "ا" * 40}  # natural length exceeds the cue
+        line = {"start": 0, "end": 2, "text": "ا" * 19}  # natural length just exceeds the cue, within MAX_SQUEEZE
         budgets = {strategy: chatterbox_settings(line, strategy) for strategy in Strategy}
         self.assertEqual(budgets[Strategy.DEFAULT], (175, 0.64, 2.55))
         self.assertEqual(budgets[Strategy.FIT_CUE], (58, 0.54, 2.55))

@@ -3,16 +3,17 @@
 import logging
 import os
 import re
-import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 
-from tools.take_selection import OMNIVOICE_PADDING_SECONDS, StopReason, generation_stop
+from tools.take_selection import StopReason, generation_stop
 
+from app.pacing import PHRASE_SEED_KEY, natural_seconds, speech_floor, speech_room, syllable_floor
 from app.timing.policy import TARGET_SPEECH_KEY
 
-from .generate import EXPORT_RATE, Strategy, TakeError, cue_frames
+from .generate import EXPORT_RATE, TOO_LONG_FOR_SLOT, Strategy, TakeError, cue_frames
 
 VOICE_HOME = Path.home() / "Library/Application Support/Language Converter/Voice Test"
 CACHE = VOICE_HOME / "hf-cache"
@@ -48,14 +49,8 @@ class ForcedStop(logging.Handler):
                 self.guard = StopReason.TAIL_GUARD
 
 
-NATURAL_LEAD_SECONDS = 0.35  # Allow for the start and release of the line.
-NATURAL_CHARS_PER_SECOND = 13  # Preserve the existing pace for longer scripts.
-SYLLABLE_SECONDS = 0.28  # Give short Arabic syllables time to articulate.
-HEAVY_SYLLABLE_EXTRA = 0.35  # Long vowels, tanween and gemination take extra time.
-SHORT_LINE_FLOOR_LIMIT = 1.5  # Don't change normal pacing once the character budget reaches this.
 CUT_RETRY_SECONDS = 0.25  # Give a clipped syllable room to finish on each retry.
 FIT_CUE_SCALES = (0.95, 0.9)  # Leave headroom for decoder frame rounding on overruns.
-_ARABIC_WORD = re.compile(r"[ء-غف-يٱ][ء-غف-يٱً-ْٰ]*")  # Arabic letters plus vowel marks.
 
 
 class RejectedStop(Exception):
@@ -73,39 +68,55 @@ def chatterbox_settings(line, strategy):
     return budget, temperature, repetition_penalty
 
 
-def _syllable_units(word):
-    """Approximate nuclei in partly vocalized Arabic, not a pronunciation dictionary."""
-    letters = [c for c in word if not unicodedata.combining(c)]
-    short = sum(c in "ًٌٍَُِ" for c in word)
-    vowel_letters = "اأإآٱويى"
-    long = word.count("ٰ")
-    for i, c in enumerate(letters[1:], 1):
-        if c in "اىآ" or (c in "وي" and letters[i - 1] not in vowel_letters
-                           and (i + 1 == len(letters) or letters[i + 1] not in vowel_letters)):
-            long += 1
-    heavy = long + sum(c in "ًٌٍّ" for c in word)
-    # Unwritten short vowels are common; budget roughly one nucleus per three letters.
-    nuclei = max((len(letters) + 2) // 3, short, long)
-    # Closed consonant-heavy spellings often hide a second short vowel in speech.
-    if not short and not long and len(letters) >= 3:
-        nuclei = max(nuclei, 2)
-    return nuclei + HEAVY_SYLLABLE_EXTRA * heavy
-
-
-def syllable_floor(text):
-    units = sum(_syllable_units(word) for word in _ARABIC_WORD.findall(unicodedata.normalize("NFC", text)))
-    return min(SHORT_LINE_FLOOR_LIMIT, NATURAL_LEAD_SECONDS + SYLLABLE_SECONDS * units) if units else 0.0
-
-
-def natural_seconds(text):
-    """Estimate unhurried spoken length without making short lines fill long cues."""
-    return max(syllable_floor(text), NATURAL_LEAD_SECONDS + len(text.strip()) / NATURAL_CHARS_PER_SECOND)
-
-
 def omnivoice_duration(line, requested):
-    """Clamp any requested speech duration (including a timing retake) to the same bounds."""
-    room = max(0.0, cue_frames(line) / EXPORT_RATE - 2 * OMNIVOICE_PADDING_SECONDS)
-    return min(room, max(syllable_floor(line["text"]), requested))
+    """Clamp any requested speech duration (including a timing retake) to the same bounds.
+
+    The room never wins over the squeeze floor. A line too long for its room at MAX_SQUEEZE
+    fills the room, down to MAX_SQUEEZE_LAST_RESORT (see `pacing.speech_floor`); timing reports
+    it unresolved. A line too long even for that raises TakeError(TOO_LONG_FOR_SLOT) instead of
+    voicing a take screening must reject as take_exceeds_cue.
+    """
+    room = speech_room(cue_frames(line) / EXPORT_RATE)
+    floor = speech_floor(line["text"], room)
+    if floor > room:
+        raise TakeError(TOO_LONG_FOR_SLOT)
+    return max(floor, min(room, max(syllable_floor(line["text"]), requested)))
+
+
+def clamp_retake_duration(line, requested):
+    """`omnivoice_duration` for a timing retake; a line no take can fit asks for its floor, which timing refuses."""
+    try:
+        return omnivoice_duration(line, requested)
+    except TakeError:
+        return speech_floor(line["text"], speech_room(cue_frames(line) / EXPORT_RATE))
+
+
+def _generators(torch):
+    """(get, set) for every random generator torch.manual_seed reseeds: the CPU's and each accelerator's."""
+    generators = [(torch.get_rng_state, torch.set_rng_state)]
+    if torch.cuda.is_available():
+        generators.append((torch.cuda.get_rng_state_all, torch.cuda.set_rng_state_all))
+    if torch.backends.mps.is_available():
+        generators.append((torch.mps.get_rng_state, torch.mps.set_rng_state))
+    return generators
+
+
+@contextmanager
+def seeded(torch, seed):
+    """Generate with `seed`, then put every generator back, so the takes after it draw as if it never ran.
+
+    With no seed, generation draws from the running generators as usual.
+    """
+    if seed is None:
+        yield
+        return
+    saved = [(restore, get()) for get, restore in _generators(torch)]
+    torch.manual_seed(seed)
+    try:
+        yield
+    finally:
+        for restore, state in saved:
+            restore(state)
 
 
 def omnivoice_options(line, attempt, strategy):
@@ -302,7 +313,7 @@ def load_transcriber(cache):
 
 class OmniVoice:
     checks_cut_ending = True
-    clamp_retake_duration = staticmethod(omnivoice_duration)
+    clamp_retake_duration = staticmethod(clamp_retake_duration)
     name = "lahgtna-omnivoice-v2"
     languages = {"palestinian": "Palestinian Lahgtna", "egyptian": "Egyptian Lahgtna",
                  "saudi": "Saudi Lahgtna"}
@@ -390,10 +401,11 @@ class OmniVoice:
                         (signal, rate), ref_text=prompt_text,
                     )
                 options = omnivoice_options(line, attempt, strategy)
-                signal, = model.generate(
-                    text=line["text"], language=self.languages[dialect],
-                    voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
-                )
+                with seeded(self.torch, line.get(PHRASE_SEED_KEY)):  # every phrase of a line in one voice
+                    signal, = model.generate(
+                        text=line["text"], language=self.languages[dialect],
+                        voice_clone_prompt=self.prompts[reference], postprocess_output=False, **options,
+                    )
             except RejectedStop as failure:
                 return failure.reason
             except (ValueError, IndexError, RuntimeError, TypeError, OSError):

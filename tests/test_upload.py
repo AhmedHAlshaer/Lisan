@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
 
-from app.server import IntakeServer
+from app.server import SEED_VC_DIR, IntakeServer
 
 
 def write_analysis_wav(path, seconds=30):
@@ -153,6 +153,18 @@ class UploadDeadlineTest(unittest.TestCase):
             finally:
                 connection.close()
 
+    def test_analysis_child_gets_the_seed_vc_setting(self):
+        upload = self.prepare_upload(1)
+        argv = []
+
+        def fake_run(command, **kwargs):
+            argv.extend(command)
+            return subprocess.CompletedProcess([], 0, b'{"version": 1, "speakers": [], "turns": []}', b"")
+
+        with patch("app.server.subprocess.run", side_effect=fake_run):
+            self.request_analysis(upload)
+        self.assertEqual(argv[argv.index("--seed-vc") + 1], SEED_VC_DIR)
+
     def test_deadline_scales_with_audio_length(self):
         short = self.prepare_upload(30)
         long = self.prepare_upload(60)
@@ -176,7 +188,7 @@ class UploadDeadlineTest(unittest.TestCase):
                 'import logging; '
                 'logging.getLogger("speaker_check").warning("Speaker check skipped: missing weights"); '
                 'print("unrelated child output", file=sys.stderr); '
-                'analyze.analyze = lambda path, cache: {"version": 1, "speakers": [], "turns": []}; ',
+                'analyze.analyze = lambda path, cache, seed_vc: {"version": 1, "speakers": [], "turns": []}; ',
             )
         self.assertEqual(status, 200)
         self.assertIn("Speaker check skipped: missing weights", log.getvalue())
@@ -198,7 +210,7 @@ class UploadDeadlineTest(unittest.TestCase):
         self.python.write_text(
             "#!/bin/sh\n"
             f"exec python3 -B -c 'import sys; sys.path.insert(0, \"{repo}\"); "
-            "sys.argv = [\"analyze.py\", \"analysis.wav\", \"--cache\", \"cache\"]; "
+            "sys.argv = [\"analyze.py\", \"analysis.wav\", \"--cache\", \"cache\", \"--seed-vc\", \"seed-vc\"]; "
             "from app import analyze; "
             f"{setup}"
             "analyze.main()'\n"
@@ -211,7 +223,7 @@ class UploadDeadlineTest(unittest.TestCase):
         status, body = self.run_analyzer_child(
             upload,
             "from app.sortformer import SortformerTimeout; "
-            "analyze.analyze = lambda path, cache: (_ for _ in ()).throw("
+            "analyze.analyze = lambda path, cache, seed_vc: (_ for _ in ()).throw("
             "SortformerTimeout(\"NVIDIA Sortformer ran out of time.\")); ",
         )
         self.assertEqual(status, 504)
@@ -222,7 +234,7 @@ class UploadDeadlineTest(unittest.TestCase):
         status, body = self.run_analyzer_child(
             upload,
             "print(\"private dialogue\", file=sys.stderr); "
-            "analyze.analyze = lambda path, cache: analyze.transcribe_words("
+            "analyze.analyze = lambda path, cache, seed_vc: analyze.transcribe_words("
             "lambda samples: analyze.Heard([{\"text\": \"private dialogue\", \"timestamp\": (0, 1)}], True), "
             "bytes(analyze.SAMPLE_RATE), []); ",
         )

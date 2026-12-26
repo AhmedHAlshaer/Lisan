@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import logging
+import struct
 import subprocess
 import warnings
 from math import ceil, gcd
@@ -10,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
+from ..pacing import slot_ends
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
 from .media import compile_media_helper
 
@@ -70,7 +73,7 @@ def _decode(path, wav, message, *, soundtrack=False):
     return samples, duration
 
 
-def end_cues_with_clip(takes, slot_ends, duration, review_end=None):
+def end_cues_with_clip(takes, slots, duration, review_end=None):
     """End the last cue with the clip when it overruns by decode slack; refuse a real overrun.
 
     Decoded AAC can run a few milliseconds past the container, so the reviewed
@@ -81,10 +84,10 @@ def end_cues_with_clip(takes, slot_ends, duration, review_end=None):
     if any(end is not None and duration + CUE_END_TOLERANCE < end for end in (takes[-1]["end"], review_end)):
         raise ValueError("A reviewed cue extends beyond the original MP4. Check the approved timeline.")
     if takes[-1]["end"] <= duration:
-        return takes, slot_ends
+        return takes, slots
     last = takes[-1]["turnId"]
     return ([*takes[:-1], dict(takes[-1], end=duration)],
-            {**slot_ends, last: min(slot_ends[last], duration)})
+            {**slots, last: min(slots[last], duration)})
 
 
 def fit_take(samples, room, turn_id, *, is_last):
@@ -245,16 +248,21 @@ def mix_audio(original, background, takes, kept=()):
     return mixed
 
 
-def _source_audio(samples, info):
-    import numpy as np
-
-    timeline = np.zeros((ceil(info["duration"] * RATE), 2), dtype=np.float32)
+def timeline_start(samples, info):
+    """The playback-timeline frame where the decoded track's first sample plays."""
     start = round(info["audioStart"] * RATE)
     # If the decoder included a leading edit, the samples already start at zero.
     track_frames = round(info["audioDuration"] * RATE)
     if start > 0 and len(samples) >= track_frames + start - 1:
         start = 0
-    start = max(0, start)
+    return max(0, start)
+
+
+def _source_audio(samples, info):
+    import numpy as np
+
+    timeline = np.zeros((ceil(info["duration"] * RATE), 2), dtype=np.float32)
+    start = timeline_start(samples, info)
     count = min(len(samples), len(timeline) - start)
     if count <= 0:
         raise ValueError("The original MP4 has no audio on its playback timeline.")
@@ -262,19 +270,55 @@ def _source_audio(samples, info):
     return timeline
 
 
-def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model):
+def read_original(helper, source, work):
+    """Return (48 kHz stereo decode, the same on the playback timeline, media info) of the original."""
+    source_error = "The original MP4 is unreadable or has no playable audio and video."
+    info = _inspect(helper, source, source_error)
+    decoded, _ = _decode(source, work / "decoded.wav", source_error, soundtrack=True)
+    return decoded, _source_audio(decoded, info), info
+
+
+def read_saved_soundtrack(path, shape):
+    """The soundtrack the dub job saved when it separated the dialogue stem, or None if it does not fit."""
+    import numpy as np
+    from scipy.io.wavfile import read
+
+    try:
+        rate, samples = read(path)
+    except (OSError, ValueError, struct.error) as error:  # a truncated header fails to unpack
+        logging.warning("The saved soundtrack could not be read (%s); separating the original again.", error)
+        return None
+    if rate != RATE or samples.shape != shape or samples.dtype != np.float32 or not np.isfinite(samples).all():
+        logging.warning("The saved soundtrack does not match the original; separating the original again.")
+        return None
+    return samples
+
+
+def soundtrack(original, model, saved=None):
+    """The original's music and effects: the saved separation when it fits, else a new one."""
+    bed = read_saved_soundtrack(saved, original.shape) if saved is not None else None
+    if bed is not None:
+        return bed
+    from .separate import background
+
+    try:
+        return background(original, model)
+    except Exception as error:
+        raise ValueError("Local voice separation failed. Check the ONNX model and installed export runtime.") from error
+
+
+def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, saved_soundtrack=None):
     """Return the v1 manifest after verifying and atomically publishing dubbed.mp4.
 
     Use an isolated job directory per export. The source and review are read-only.
-    Caller-facing failures are ValueErrors and leave any prior export intact.
+    `saved_soundtrack` is the dub job's separation of this original with this model, reused
+    instead of separating again when it fits. Caller-facing failures are ValueErrors and
+    leave any prior export intact.
     """
     job_dir = Path(job_dir).resolve()
     source = Path(source).resolve()
     takes = validate_takes(takes_manifest, review, dialect, job_dir)
     turns = review["turns"]
-    # A take may run into silence, never into the next reviewed line, voiced or not.
-    slot_ends = {turn["id"]: turns[i + 1]["start"] if i + 1 < len(turns) else turn["end"]
-                 for i, turn in enumerate(turns)}
     target = job_dir / OUTPUT_NAME
     output_path = target.resolve()
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
@@ -292,18 +336,17 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
 
     try:
         from scipy.io.wavfile import write
-        from .separate import background
+        from .separate import background  # noqa: F401  (a missing separator runtime fails before any work)
     except ImportError as error:
         raise ValueError("Use the installed export runtime with NumPy, SciPy, PyTorch, and ONNX Runtime.") from error
 
     with TemporaryDirectory(prefix=".export-", dir=job_dir) as workspace:
         work = Path(workspace)
         helper = compile_media_helper(work / "media")
-        source_error = "The original MP4 is unreadable or has no playable audio and video."
-        info = _inspect(helper, source, source_error)
-        takes, slot_ends = end_cues_with_clip(takes, slot_ends, info["duration"], turns[-1]["end"])
-        decoded, _ = _decode(source, work / "decoded.wav", source_error, soundtrack=True)
-        original = _source_audio(decoded, info)
+        _, original, info = read_original(helper, source, work)
+        # A take may run into silence, never into the next reviewed line, voiced or not; the last to the clip end.
+        takes, slots = end_cues_with_clip(takes, slot_ends(turns, info["duration"]), info["duration"],
+                                          turns[-1]["end"])
 
         dialogue = []
         for index, (cue, path) in enumerate(zip(takes, audio_paths)):
@@ -311,15 +354,12 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
                                         f"Cannot decode audio for {cue['turnId']}. Retry voice generation.")
             if abs(duration - cue["duration"]) > 1 / RATE:
                 raise ValueError(f"Decoded audio duration changed for {cue['turnId']}. Retry voice generation.")
-            following = slot_ends[cue["turnId"]]
+            following = slots[cue["turnId"]]
             room = round(max(cue["end"], following) * RATE) - round(cue["start"] * RATE)
             samples = fit_take(samples, room, cue["turnId"], is_last=index + 1 == len(takes))
             dialogue.append((dict(cue, slotEnd=following), samples))
 
-        try:
-            bed = background(original, separator_model)
-        except Exception as error:
-            raise ValueError("Local voice separation failed. Check the ONNX model and installed export runtime.") from error
+        bed = soundtrack(original, separator_model, saved_soundtrack)
         voiced = {cue["turnId"] for cue, _ in dialogue}
         kept = [(turn["start"], turn["end"]) for turn in turns if turn["id"] not in voiced]
         anchor = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])

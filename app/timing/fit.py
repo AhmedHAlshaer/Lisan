@@ -12,13 +12,17 @@ from pathlib import Path
 from time import perf_counter
 
 from app.audio.activity import TIME_SLACK_SECONDS, excess, frame_length, reaches
+from app.dialect.manifest import OLD_WORDING
 from app.export.manifest import job_file, read_json, validate_takes
-from app.voice.generate import MIN_DECODED_SECONDS, TakeError, cue_frames, decoded_pcm, fits_export_frames, slot_ends
+from app.pacing import fits_room, slot_ends
+from app.voice.generate import (EXPORT_RATE, MIN_DECODED_SECONDS, PAUSE_DROPPED, TakeError, cue_frames, decoded_pcm,
+                                fits_export_frames)
 
 from . import measure, policy
 from .report import STEM_NAME, read_audio
 
 logger = logging.getLogger(__name__)
+NO_TAKE = "the voice stage kept no take"  # a failed line's reason in the report
 
 
 def accepts(before, after):
@@ -202,17 +206,33 @@ class TimedLine:
     rungs: list
     bounds: tuple
     english: list = None
+    wording: dict = None  # the adapted line, when known
 
     def row(self):
-        return dict(turnId=self.take["turnId"], before=self.before, after=self.after,
-                    rungs=self.rungs, oldWording=None, unresolved=not self.after.get("inSync", True))
+        wording = self.wording or {}
+        # Wording too long for its slot at MAX_SQUEEZE was voiced at the last-resort pace: unresolved.
+        too_long = "text" in wording and not fits_room(wording["text"], self.bounds[0] / EXPORT_RATE)
+        return dict(turnId=self.take["turnId"], before=self.before, after=self.after, rungs=self.rungs,
+                    oldWording=wording.get(OLD_WORDING), pauseDropped=PAUSE_DROPPED in self.take.get("checks", ()),
+                    unresolved=too_long or not self.after.get("inSync", True))
+
+
+def failure_row(failure, wording):
+    """A line the voice stage could not voice stays in the report, unresolved, with any old wording."""
+    reason = {"abstain": NO_TAKE}
+    return dict(turnId=failure["turnId"], before=reason, after=reason, rungs=[],
+                oldWording=(wording or {}).get(OLD_WORDING), pauseDropped=False, unresolved=True)
 
 
 def line_bounds(take, following, slot_end, latest_end):
+    """Frames the take may fill, and how far its speech may move left and right of its start.
+
+    `following` is the next line's start, or None for the last line, whose right bound is its slot end.
+    """
     start = take["start"]
     available = cue_frames(dict(take, end=slot_end))
     left = latest_end + policy.NEIGHBOUR_GAP_SECONDS - start
-    right = following - start - policy.NEIGHBOUR_GAP_SECONDS
+    right = (slot_end if following is None else following - policy.NEIGHBOUR_GAP_SECONDS) - start
     return available, left, right
 
 
@@ -222,9 +242,10 @@ def publish(line, audio, path, checks):
                      duration=len(audio.samples) / audio.rate, checks=[*checks, *line.rungs])
 
 
-def timed_lines(job, review, takes, stem, folder):
+def timed_lines(job, review, takes, stem, folder, media_end=None, wordings=None):
     turns = review["turns"]
-    slots = slot_ends(review)
+    slots = slot_ends(turns, media_end)
+    wordings = wordings or {}
     floor_level = measure.clip_noise_floor(stem) if stem is not None else None
     positions = {turn["id"]: index for index, turn in enumerate(turns)}
     latest_end, last_position = float("-inf"), -1
@@ -233,7 +254,7 @@ def timed_lines(job, review, takes, stem, folder):
         position = positions[turn_id]
         if position > last_position + 1:
             latest_end = max(latest_end, start)  # a partial pass omitted a preceding take
-        following = turns[position + 1]["start"] if position + 1 < len(turns) else float("inf")
+        following = turns[position + 1]["start"] if position + 1 < len(turns) else None
         if index + 1 < len(takes):
             following = min(following, takes[index + 1]["start"])
         bounds = line_bounds(take, following, slots[turn_id], latest_end)
@@ -241,11 +262,11 @@ def timed_lines(job, review, takes, stem, folder):
             audio = read_take(job_file(job, take["audioPath"])) if stem is not None else None
         except TakeError as error:
             metrics = {"abstain": str(error)}
-            line = TimedLine(take, metrics, metrics, [], bounds)
+            line = TimedLine(take, metrics, metrics, [], bounds, wording=wordings.get(turn_id))
         else:
             fitted, before, after, checks, english = measured_line(
                 turns[position], turns, audio, stem, floor_level, bounds)
-            line = TimedLine(take, before, after, checks, bounds, english)
+            line = TimedLine(take, before, after, checks, bounds, english, wordings.get(turn_id))
             if checks:
                 publish(line, fitted, folder / f"take-{index + 1}.wav", take["checks"])
         latest_end = max(latest_end, start + line.take["duration"])
@@ -274,7 +295,7 @@ def spend_budget(job, lines, folder, voice, budget):
             if result is not None:
                 audio, after, rungs, checks = result
                 updated = TimedLine(line.take, line.before, after, [*line.rungs, *rungs],
-                                    line.bounds, line.english)
+                                    line.bounds, line.english, line.wording)
                 path = folder / f"paid-{index + 1}.wav"
                 try:
                     publish(updated, audio, path, checks)
@@ -287,8 +308,14 @@ def spend_budget(job, lines, folder, voice, budget):
 
 
 def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clock=perf_counter,
-               deadline=None, folder=None, sidecar_path=None, initial_take_seconds=0):
-    """Fit screened takes, optionally using the resident voice runtime."""
+               deadline=None, folder=None, sidecar_path=None, initial_take_seconds=0, media_end=None,
+               adapted=None):
+    """Fit screened takes, optionally using the resident voice runtime.
+
+    `media_end` lets the last line run to the end of the video, as the voice stage allowed.
+    `adapted` (the adapted manifest) adds each line's old wording to the report and marks
+    a line whose wording cannot fit its slot without passing MAX_SQUEEZE unresolved.
+    """
     started = clock()
     job = Path(job).resolve()
     target = Path(out).resolve() if out is not None else job
@@ -305,7 +332,8 @@ def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clo
     try:
         positions = {turn["id"]: index for index, turn in enumerate(review["turns"])}
         originals = sorted(manifest["takes"], key=lambda take: positions[take["turnId"]])
-        lines = list(timed_lines(job, review, originals, stem, folder))
+        wordings = {line["turnId"]: line for line in adapted["lines"]} if adapted is not None else {}
+        lines = list(timed_lines(job, review, originals, stem, folder, media_end, wordings))
         budget_data = {}
         if voice is not None and out is None:
             from .retake import Budget
@@ -325,7 +353,10 @@ def fit_timing(job, review, manifest, *, out=None, voice=None, first_pass=0, clo
             folder.rmdir()
         elapsed = clock() - started
         sidecar = {key: manifest[key] for key in ("sourceId", "reviewRevision", "dialect")}
-        details = dict(sidecar, version=1, lines=[line.row() for line in lines],
+        rows = [line.row() for line in lines] + [failure_row(failure, wordings.get(failure["turnId"]))
+                                                 for failure in manifest.get("failures", [])]
+        rows.sort(key=lambda row: positions[row["turnId"]])
+        details = dict(sidecar, version=1, lines=rows,
                        extraSeconds=elapsed, extraTtsCalls=0, attempts=[])
         details.update(budget_data)
         write_json(sidecar_path or target / policy.SIDECAR_NAME, details)

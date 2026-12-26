@@ -10,13 +10,11 @@ import re
 
 from app.gender_labels import GENDERS
 
-from .local import QWEN35_MODEL, request_ollama
+from .local import FINISHED, QWEN35_MODEL, request_ollama
 
 CLUE_KINDS = ("address", "self")
 # Typographic apostrophes that transcripts and subtitles write in place of ' (ma’am, maʼam).
 APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "`": "'"})
-# Ollama's only done_reason for an answer that finished on its own; any other answer may be cut short.
-FINISHED = "stop"
 # Gendered words that say who is addressed or speaking even when written in lowercase.
 TITLE_WORDS = {
     "sir", "ma'am", "maam", "madam", "mister", "mr", "mrs", "miss", "ms", "lady", "ladies", "gentleman",

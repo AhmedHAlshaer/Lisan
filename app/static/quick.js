@@ -3,6 +3,7 @@ const {
   STEPS,
   decideScreenState,
   linePresentation,
+  groupedReasons,
   reviewNoteText,
   genderUnknownSummary,
   nextLastActiveStep,
@@ -461,12 +462,7 @@ function renderResultScript(script, speakers, needsReview = []) {
   scriptSpeakerCount.textContent = `${voiceCount} ${voiceCount === 1 ? "speaker" : "speakers"}`;
   scriptSpeakerCount.hidden = voiceCount === 0;
 
-  const flagged = new Map();
-  for (const { turnId, reason } of needsReview) {
-    const reasons = flagged.get(turnId) ?? [];
-    reasons.push(reason);
-    flagged.set(turnId, reasons);
-  }
+  const flagged = groupedReasons(needsReview);
   resultScript.replaceChildren(...script.map((line, index) => {
     const badge = speakerBadge(line, order);
     const item = document.createElement("li");
@@ -484,6 +480,7 @@ function renderResultScript(script, speakers, needsReview = []) {
     top.append(makeSpeaker(badge, "span"), timeSpan);
 
     button.append(top, makeEnglish(line.english), makeLineArabic(line));
+    if (line.oldWording) button.append(window.LC.makeOldWording(line.oldWording));
     if (flagged.has(line.turnId)) {
       const note = document.createElement("small");
       note.textContent = reviewNoteText(flagged.get(line.turnId));

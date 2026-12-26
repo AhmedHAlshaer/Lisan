@@ -12,7 +12,9 @@ directory and cannot escape it.
 The `lines` array has one row per reviewed turn in source order. Each row has
 `turnId`, `speakerId`, `start`, `end`, `overlap`, `text` (Arabic string or null
 if missing), and `issues` (short strings such as `missing`, `overlong` or
-`uncertain`). Copy identity and timing from the reviewed turn on every retry.
+`uncertain`). A row may also have `oldWording`, the longer Arabic it replaced
+when the translator was asked once for a wording that fits its time. Copy
+identity and timing from the reviewed turn on every retry.
 A confirmed line has nonempty text and no unresolved issues. Voice generation
 uses only confirmed lines.
 

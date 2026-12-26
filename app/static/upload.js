@@ -49,6 +49,13 @@ function formatSeconds(seconds) {
   return `${Math.round(seconds)} s`;
 }
 
+function makeOldWording(text) {
+  const note = document.createElement("small");
+  note.className = "old-wording";
+  note.append("Shortened to fit its time. It was: ", makeArabic(text));
+  return note;
+}
+
 function makeArabic(text, tag = "span") {
   const el = document.createElement(tag);
   el.className = "ar";
@@ -62,6 +69,7 @@ let activeDialectId = (LC_DIALECTS.find((item) => item.ready) || LC_DIALECTS[0])
 
 window.LC = {
   DIALECTS: LC_DIALECTS,
+  makeOldWording,
   findDialect,
   selectedDialect: () => findDialect(activeDialectId),
   formatClock,

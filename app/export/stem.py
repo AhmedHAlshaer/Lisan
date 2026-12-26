@@ -1,16 +1,25 @@
-"""Write a dialogue stem of the 16 kHz analysis WAV so voice references skip music and effects."""
+"""Write the dialogue stem that actor samples are copied from, so they skip music and effects.
+
+With --soundtrack the original media is separated at the separator's own 48 kHz, so the
+actor's voice above 8 kHz reaches the samples, and the soundtrack is saved for export to
+reuse instead of separating the same original again. Without it the 16 kHz analysis WAV
+is separated, the dub job's fallback when the original cannot be.
+"""
 
 import argparse
 import wave
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from ..audio.pcm16 import read_pcm16, write_pcm16
-from .separate import background
+from . import render
+from .media import compile_media_helper
+from .separate import VOCAL_SCALE, background
 
-SEPARATOR_RATE = 48_000
-VOCAL_SCALE = 1.021  # background() subtracts this multiple of its vocal estimate
+ANALYSIS_RATE = 16_000
+SEPARATOR_RATE = render.RATE
 
 
 def read_pcm16_mono(path):
@@ -22,22 +31,51 @@ def dialogue_stem(samples, model):
 
     stereo = np.repeat(resample_poly(samples, 3, 1)[:, None], 2, axis=1).astype(np.float32)
     vocals = (stereo - background(stereo, model)) / VOCAL_SCALE
-    mono = resample_poly(vocals.mean(axis=1), 1, 3)[:len(samples)]
-    return np.clip(mono, -1, 32767 / 32768)
+    return resample_poly(vocals.mean(axis=1), 1, 3)[:len(samples)]
 
 
-def write_pcm16_mono(path, samples):
-    write_pcm16(path, (samples * 32768).astype("<i2").tobytes())
+def read_original(source):
+    """Return (48 kHz stereo decode, the same on the playback timeline, where the decode starts on it)."""
+    with TemporaryDirectory(prefix="separate-") as folder:
+        work = Path(folder)
+        decoded, original, info = render.read_original(compile_media_helper(work / "media"), source, work)
+    return decoded, original, render.timeline_start(decoded, info)
+
+
+def analysis_timeline(samples, start, frames):
+    """Move playback-timeline `samples` onto the decode's timeline, the one analysis.wav and the review use."""
+    part = samples[start:start + frames]
+    return np.pad(part, (0, frames - len(part)))
+
+
+def separate_original(source, stem_path, soundtrack_path, model):
+    """Separate the original once at 48 kHz into the dialogue stem and the soundtrack export mixes over."""
+    from scipy.io.wavfile import write
+
+    decoded, original, start = read_original(source)
+    soundtrack = background(original, model)
+    write(soundtrack_path, SEPARATOR_RATE, soundtrack.astype(np.float32))
+    vocals = ((original - soundtrack) / VOCAL_SCALE).mean(axis=1)
+    write_pcm16_mono(stem_path, analysis_timeline(vocals, start, len(decoded)), SEPARATOR_RATE)
+
+
+def write_pcm16_mono(path, samples, rate=ANALYSIS_RATE):
+    write_pcm16(path, (np.clip(samples, -1, 32767 / 32768) * 32768).astype("<i2").tobytes(), rate=rate)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
+    parser.add_argument("source", type=Path, help="the 16 kHz analysis WAV, or the original media with --soundtrack")
     parser.add_argument("output", type=Path)
     parser.add_argument("--separator-model", type=Path, required=True)
+    parser.add_argument("--soundtrack", type=Path,
+                        help="separate the original media at 48 kHz and save its soundtrack here for export")
     args = parser.parse_args()
     try:
-        write_pcm16_mono(args.output, dialogue_stem(read_pcm16_mono(args.source), args.separator_model))
+        if args.soundtrack:
+            separate_original(args.source, args.output, args.soundtrack, args.separator_model)
+        else:
+            write_pcm16_mono(args.output, dialogue_stem(read_pcm16_mono(args.source), args.separator_model))
     except (OSError, ValueError, wave.Error, EOFError) as error:
         parser.exit(1, f"{error}\n")
 

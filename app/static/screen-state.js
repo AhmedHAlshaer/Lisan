@@ -127,6 +127,20 @@
     return `Check this line: ${reasons.join("; ")}`;
   }
 
+  // needsReview rows ({ turnId, reason }) as a Map of turnId to its reasons, in arrival order.
+  function groupedReasons(needsReview = []) {
+    const grouped = new Map();
+    for (const { turnId, reason } of needsReview) grouped.set(turnId, [...(grouped.get(turnId) ?? []), reason]);
+    return grouped;
+  }
+
+  // One sentence per line that needs review, located by its start time in `script`.
+  function reviewSummary(needsReview, script = []) {
+    const starts = new Map(script.map((line) => [line.turnId, line.start]));
+    return [...groupedReasons(needsReview)].map(([turnId, reasons]) =>
+      `Check this line at ${Number(starts.get(turnId)).toFixed(2)} s: ${reasons.join("; ")}.`).join(" ");
+  }
+
   function genderUnknownSummary(run) {
     const count = run?.genderUnknownCount;
     return Number.isInteger(count) ? `${count} ${count === 1 ? "speaker" : "speakers"} with unknown gender` : "";
@@ -142,6 +156,8 @@
     decideScreenState,
     linePresentation,
     reviewNoteText,
+    groupedReasons,
+    reviewSummary,
     genderUnknownSummary,
   });
 

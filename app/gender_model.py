@@ -13,9 +13,10 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from app.audio.pcm16 import RATE, SAMPLE_BYTES, read_pcm16, write_pcm16
+from app.audio.pcm16 import RATE, SAMPLE_BYTES, read_pcm16_at_rates, write_pcm16
 from app.dialect.local import request_ollama
 from app.export.media import compile_media_helper
+from app.export.render import RATE as FULL_BAND_RATE
 from app.gender_labels import GENDERS
 
 GENDER_MODEL = "gemma4:12b-it-qat"
@@ -60,11 +61,23 @@ def heard(turn):
 
 
 def read_pcm(path):
-    """The whole dialogue stem's samples; raise ValueError when it is not complete 16 kHz mono PCM16."""
+    """Read a complete dialogue stem and return its PCM16 samples at the model's 16 kHz rate."""
     try:
-        return read_pcm16(path)
+        samples, rate = read_pcm16_at_rates(path, (RATE, FULL_BAND_RATE))
     except ValueError as error:
         raise ValueError(f"The gender model cannot hear the dialogue stem: {error}") from error
+    if rate == RATE:
+        return samples
+
+    try:
+        import numpy as np
+        from scipy.signal import resample_poly
+    except ImportError as error:
+        raise ValueError("Install NumPy and SciPy in the server runtime to resample 48 kHz dialogue.") from error
+
+    full_band = np.frombuffer(samples, dtype="<i2").astype(np.float32)
+    resampled = resample_poly(full_band, 1, FULL_BAND_RATE // RATE)
+    return np.clip(np.rint(resampled), -32768, 32767).astype("<i2").tobytes()
 
 
 def line_clip(pcm, turn):

@@ -410,7 +410,7 @@ class SortformerDraftTests(unittest.TestCase):
                     for frame in range(runtime_frames(duration))
                     for value in ([0.6, 0, 0, 0] if start <= frame * FRAME_SECONDS < end else [0] * 4)
                 ]
-                speakers, spans, overlaps, recover = load_timeline({
+                speakers, spans, overlaps, speaker_scores = load_timeline({
                     "segments": segments, "frameScores": scores,
                 }, duration)
                 words = [word(text, start, end) for text, start, end in (
@@ -419,7 +419,7 @@ class SortformerDraftTests(unittest.TestCase):
                     ("lone", 45.1, 45.5), ("hunter.", 45.5, 45.95),
                 )]
 
-                draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=recover)
+                draft = make_draft(words, speakers, spans, overlaps, duration, recover_speaker=speaker_scores.recover)
                 expected_draft = [("Sintel.", False), ("A", recover_fragment),
                                   ("dangerous quest for a lone hunter.", not recover_fragment)]
                 self.assertEqual([(t["text"], t["speakerSuggested"]) for t in draft["turns"]],
@@ -443,14 +443,14 @@ class SortformerDraftTests(unittest.TestCase):
         scores[30:32] = [[0.30, 0.09, 0, 0]] * 2
         scores[36:38] = [[0.30, 0.25, 0, 0]] * 2
         scores[41:43] = [[0.60, 0.01, 0, 0]] * 2
-        speakers, spans, overlaps, recover = load_timeline({
+        speakers, spans, overlaps, speaker_scores = load_timeline({
             "segments": [{"start": 0, "end": 2.1, "speaker": 0},
                          {"start": 3.2, "end": 4, "speaker": 1}],
             "frameScores": [value for frame in scores for value in frame],
         }, 4)
         words = [word("Sure.", 2.4, 2.55), word("What?", 2.88, 3.04), word("Now.", 3.28, 3.44)]
 
-        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=recover)
+        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=speaker_scores.recover)
 
         self.assertEqual([(t["speakerId"], t["speakerSuggested"]) for t in draft["turns"]],
                          [("speaker-1", True), (None, False), ("speaker-2", False)])
@@ -458,13 +458,13 @@ class SortformerDraftTests(unittest.TestCase):
     def test_uncovered_word_does_not_inherit_neighbour_without_frame_evidence(self):
         from app.sortformer import load_timeline
 
-        speakers, spans, overlaps, recover = load_timeline({
+        speakers, spans, overlaps, speaker_scores = load_timeline({
             "segments": [{"start": 0, "end": 0.8, "speaker": 0}],
             "frameScores": [0.01] * (4 * runtime_frames(4)),
         }, 4)
         words = [word("I", 0.65, 0.8), word("agree", 0.81, 1.0)]
 
-        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=recover)
+        draft = make_draft(words, speakers, spans, overlaps, 4, recover_speaker=speaker_scores.recover)
 
         self.assertEqual([(t["speakerId"], t["text"]) for t in draft["turns"]],
                          [("speaker-1", "I"), (None, "agree")])

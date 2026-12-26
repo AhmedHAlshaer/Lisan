@@ -17,6 +17,7 @@ from app.dub_jobs import DubJob, DubJobs, LocalStages
 from app.review import save_review
 from app.voice import __main__ as voice_cli
 from test_designed_voices import FakeProvider, write_wav
+from test_dialect import without_shortening
 
 
 GENDERS = {"a": "male", "b": "female"}
@@ -120,6 +121,7 @@ class GenderContextTest(unittest.TestCase):
 
 class GenderPipelineTest(unittest.TestCase):
     def setUp(self):
+        without_shortening(self)
         workspace = tempfile.TemporaryDirectory()
         self.addCleanup(workspace.cleanup)
         self.root = Path(workspace.name)
