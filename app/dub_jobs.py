@@ -26,6 +26,7 @@ from app.dialect.names import (ask_model_for_names, cache_name, choose_names, ed
 from app.dialect.manifest import DIALECTS, OLD_WORDING, source_identity, validate_manifest, write_manifest
 from app.export.manifest import FINISHED_END_TOLERANCE
 from app.export.render import RATE as FULL_BAND_RATE  # the separator's rate: keeps the voice above 8 kHz
+from app.gender_model import GENDER_MODEL, decide_genders
 from app.pacing import read_media_end
 from app.review import read_json, save_review
 from app.timing.policy import SIDECAR_NAME
@@ -35,7 +36,8 @@ from tools.take_selection import SOFT_SCREENING_ISSUES
 
 
 DIALOGUE_STEM_NAME = "dialogue.wav"
-GENDER_CACHE_VERSION = 6  # Clue words ignore typographic apostrophes and punctuation; cut-short answers are refused.
+ORIGINAL_NAME = "original.mp4"
+GENDER_CACHE_VERSION = 7  # The local multimodal model hears and sees each line in place of the voice classifier.
 GENDER_UNKNOWN = "gender unknown, Arabic may use masculine forms"
 VOICE_STAGE_TIMEOUT = 3600
 MIN_VOICE_SECONDS = 0.3
@@ -73,9 +75,6 @@ class DubBusy(DubError):
         super().__init__("Another dub is processing. Try again when it finishes.", HTTPStatus.CONFLICT)
 
 
-ORIGINAL_NAME = "original.mp4"
-
-
 def stem_rate(path):
     """The dialogue stem's sample rate, or None when there is no readable stem and the mix is used."""
     try:
@@ -110,8 +109,8 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
-    # Speaker genders kept for this server session only: a classification the disk cache could
-    # not hold, or the empty result of a classifier that could not run (a restart tries again).
+    # Speaker genders kept for this server session only: a decision the disk cache could not hold,
+    # or one made without the gender model or the clue model (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
     # Uploads whose original could not be separated at full band this session; a restart tries again.
     unseparated: set = field(default_factory=set, init=False, repr=False, compare=False)
@@ -155,13 +154,26 @@ class LocalStages:
             return None
 
     def voice_genders(self, wav, review):
-        """Return the voice's decisions, or None when the classifier could not run."""
+        """Return (decisions, final): the model's are final; the classifier's fallback or None is not."""
+        audio = self.dialogue_stem(wav)
         try:
-            return self.classify_genders(wav, review)
+            return self.listen_and_look(wav, audio, review), True
+        except (OSError, ValueError) as error:
+            logging.warning("%s could not decide speaker genders; using the voice classifier until the server "
+                            "restarts: %s", GENDER_MODEL, error)
+        try:
+            return self.classify_genders(wav, review, audio), False
         except (OSError, ValueError) as error:
             logging.warning("Speaker genders could not be found from the voice; deciding without it "
                             "until the server restarts: %s", error)
-            return None
+            return None, False
+
+    @staticmethod
+    def listen_and_look(wav, audio, review):
+        """The model's decisions from the separated dialogue and the original video's frames, never the mix."""
+        if audio == wav:
+            raise ValueError("The gender model hears only separated dialogue, and separation is unavailable.")
+        return decide_genders(audio, wav.with_name(ORIGINAL_NAME), review["turns"])
 
     def find_genders(self, wav, review):
         """Decide once per transcript: clues in the words override the voice's decisions."""
@@ -170,13 +182,13 @@ class LocalStages:
         genders = self.saved_genders(path, review)
         if genders is not None:  # an empty result is a decision, not a cache miss
             return genders
-        voice, text = self.voice_genders(wav, review), text_genders(review["turns"])
+        (voice, final), text = self.voice_genders(wav, review), text_genders(review["turns"])
         genders = (voice or {}) | (text or {})
         unknown = {turn["speakerId"] for turn in review["turns"]} - genders.keys()
         if unknown:
             logging.warning("No clear gender evidence for %d reviewed speaker(s); omitting their genders.",
                             len(unknown))
-        if voice is None or text is None:
+        if not final or text is None:
             # Not a full decision: never save it, so a restart with working models decides again.
             self.unsaved_genders[path] = genders
             return genders
@@ -196,9 +208,8 @@ class LocalStages:
                 first_turns.setdefault(turn["speakerId"], turn["id"])
         return [{"turnId": turn_id, "reason": GENDER_UNKNOWN} for turn_id in first_turns.values()]
 
-    def classify_genders(self, wav, review):
+    def classify_genders(self, wav, review, audio):
         """Vote each speaker's gender in the voice runtime, from the audio the voice stage clones."""
-        audio = self.dialogue_stem(wav)
         with TemporaryDirectory(prefix="speaker-genders-") as work:
             transcript = Path(work) / "review.json"
             save_review(transcript, review)

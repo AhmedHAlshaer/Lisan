@@ -231,7 +231,16 @@ least two clips.
 ## Designed voices
 
 With `--voices designed` (the default) every speaker is voiced from a clean designed
-voice instead of a copy of the actor. A gender classifier
+voice instead of a copy of the actor. In the dub server, each speaker's gender comes
+from `gemma4:12b-it-qat` in Ollama (`app/gender_model.py`): every non-overlapped line
+of at least 0.6 s gives a voice vote (its 16 kHz mono audio: man, woman, child or
+unclear) and a frame vote (the video frame at its middle: male, female or unclear);
+a speaker is decided when there are at least two male or female votes and the winner
+has at least 60% of them. Only a one-word answer votes; a longer or hedged reply
+abstains. Clues in the words still override it. When that model is missing or fails,
+stops an answer at its token limit, or has no complete separated dialogue stem
+covering every line, the classifier below decides for that run only and its decision
+is not saved. A gender classifier
 (`prithivMLmods/Common-Voice-Gender-Detection`, in the model cache) votes over each
 speaker's non-overlapping turns of at least 0.5 s, weighted by length; a
 decisive vote needs at least 65% agreement. On separated dialogue only,

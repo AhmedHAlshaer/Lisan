@@ -13,7 +13,9 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from ..audio.pcm16 import read_pcm16, write_pcm16
 from . import render
+from .media import compile_media_helper
 from .separate import VOCAL_SCALE, background
 
 ANALYSIS_RATE = 16_000
@@ -21,11 +23,7 @@ SEPARATOR_RATE = render.RATE
 
 
 def read_pcm16_mono(path):
-    with wave.open(str(path), "rb") as stream:
-        if (stream.getnchannels(), stream.getsampwidth(), stream.getframerate()) != (1, 2, ANALYSIS_RATE):
-            raise ValueError("The analysis audio must be 16 kHz mono PCM16.")
-        raw = stream.readframes(stream.getnframes())
-    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+    return np.frombuffer(read_pcm16(path), dtype="<i2").astype(np.float32) / 32768
 
 
 def dialogue_stem(samples, model):
@@ -40,7 +38,7 @@ def read_original(source):
     """Return (48 kHz stereo decode, the same on the playback timeline, where the decode starts on it)."""
     with TemporaryDirectory(prefix="separate-") as folder:
         work = Path(folder)
-        decoded, original, info = render.read_original(render.compile_helper(work), source, work)
+        decoded, original, info = render.read_original(compile_media_helper(work / "media"), source, work)
     return decoded, original, render.timeline_start(decoded, info)
 
 
@@ -62,9 +60,7 @@ def separate_original(source, stem_path, soundtrack_path, model):
 
 
 def write_pcm16_mono(path, samples, rate=ANALYSIS_RATE):
-    with wave.open(str(path), "wb") as stream:
-        stream.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        stream.writeframes((np.clip(samples, -1, 32767 / 32768) * 32768).astype("<i2").tobytes())
+    write_pcm16(path, (np.clip(samples, -1, 32767 / 32768) * 32768).astype("<i2").tobytes(), rate=rate)
 
 
 def main():

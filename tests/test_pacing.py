@@ -179,6 +179,7 @@ class LastLineTests(unittest.TestCase):
             with patch.dict("sys.modules", {"scipy.io.wavfile": type("W", (), {"write": None}),
                                             "app.export.separate": type("S", (), {"background": lambda o, _: o})}), \
                     patch.multiple(render, _run=lambda *a: None, _inspect=lambda *a: info, _decode=decode,
+                                   compile_media_helper=lambda output: output,
                                    dialogue_level=lambda *a: 0.1, match_speaker_levels=lambda d, a: d,
                                    mix_audio=mix), self.assertRaises(Stop):
                 render.export_dub(source, review, manifest, "egyptian", job, separator_model=job / "model.onnx")

@@ -14,6 +14,7 @@ from ..audio.activity import active_frames, frame_power
 from ..dialect.manifest import source_identity
 from ..pacing import slot_ends
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
+from .media import compile_media_helper
 
 RATE = 48_000
 PEAK_LIMIT = 0.995
@@ -269,14 +270,6 @@ def _source_audio(samples, info):
     return timeline
 
 
-def compile_helper(work):
-    """Build the native media helper in `work`; it inspects and muxes MP4s."""
-    helper = work / "media"
-    _run(["/usr/bin/swiftc", "-parse-as-library", Path(__file__).with_name("media.swift"), "-o", helper],
-         "The export helper could not compile. Check the installed Swift tools.")
-    return helper
-
-
 def read_original(helper, source, work):
     """Return (48 kHz stereo decode, the same on the playback timeline, media info) of the original."""
     source_error = "The original MP4 is unreadable or has no playable audio and video."
@@ -349,7 +342,7 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
 
     with TemporaryDirectory(prefix=".export-", dir=job_dir) as workspace:
         work = Path(workspace)
-        helper = compile_helper(work)
+        helper = compile_media_helper(work / "media")
         _, original, info = read_original(helper, source, work)
         # A take may run into silence, never into the next reviewed line, voiced or not; the last to the clip end.
         takes, slots = end_cues_with_clip(takes, slot_ends(turns, info["duration"]), info["duration"],
