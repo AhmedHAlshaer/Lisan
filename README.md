@@ -40,3 +40,10 @@ Moved turns show “Moved from …” and can be undone back to their original s
 Edit details. If CAM++, its weights or the Seed-VC checkout are missing, analysis logs
 “Speaker check skipped: …” with the path it looked in, and continues. Existing drafts
 and reviews are not rechecked.
+
+For optional tone matching, install `speechbrain==1.1.2` in the export Python
+environment and make the pinned SpeechBrain ECAPA snapshot available in
+`--model-cache`. After separating the source for export, the voice runtime
+listens to that same dialogue estimate. The export matches a line only when
+both the recognizer and the speaker model confirm it. If either model is
+unavailable, the export still finishes and records why tone matching was skipped.

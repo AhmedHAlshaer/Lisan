@@ -543,7 +543,8 @@ def main():
                              args.review_dir.absolute() / "names",
                              tuple(option for option, chosen in (("--clean-references", args.clean_references),
                                                                  ("--convert-to-actor", args.convert_to_actor))
-                                   if chosen) + (("--voices", args.voices) if args.voices else ()))
+                                   if chosen) + (("--voices", args.voices) if args.voices else ()),
+                             speaker_model_cache=args.model_cache.absolute())
     if (note := gender_readiness()) is not None:
         logging.warning(note)
 

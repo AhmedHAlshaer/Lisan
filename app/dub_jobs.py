@@ -109,6 +109,8 @@ class LocalStages:
     names_dir: Path | None = None
     # Extra voice CLI settings for every dub, for example ("--clean-references",).
     voice_options: tuple = ()
+    # The analysis model cache, whose ECAPA speaker model confirms each line before export tone-matches it.
+    speaker_model_cache: Path | None = None
     # Speaker genders kept for this server session only: a decision the disk cache could not hold,
     # or one made without the gender model or the clue model (a restart tries again).
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
@@ -450,9 +452,12 @@ class LocalStages:
             raise ValueError("Set --separator-model to the installed voice-separation ONNX model and try again.")
         soundtrack = soundtrack_path(original.parent, self.separator_model)
         reuse = ("--soundtrack", soundtrack) if soundtrack.is_file() else ()
+        speaker_model = ("--speaker-model-cache", self.speaker_model_cache) if self.speaker_model_cache else ()
+        voices = self.installed_voices() if speaker_model else []
+        speech = ("--speech-python", voices[0][0]) if voices else ()
         output = self.run(self.export_python, "export", original, job / "review.json",
                           job / "voice.json", dialect, job, "--separator-model",
-                          self.separator_model, *reuse, timeout=900)
+                          self.separator_model, *reuse, *speaker_model, *speech, timeout=900)
         return validate_export(json.loads(output), review, dialect, job)
 
     @staticmethod

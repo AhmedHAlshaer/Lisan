@@ -130,6 +130,13 @@ and writer can also be imported directly. The result describes automated
 screening. Listen to the source and each accepted take to check speaker
 resemblance, emotion, continuity, dialect pronunciation and any ASR errors.
 
+## Speech evidence for tone match
+
+Export runs `app.voice.heard` with the local voice runtime over the dialogue
+estimate produced by the export's separation. The recognizer counts how many
+reviewed English words it hears under each cue. A line without sufficient
+evidence keeps its own tone. See `app/export/README.md`.
+
 ## Voice model fallback
 
 The dub server runs the provider chosen with `--voice-provider` (default `omnivoice`) first. Lines that

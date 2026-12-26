@@ -38,6 +38,11 @@ integer) and `reason` (an actionable string). Reruns keep turn identity.
 The export job takes the exact original MP4, the approved reviewed timeline,
 and the accepted takes. It rejects mismatched manifests and missing required
 takes before writing the final file. Its success manifest also has `videoPath`
-(the playable dubbed MP4) and `duration`. On failure, the browser receives an
+(the playable dubbed MP4) and `duration`. Next to the MP4 it writes `export-report.json`,
+which lists the lines whose tone was matched to the original actor and the
+lines skipped, with a reason for each. A tone is matched only when speech
+recognition heard the line's English words in the dialogue estimate from that export's separation and a speaker model
+confirms the English line is that actor's voice. Neither file ever overwrites an input,
+and a failure to save either leaves the previous dub and report in place. On failure, the browser receives an
 actionable error and the reviewed transcript remains available. The browser
 serves the finished file for preview and download.

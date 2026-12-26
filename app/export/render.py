@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import struct
+import shutil
 import subprocess
 import warnings
 from math import ceil, gcd
@@ -11,10 +12,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..audio.activity import active_frames, frame_power
+from ..audio.pcm16 import write_pcm16
 from ..dialect.manifest import source_identity
 from ..pacing import slot_ends
 from .manifest import CUE_END_TOLERANCE, DURATION_TOLERANCE, job_file, validate_takes
+from .actor import ENCODER_RATE, actor_scores, load_encoder, missing_evidence, resample, unconfirmed_reason
 from .media import compile_media_helper
+from .speech import FRAME_SECONDS, SPEECH_RANGE_DB
+from .tone import match_tone
 
 RATE = 48_000
 PEAK_LIMIT = 0.995
@@ -26,12 +31,10 @@ AAC_RETRY_PEAK_TARGET = 0.97
 # Boosting also raises noise, so boosts are limited more tightly than cuts.
 MAX_LEVEL_BOOST = 10 ** (12 / 20)
 MAX_LEVEL_CUT = 10 ** (30 / 20)
-LEVEL_FRAME_SECONDS = 0.02
 LOUDNESS_TOLERANCE_DB = 0.5
-# Frames this far below a signal's loudest frame are pauses, not speech, when measuring level.
-ACTIVE_RANGE_DB = 30
 BED_FADE_SECONDS = 0.015
 OUTPUT_NAME = "dubbed.mp4"
+REPORT_NAME = "export-report.json"
 
 
 def _run(command, message, *, timeout=90):
@@ -117,20 +120,25 @@ def _check_peak(samples, message):
 
 
 def speech_level(samples):
-    """RMS over the frames that carry speech (within ACTIVE_RANGE_DB of the loudest), or 0."""
+    """RMS over the frames that carry speech (within SPEECH_RANGE_DB of the loudest), or 0."""
     import numpy as np
 
-    power = frame_power(samples, RATE, LEVEL_FRAME_SECONDS, whole_frames_only=True)
-    active = active_frames(power, ACTIVE_RANGE_DB)
+    power = frame_power(samples, RATE, FRAME_SECONDS, whole_frames_only=True)
+    active = active_frames(power, SPEECH_RANGE_DB)
     return float(np.sqrt(power[active].mean())) if active.any() else 0.0
 
 
+def original_speech(original, background, start, end):
+    """The original speech estimate (original minus soundtrack) between `start` and `end` seconds."""
+    window = slice(round(start * RATE), round(end * RATE))
+    return original[window] - background[window]
+
+
 def dialogue_level(original, background, windows):
-    """The original speech's level inside the reviewed line windows (original minus soundtrack)."""
+    """The original speech's level inside the reviewed line windows."""
     import numpy as np
 
-    parts = [original[round(start * RATE):round(end * RATE)] - background[round(start * RATE):round(end * RATE)]
-             for start, end in windows]
+    parts = [original_speech(original, background, start, end) for start, end in windows]
     parts = [part for part in parts if len(part)]
     return speech_level(np.concatenate(parts)) if parts else 0.0
 
@@ -180,6 +188,30 @@ def speaker_medians(takes, levels):
 
 def match_speaker_levels(takes, target=0):
     return level_takes(takes, target, match_speakers=True)
+
+
+def tone_match_takes(takes, original, background, turns, encode, heard):
+    """Shape each take toward the original line under its cue; return the takes and the report of it.
+
+    `heard` holds, by turn ID, what speech recognition heard of each line in the dialogue stem, and
+    `encode` is the speaker model; both must confirm the actor speaking (see actor.py).
+    """
+    def line_of(turn):
+        return original_speech(original, background, turn["start"], turn["end"])
+
+    scores = actor_scores(turns, line_of, encode, RATE, heard)
+    shaped, report = [], {"matched": [], "skipped": []}
+    for cue, samples in takes:
+        turn_id = cue["turnId"]
+        unconfirmed = (missing_evidence(heard.get(turn_id), scores.get(turn_id))
+                       if encode is not None else unconfirmed_reason(None))
+        samples, reason = match_tone(samples, line_of(cue), RATE, unconfirmed)
+        shaped.append((cue, samples))
+        if reason:
+            report["skipped"].append({"turnId": turn_id, "start": cue["start"], "reason": reason})
+        else:
+            report["matched"].append(turn_id)
+    return shaped, report
 
 
 def _crossfade(mixed, source, begin, end, fade):
@@ -307,23 +339,78 @@ def soundtrack(original, model, saved=None):
         raise ValueError("Local voice separation failed. Check the ONNX model and installed export runtime.") from error
 
 
-def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, saved_soundtrack=None):
-    """Return the v1 manifest after verifying and atomically publishing dubbed.mp4.
+def _check_outputs(outputs, inputs):
+    """Refuse outputs that would overwrite an input, or that a folder or a link already occupies.
 
-    Use an isolated job directory per export. The source and review are read-only.
-    `saved_soundtrack` is the dub job's separation of this original with this model, reused
-    instead of separating again when it fits. Caller-facing failures are ValueErrors and
-    leave any prior export intact.
+    Publishing replaces a link with a regular file, and a rollback could only put back a copy.
+    """
+    if {path.resolve() for path in outputs} & {Path(path).resolve() for path in inputs}:
+        raise ValueError("Use a separate output job directory for the dubbed MP4.")
+    for path in outputs:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Remove the folder or link named {path.name} from the job directory; "
+                             "the export writes a file there.")
+
+
+def _save_failed():
+    return ValueError("The export could not be saved in the job directory. Check free space and permissions.")
+
+
+def _publish(report, report_target, candidate, target):
+    """Replace the report, then the MP4, each atomically; if the MP4 fails, put the previous report back.
+
+    The MP4 goes last, so a report that cannot be saved never costs the previous dub, and
+    leaves the previous report untouched.
+    """
+    previous = report.with_name(f"previous-{report_target.name}")
+    if report_target.is_file():
+        shutil.copy2(report_target, previous)
+    try:
+        report.replace(report_target)
+    except OSError as error:
+        raise _save_failed() from error
+    try:
+        candidate.replace(target)
+    except OSError as error:
+        if previous.exists():
+            previous.replace(report_target)
+        else:
+            report_target.unlink(missing_ok=True)
+        raise _save_failed() from error
+
+
+def hear_export_dialogue(work, original, bed, recognize):
+    import numpy as np
+
+    wav = work / "export-dialogue.wav"
+    dialogue = resample(original - bed, RATE)
+    pcm = np.clip(np.rint(dialogue * 32768), -32768, 32767).astype("<i2")
+    try:
+        write_pcm16(wav, pcm.tobytes(), rate=ENCODER_RATE)
+        return recognize(wav)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        logging.warning("Could not recognize export dialogue; skipping tone matching: %s", error)
+        return {}
+
+
+def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_model, inputs=(),
+               speaker_model_cache=None, recognize=None, saved_soundtrack=None):
+    """Return the v1 manifest after verifying and atomically publishing dubbed.mp4 and its report.
+
+    Use an isolated job directory per export. The source and review are read-only; `inputs`
+    names any other files the caller read (such as manifests), which the export never overwrites.
+    `speaker_model_cache` holds the cached ECAPA snapshot, and `recognize` hears each line
+    from this export's dialogue estimate. Tone matching requires both.
+    Caller-facing failures are ValueErrors and leave any prior export intact.
     """
     job_dir = Path(job_dir).resolve()
     source = Path(source).resolve()
     takes = validate_takes(takes_manifest, review, dialect, job_dir)
     turns = review["turns"]
-    target = job_dir / OUTPUT_NAME
-    output_path = target.resolve()
+    target, report_target = job_dir / OUTPUT_NAME, job_dir / REPORT_NAME
     audio_paths = [job_file(job_dir, cue["audioPath"]) for cue in takes]
-    if output_path == source or any(output_path == path.resolve() for path in audio_paths):
-        raise ValueError("Use a separate output job directory for the dubbed MP4.")
+    _check_outputs((target, report_target), (source, separator_model, *audio_paths, *inputs,
+                                             *((saved_soundtrack,) if saved_soundtrack else ())))
     try:
         with source.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -363,7 +450,14 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
         voiced = {cue["turnId"] for cue, _ in dialogue}
         kept = [(turn["start"], turn["end"]) for turn in turns if turn["id"] not in voiced]
         anchor = dialogue_level(original, bed, [(turn["start"], turn["end"]) for turn in turns])
+        # Tone first: the EQ changes a take's level, and anchoring then sets it to the dialogue's.
+        encoder = load_encoder(speaker_model_cache)
+        heard = hear_export_dialogue(work, original, bed, recognize) if encoder is not None and recognize else {}
+        dialogue, tone_report = tone_match_takes(dialogue, original, bed, turns, encoder, heard)
         mixed = mix_audio(original, bed, match_speaker_levels(dialogue, anchor), kept)
+        report = work / REPORT_NAME
+        report.write_text(json.dumps({**source_identity(review, dialect), "toneMatch": tone_report}, indent=2),
+                          encoding="utf-8")
 
         import numpy as np
 
@@ -399,5 +493,5 @@ def export_dub(source, review, takes_manifest, dialect, job_dir, *, separator_mo
                 gain = AAC_RETRY_PEAK_TARGET / error.peak
             else:
                 break
-        candidate.replace(target)
+        _publish(report, report_target, candidate, target)
     return {**source_identity(review, dialect), "videoPath": OUTPUT_NAME, "duration": result["duration"]}
