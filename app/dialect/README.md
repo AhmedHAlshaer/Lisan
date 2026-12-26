@@ -99,6 +99,28 @@ human look, not another model, and stays on the line for confirmation. A model t
 cannot run or crashes is skipped. Translation provenance per line is not recorded
 yet; the server log names each model that retried lines.
 
+After the chain, a line that cannot be said in its slot without speaking faster than
+`MAX_SQUEEZE` (`app/pacing.py`; the slot runs into the gap before the next line, and
+the last line's to the end of the video as probed at upload) goes back once to the
+model that wrote it, with the same scene and gender fields. A line whose English
+hesitates must also leave room for the pauses it is voiced with (see the voice
+README), so it is checked, and its limit counted, phrase by phrase after the pauses.
+`maxArabicLetters` gives the letters that fit that slot at `MAX_SQUEEZE`. It is never
+more than the `characterBudget` and always fewer than the wording already has, because
+a limit the line already met would ask for no change. The answer replaces the line
+only when it is usable, within `maxArabicLetters` and at least `MIN_SHORTER_LETTERS`,
+keeps any pause it is voiced with, and the local Qwen 3.5 4B model
+(`app/dialect/completeness.py`, temperature 0, a `{complete: bool}` schema) answers that
+it is a complete, natural phrase with no cut-off word that keeps the English line's
+meaning. The model only judges: code asks it only about a wording that already passed
+the letter and pause checks, and accepts nothing but a finished `true`. So "مش دلوقتي"
+for "Not now." and "اسمع" for "Listen." are kept, while "عايزة تما" (a cut "تمانية") is
+refused. If the model cannot answer, stops early or answers anything else, the line
+keeps its first wording. The replaced wording stays on
+the line as `oldWording`, which the review screen and script rows show. A line still
+too long is voiced at up to `MAX_SQUEEZE_LAST_RESORT`, or keeps its original audio,
+and is reported unresolved in `timing.json`.
+
 ## Character names
 
 Before translating, a local model (Qwen 3.5 4B) lists the people named in the English

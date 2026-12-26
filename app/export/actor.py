@@ -6,13 +6,13 @@ when the same effect is left under two of the actor's lines: it embeds identical
 So two independent checks must agree. First, the voice stage's speech recognizer must have
 heard the line's English words in the dialogue stem under its cue (app/voice/heard.py); an
 effect yields none of them. Second, among the lines that pass, each line's separated English
-audio is embedded with the analysis's ECAPA speaker model and compared, as the analysis's
-speaker check does, with its speaker's reference: the centroid of their other heard lines.
+audio is embedded with a local ECAPA speaker model and compared, with its speaker's reference: the centroid of their other heard lines.
 """
 
 import logging
+from pathlib import Path
 
-from ..speaker_check import (MIN_TURN_SECONDS, eligible, load_encoder as load_ecapa, reference, speaker_anchors,
+from ..speaker_check import (MIN_TURN_SECONDS, eligible, reference, speaker_anchors,
                              unit_vectors)
 
 # ECAPA was trained on 16 kHz speech.
@@ -25,6 +25,39 @@ MIN_HEARD_SHARE = 0.5
 MIN_HEARD_WORDS = 2
 
 LOG = logging.getLogger(__name__)
+
+
+MODEL_ID = "speechbrain/spkrec-ecapa-voxceleb"
+MODEL_REVISION = "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
+MODEL_FILES = ("hyperparams.yaml", "embedding_model.ckpt", "mean_var_norm_emb.ckpt",
+               "classifier.ckpt", "label_encoder.txt")
+
+
+def load_ecapa(cache):
+    """Use only the pinned snapshot already downloaded into the local model cache."""
+    from huggingface_hub import snapshot_download
+
+    model = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION, cache_dir=cache,
+                                   allow_patterns=MODEL_FILES, local_files_only=True))
+    for filename in MODEL_FILES:
+        if not (model / filename).is_file():
+            raise FileNotFoundError(f"ECAPA snapshot is missing {filename}")
+    from speechbrain.inference.speaker import EncoderClassifier
+    from speechbrain.utils.fetching import FetchConfig, LocalStrategy
+    import torch
+
+    encoder = EncoderClassifier.from_hparams(
+        source=str(model), savedir=None, local_strategy=LocalStrategy.NO_LINK,
+        overrides={"pretrained_path": str(model)},
+        fetch_config=FetchConfig(allow_network=False),
+        run_opts={"device": "cpu"},
+    )
+
+    def encode(samples):
+        with torch.inference_mode():
+            return encoder.encode_batch(torch.from_numpy(samples)).flatten().numpy()
+
+    return encode
 
 
 def load_encoder(cache):

@@ -19,8 +19,6 @@ from .generate import TakeError
 from .local import CACHE, load_transcriber
 from .manifest import read_json
 
-# Saved next to voice.json in the dub job; export reads it with --heard.
-HEARD_NAME = "heard.json"
 # The fields of each line's evidence: its English words, and how many of them the recognizer heard.
 COUNTS = ("words", "heard")
 
@@ -88,13 +86,6 @@ def heard_lines(document, review):
             or not all(turn in turns and valid_counts(row) for turn, row in document["lines"].items())):
         raise ValueError("The speech evidence does not match this review revision. Rerun voice generation.")
     return document["lines"]
-
-
-def read_heard(path, review):
-    try:
-        return heard_lines(read_json(path), review)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError("The speech evidence could not be read. Rerun voice generation.") from error
 
 
 def main():

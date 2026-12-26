@@ -5,10 +5,12 @@ const {
   effectiveStep,
   failedStepIndex,
   genderUnknownSummary,
+  groupedReasons,
   linePresentation,
   nextLastActiveStep,
   pollErrorMessage,
   reviewNoteText,
+  reviewSummary,
   stepStates,
 } = require("../app/static/screen-state.js");
 
@@ -396,6 +398,29 @@ runTest("result summary reports the active run's unknown-gender line count", () 
   assert.equal(genderUnknownSummary({ genderUnknownCount: 1 }), "1 speaker with unknown gender");
   assert.equal(genderUnknownSummary({ genderUnknownCount: 0 }), "0 speakers with unknown gender");
   assert.equal(genderUnknownSummary({}), "");
+});
+
+runTest("review notes are grouped per line in the order they arrive", () => {
+  const grouped = groupedReasons([
+    { turnId: "t2", reason: "missing_words" },
+    { turnId: "t1", reason: "hesitation pause dropped" },
+    { turnId: "t2", reason: "hesitation pause dropped" },
+  ]);
+  assert.deepEqual([...grouped], [["t2", ["missing_words", "hesitation pause dropped"]],
+    ["t1", ["hesitation pause dropped"]]]);
+});
+
+runTest("manual dub result names each accepted line that needs review, with its time", () => {
+  // Sol review 4: an accepted take voiced without its pause is not in keptOriginal, so it needs its own note.
+  const needsReview = [
+    { turnId: "t2", reason: "hesitation pause dropped" },
+    { turnId: "t1", reason: "gender unknown, Arabic may use masculine forms" },
+  ];
+  assert.equal(reviewSummary(needsReview, SAMPLE_SCRIPT),
+    "Check this line at 2.00 s: hesitation pause dropped. "
+    + "Check this line at 0.00 s: gender unknown, Arabic may use masculine forms.");
+  assert.equal(reviewSummary([], SAMPLE_SCRIPT), "");
+  assert.equal(reviewSummary(undefined, SAMPLE_SCRIPT), "");
 });
 
 if (!process.exitCode) {

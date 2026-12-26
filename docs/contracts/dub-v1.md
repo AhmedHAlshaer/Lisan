@@ -12,7 +12,9 @@ directory and cannot escape it.
 The `lines` array has one row per reviewed turn in source order. Each row has
 `turnId`, `speakerId`, `start`, `end`, `overlap`, `text` (Arabic string or null
 if missing), and `issues` (short strings such as `missing`, `overlong` or
-`uncertain`). Copy identity and timing from the reviewed turn on every retry.
+`uncertain`). A row may also have `oldWording`, the longer Arabic it replaced
+when the translator was asked once for a wording that fits its time. Copy
+identity and timing from the reviewed turn on every retry.
 A confirmed line has nonempty text and no unresolved issues. Voice generation
 uses only confirmed lines.
 
@@ -39,8 +41,7 @@ takes before writing the final file. Its success manifest also has `videoPath`
 (the playable dubbed MP4) and `duration`. Next to the MP4 it writes `export-report.json`,
 which lists the lines whose tone was matched to the original actor and the
 lines skipped, with a reason for each. A tone is matched only when speech
-recognition heard the line's English words in the separated dialogue stem
-(`heard.json`, written by the voice runtime after voicing) and a speaker model
+recognition heard the line's English words in the dialogue estimate from that export's separation and a speaker model
 confirms the English line is that actor's voice. Neither file ever overwrites an input,
 and a failure to save either leaves the previous dub and report in place. On failure, the browser receives an
 actionable error and the reviewed transcript remains available. The browser

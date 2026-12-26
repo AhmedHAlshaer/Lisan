@@ -9,8 +9,10 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from app.pacing import squeeze_floor, take_seconds
 from app.timing import fit, measure, retake
 from app.voice import __main__ as cli
+from app.voice import generate
 from app.voice.generate import VOICE_NOT_MATCHED
 from test_timing_retake import Provider, tone
 
@@ -58,12 +60,20 @@ class TimingReviewTests(unittest.TestCase):
         self.assertNotIn("natural_eos", result[3])
         self.assertIn("fixed_length_decode_complete", result[3])
 
+    def test_a_dropped_pause_note_survives_a_timing_edit(self):
+        result, _, _ = self.improve(checks=("fixed_length_decode_complete", generate.PAUSE_DROPPED))
+        self.assertEqual(result[2], ["timing_stretch"])
+        self.assertEqual(result[3].count(generate.PAUSE_DROPPED), 1)
+
     def test_stretch_combined_speed_and_cps_caps(self):
         _, _, edit = self.improve(original_length=2.44)
         self.assertLessEqual(edit.call_args.args[1], 1.30 * 2 / 2.44 + 1e-9)
-        _, _, edit = self.improve(text="ب" * 33)
-        self.assertLessEqual(edit.call_args.args[1], 17 * 2 / 33 + 1e-9)
-        _, _, edit = self.improve(text="ب" * 34)
+        # Natural Arabic pace is slower than the CPS cap, so MAX_SQUEEZE binds first on a 2.1 s take,
+        # measured on its speech: the stretched take keeps the provider's padding beyond that.
+        _, _, edit = self.improve(text="ب" * 22)
+        self.assertLessEqual(edit.call_args.args[1], 2.1 / take_seconds(squeeze_floor("ب" * 22)) + 1e-9)
+        self.assertLess(edit.call_args.args[1], 17 * 2 / 22)
+        _, _, edit = self.improve(text="ب" * 24)
         edit.assert_not_called()
 
     def test_does_not_pay_for_known_voice_refusal_or_near_identical_target(self):

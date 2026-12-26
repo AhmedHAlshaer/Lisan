@@ -162,6 +162,7 @@ function renderDubLines(job) {
     updateConfirm();
     form.append(field, confirm);
     row.append(english, form, feedback);
+    if (line.oldWording) row.append(window.LC.makeOldWording(line.oldWording));
     dubLines.append(row);
   }
 }
@@ -188,8 +189,10 @@ function renderDub(job) {
       + kept.map((line) => line.start.toFixed(2) + " s").join(", ")
       + ") because no Arabic take passed screening. Choose Retry English lines to try them again."
     : "";
+  // Accepted takes that still need a listen (a dropped hesitation pause, a best-effort take, …).
+  const reviewNote = stage === "done" ? window.LCScreenState.reviewSummary(result?.needsReview, result?.script) : "";
   dubMessage((job.error || result?.error || stageMessages[stage] || "Choose a dialect to adapt the approved dialogue.")
-    + keptNote, Boolean(job.error || result?.error));
+    + keptNote + (reviewNote && " " + reviewNote), Boolean(job.error || result?.error));
   renderDubLines(job);
   showDubOutput(result?.videoUrl ? result : null);
 }

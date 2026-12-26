@@ -5,8 +5,9 @@ from pathlib import Path
 
 import numpy
 
+from app import pacing
 from app.voice import local
-from app.voice.generate import Strategy, VOICE_NOT_MATCHED, generate_takes, retry_strategy
+from app.voice.generate import TOO_LONG_FOR_SLOT, Strategy, TakeError, VOICE_NOT_MATCHED, generate_takes, retry_strategy
 from tools import take_selection
 from test_voice import audio, inputs
 
@@ -23,12 +24,20 @@ class CutEndingTests(unittest.TestCase):
                     self.assertGreater(local.omnivoice_options(line, attempt, Strategy.FIT_CUE)["duration"], old)
                 longer = local.omnivoice_options(line, 2, retry_strategy(["cut_ending"]))["duration"]
                 self.assertGreater(longer, local.natural_seconds(text))
-                self.assertAlmostEqual(local.omnivoice_options(dict(line, end=0.8), 3,
-                                                              Strategy.FIT_CUE)["duration"], 0.6)
+                # A 0.8 s cue cannot hold the line at MAX_SQUEEZE: it fills the room up to the last-resort pace,
+                # or no take is voiced when even that cannot fit (never a take that overruns the cue).
+                short = dict(line, end=0.8)
+                room = pacing.speech_room(0.8)
+                self.assertGreater(pacing.squeeze_floor(text), room)
+                if pacing.last_resort_floor(text) <= room:
+                    self.assertAlmostEqual(local.omnivoice_options(short, 3, Strategy.FIT_CUE)["duration"], room)
+                else:
+                    with self.assertRaisesRegex(TakeError, TOO_LONG_FOR_SLOT):
+                        local.omnivoice_options(short, 3, Strategy.FIT_CUE)
 
     def test_closed_short_words_get_enough_time(self):
         self.assertGreaterEqual(local.natural_seconds("إنت كده"), 1.1)
-        self.assertEqual(local._syllable_units("أيوه"), 2)
+        self.assertEqual(pacing._syllable_units("أيوه"), 2)
 
     def test_cut_then_faded_unconverted_take(self):
         rate = 8000

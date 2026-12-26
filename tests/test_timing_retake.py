@@ -124,7 +124,7 @@ class TimingRetakeTests(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_converted_retake_rechecks_ending_without_fade(self):
-        with patch("app.voice.generate.decoded_cut_ending", side_effect=lambda _, has_fade: not has_fade) as cut:
+        with patch("app.voice.generate.decoded_cut_ending", side_effect=lambda _, has_fade, phrased: not has_fade) as cut:
             result, calls, _ = self.run_retake(tone(1.5), provider_type=ConvertingProvider)
         self.assertEqual(len(calls), 2)
         self.assertIsNone(result)
@@ -242,7 +242,7 @@ class TimingRetakeTests(unittest.TestCase):
         english = [(0.1, 2.86)]
         before = measure.compare_runs(english, measure.detect_runs(audio))
         # One line gives no paid synthesis quota; the stretch still fits the CPS cap.
-        text = ("مرحبا " * 8).strip()
+        text = ("مرحبا " * 5).strip()  # natural pace leaves room to stretch without passing MAX_SQUEEZE
         line = dict(text=text, speakerId="s", start=0, end=4)
         for transcript in (text, "مرحبا"):
             heard = []

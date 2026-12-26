@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 
 from app.audio.activity import TIME_SLACK_SECONDS, excess, reaches
-from app.voice.generate import CHECKS, COMPLETION_CHECKS, StopReason, Strategy, TakeError, VOICE_NOT_MATCHED, screen_take
+from app.pacing import squeeze_floor, take_seconds
+from app.voice.generate import (CHECKS, COMPLETION_CHECKS, PAUSE_DROPPED, StopReason, Strategy, TakeError,
+                                VOICE_NOT_MATCHED, screen_take)
 
 from . import measure, policy
 from .fit import accepts, read_take, write_take
@@ -100,12 +102,27 @@ def speech_span(edges):
     return edges["end"] - edges["start"]
 
 
-def evaluate(path, stop, screen, english, current, original, bounds, cps_floor, *, has_fade):
+@dataclass(frozen=True)
+class Floors:
+    """How short a candidate may get: its speech span (characters per second) and its whole take.
+
+    The take floor holds MAX_SQUEEZE speech plus the provider's padding, so the squeeze is
+    measured on speech, as the voice stage requests it, never on the padding.
+    """
+    speech: float
+    take: float
+
+    @classmethod
+    def of(cls, text):
+        return cls(len(text) / policy.MAX_CHARACTERS_PER_SECOND, take_seconds(squeeze_floor(text)))
+
+
+def evaluate(path, stop, screen, english, current, original, bounds, floors, *, has_fade):
     if not isinstance(stop, StopReason) or stop not in COMPLETION_CHECKS:
         return None
     count, rate, _, issues = screen(path, stop, has_fade=has_fade)
     _, left, right = bounds
-    if issues or count / rate > right:
+    if issues or count / rate > right or count / rate + 1e-9 < floors.take:
         return None
     candidate = read_take(path)
     runs = measure.detect_runs(candidate)
@@ -114,20 +131,20 @@ def evaluate(path, stop, screen, english, current, original, bounds, cps_floor, 
     after = measure.compare_runs(english, runs)
     duration = speech_span(after["arabic"])
     if (not reaches(duration, speech_span(original["arabic"]) / policy.MAX_SPEEDUP)
-            or duration + 1e-9 < cps_floor or not accepts(current, after)):
+            or duration + 1e-9 < floors.speech or not accepts(current, after)):
         return None
     return candidate, after, ["decoded_pcm", COMPLETION_CHECKS[stop], *CHECKS, "fits_cue"]
 
 
 def try_retake(voice, budget, take, line, reference, path, screen, english, current,
-               original, bounds, cps_floor):
+               original, bounds, floors):
     if (line["speakerId"] in voice.designed_without_conversion
             or VOICE_NOT_MATCHED in take.get("checks", ())
             or not getattr(voice.provider, "can_convert", lambda _: True)(reference)):
         return None
     span = speech_span(current["arabic"])
     english_span = speech_span(current["english"])
-    target = max(english_span, speech_span(original["arabic"]) * policy.MIN_RETAKE_FRACTION, cps_floor)
+    target = max(english_span, speech_span(original["arabic"]) * policy.MIN_RETAKE_FRACTION, floors.speech)
     clamp = getattr(voice.provider, "clamp_retake_duration", None)
     if clamp is not None:
         target = clamp(line, target)
@@ -152,7 +169,7 @@ def try_retake(voice, budget, take, line, reference, path, screen, english, curr
         with budget.attempt(take["turnId"], "timing_retake"):
             try:
                 stop, has_fade = voice.faster(request, reference, attempt, path, screen)
-                result = evaluate(path, stop, screen, english, current, original, bounds, cps_floor,
+                result = evaluate(path, stop, screen, english, current, original, bounds, floors,
                                   has_fade=has_fade)
                 if (voice.provider.name != take["provider"]
                         or getattr(voice.provider, "voice_not_matched", False)):
@@ -165,7 +182,7 @@ def try_retake(voice, budget, take, line, reference, path, screen, english, curr
 
 
 def try_stretch(budget, take, audio, path, screen, english, current, original, bounds,
-                cps_floor, source_checks, *, has_fade):
+                floors, source_checks, *, has_fade):
     end = current["english"]["end"]
     if (current["endError"] > policy.STRETCH_LATE_SECONDS + TIME_SLACK_SECONDS
             or end <= 0 or budget.remaining() <= 0):
@@ -173,8 +190,9 @@ def try_stretch(budget, take, audio, path, screen, english, current, original, b
     span = speech_span(current["arabic"])
     speed = min(policy.MAX_STRETCH_FACTOR, current["arabic"]["end"] / end,
                 policy.MAX_SPEEDUP * span / speech_span(original["arabic"]))
-    if cps_floor:
-        speed = min(speed, span / cps_floor)
+    if floors.speech:
+        speed = min(speed, span / floors.speech)
+    speed = min(speed, len(audio.samples) / audio.rate / floors.take)  # never past MAX_SQUEEZE
     if speed <= 1:
         return None
     source_stop = next((stop for stop, check in COMPLETION_CHECKS.items() if check in source_checks), None)
@@ -182,7 +200,7 @@ def try_stretch(budget, take, audio, path, screen, english, current, original, b
         try:
             stretch(audio, speed, path, timeout=budget.remaining())
             result = evaluate(path, source_stop or StopReason.COMPLETE, screen, english, current,
-                              original, bounds, cps_floor, has_fade=has_fade)
+                              original, bounds, floors, has_fade=has_fade)
         except (TakeError, OSError, subprocess.SubprocessError):
             return None
     if not result or budget.remaining() < 0:
@@ -210,22 +228,24 @@ def improve(voice, budget, take, audio, current, english, bounds, folder, *, ori
                            checks_cut_ending=getattr(voice.provider, "checks_cut_ending", False),
                            has_fade=has_fade)
 
-    cps_floor = len(line["text"]) / policy.MAX_CHARACTERS_PER_SECOND
+    floors = Floors.of(line["text"])
     accepted = []
     checks = take.get("checks", ())
     with TemporaryDirectory(dir=folder) as scratch:
         path = Path(scratch) / "candidate.wav"
         result = try_retake(voice, budget, take, line, reference, path, screen, english,
-                            current, original, bounds, cps_floor)
+                            current, original, bounds, floors)
         if result:
             audio, current, checks, has_fade = result
             accepted.append("timing_retake")
         if not current["inSync"] and excess(current["endError"], policy.END_LATE_TOLERANCE):
             result = try_stretch(budget, take, audio, path, screen, english, current, original,
-                                 bounds, cps_floor, checks, has_fade=has_fade)
+                                 bounds, floors, checks, has_fade=has_fade)
             if result:
                 audio, current, checks = result
                 accepted.append("timing_stretch")
     if accepted:
-        return audio, current, accepted, checks
+        # A timing edit re-screens the take but voices the same request: a dropped pause stays dropped.
+        dropped = PAUSE_DROPPED in take.get("checks", ()) and PAUSE_DROPPED not in checks
+        return audio, current, accepted, [*checks, *([PAUSE_DROPPED] if dropped else [])]
     return None

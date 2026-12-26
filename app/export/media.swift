@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import ImageIO
 
 enum ExportError: Error {
     case unreadable, unsupported, muxFailed, invalidDuration
@@ -15,6 +16,14 @@ struct ExportMedia {
                 try await inspect(asset(args[2]))
             case "mux" where args.count == 5:
                 try await mux(source: asset(args[2]), audio: asset(args[3]), output: args[4])
+            case "frames" where args.count >= 6:
+                // frames <video> <longest side in pixels> <directory> <seconds>...: writes <index>.jpg per time.
+                guard let size = Double(args[3]) else { throw ExportError.unsupported }
+                let times = try args.dropFirst(5).map { argument -> Double in
+                    guard let seconds = Double(argument) else { throw ExportError.unsupported }
+                    return seconds
+                }
+                try await frames(source: asset(args[2]), size: size, directory: args[4], times: times)
             default:
                 throw ExportError.unsupported
             }
@@ -47,6 +56,34 @@ struct ExportMedia {
             "audioDuration": audioRange.duration.seconds,
         ]
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: info))
+    }
+
+    static func frames(source: AVURLAsset, size: Double, directory: String, times: [Double]) async throws {
+        let generator = AVAssetImageGenerator(asset: source)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: size, height: size)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        for (index, seconds) in times.enumerated() {
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            let image = try await frame(generator, at: time)
+            let target = URL(fileURLWithPath: directory).appendingPathComponent("\(index).jpg")
+            let jpeg = "public.jpeg" as CFString
+            guard let destination = CGImageDestinationCreateWithURL(target as CFURL, jpeg, 1, nil) else {
+                throw ExportError.unsupported
+            }
+            CGImageDestinationAddImage(destination, image, nil)
+            guard CGImageDestinationFinalize(destination) else {
+                throw ExportError.unreadable
+            }
+        }
+    }
+
+    static func frame(_ generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage {
+        if #available(macOS 13.0, *) {
+            return try await generator.image(at: time).image
+        }
+        return try generator.copyCGImage(at: time, actualTime: nil)
     }
 
     static func mux(source: AVURLAsset, audio: AVURLAsset, output: String) async throws {

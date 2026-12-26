@@ -1,45 +1,21 @@
-"""Check diarization labels against locally cached ECAPA voice embeddings."""
+"""Check diarization labels against voice embeddings of each turn."""
 
 import logging
-from pathlib import Path
 
-MODEL_ID = "speechbrain/spkrec-ecapa-voxceleb"
-MODEL_REVISION = "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
-MODEL_FILES = ("hyperparams.yaml", "embedding_model.ckpt", "mean_var_norm_emb.ckpt",
-               "classifier.ckpt", "label_encoder.txt")
+# Shorter turns give unreliable voice embeddings.
 MIN_TURN_SECONDS = 0.5
+# A speaker's centroid is built only from turns this long.
 MIN_ANCHOR_SECONDS = 1.5
+# How much closer a turn must be to another speaker to be moved, or noted. Measured with
+# ECAPA and kept for CAM++ until the clip set is re-measured on the Mac (#169).
 MOVE_MARGIN = 0.15
 NOTE_MARGIN = 0.05
+# Checks of these kinds give the turn a different speaker; the review can undo them.
+MOVING_KINDS = ("move", "split")
+# A missing package, model file or Seed-VC checkout, or a model that cannot run on this audio.
+EMBEDDER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 
 LOG = logging.getLogger("speaker_check")
-
-
-def load_encoder(cache):
-    """Use only the pinned snapshot already downloaded into the analysis cache."""
-    from huggingface_hub import snapshot_download
-
-    model = Path(snapshot_download(MODEL_ID, revision=MODEL_REVISION, cache_dir=cache,
-                                   allow_patterns=MODEL_FILES, local_files_only=True))
-    for filename in MODEL_FILES:
-        if not (model / filename).is_file():
-            raise FileNotFoundError(f"ECAPA snapshot is missing {filename}")
-    from speechbrain.inference.speaker import EncoderClassifier
-    from speechbrain.utils.fetching import FetchConfig, LocalStrategy
-    import torch
-
-    encoder = EncoderClassifier.from_hparams(
-        source=str(model), savedir=None, local_strategy=LocalStrategy.NO_LINK,
-        overrides={"pretrained_path": str(model)},
-        fetch_config=FetchConfig(allow_network=False),
-        run_opts={"device": "cpu"},
-    )
-
-    def encode(samples):
-        with torch.inference_mode():
-            return encoder.encode_batch(torch.from_numpy(samples)).flatten().numpy()
-
-    return encode
 
 
 def unit(vector):
@@ -104,24 +80,40 @@ def score_turns(turns, embeddings):
             if (match := best_match(turn, vectors[turn["id"]], anchors)) is not None]
 
 
-def check_speakers(draft, waveform, cache, *, sample_rate):
-    """Update the draft only after the optional check completes successfully."""
-    turns = draft["turns"]
-    candidates = [turn for turn in turns if eligible(turn, MIN_TURN_SECONDS)]
-    if len({turn["speakerId"] for turn in candidates if eligible(turn, MIN_ANCHOR_SECONDS)}) < 2:
-        return
+def needs_check(turns):
+    """Turns can only be compared across speakers when two speakers have anchor turns."""
+    return len({turn["speakerId"] for turn in turns if eligible(turn, MIN_ANCHOR_SECONDS)}) >= 2
+
+
+def skipped(reason, error):
+    """Log why the voice checks did not run, in the line the server passes on, and return None."""
+    LOG.warning("Speaker check skipped: %s: %s", reason, error)
+    return None
+
+
+def embed_turns(turns, waveform, load_embedder, *, sample_rate):
+    """Embed every turn long enough to check, or log why the check is skipped and return None."""
     try:
-        encode = load_encoder(cache)
-        embeddings = {
-            turn["id"]: encode(waveform[round(turn["start"] * sample_rate):
-                                        round(turn["end"] * sample_rate)])
-            for turn in candidates
-        }
-        checks = score_turns(turns, embeddings)
-        if checks:
-            moves = {check["turnId"]: check["to"] for check in checks if check["kind"] == "move"}
-            updated = [dict(turn, speakerId=moves[turn["id"]]) if turn["id"] in moves else turn
-                       for turn in turns]
-            draft.update(turns=updated, speakerChecks=checks)
-    except Exception as error:
-        LOG.warning("Speaker check skipped: %s", error)
+        embed = load_embedder()
+    except EMBEDDER_ERRORS as error:
+        return skipped("the voice model could not load", error)
+    try:
+        return {turn["id"]: embed(waveform[round(turn["start"] * sample_rate):round(turn["end"] * sample_rate)])
+                for turn in turns if eligible(turn, MIN_TURN_SECONDS)}
+    except EMBEDDER_ERRORS as error:
+        return skipped("the voice model could not embed this audio", error)
+
+
+def record_checks(draft, checks):
+    """Give each moved turn its new speaker and keep every check for the review to show and undo."""
+    if not checks:
+        return
+    moves = {check["turnId"]: check["to"] for check in checks if check["kind"] in MOVING_KINDS}
+    draft["turns"] = [dict(turn, speakerId=moves[turn["id"]]) if turn["id"] in moves else turn
+                      for turn in draft["turns"]]
+    draft.setdefault("speakerChecks", []).extend(checks)
+
+
+def speaker_checks(turns, embeddings):
+    """Move a turn whose voice clearly matches another speaker; note a closer call."""
+    return score_turns(turns, embeddings) if needs_check(turns) else []

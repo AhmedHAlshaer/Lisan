@@ -12,21 +12,25 @@ as a subprocess from the repository root.
 
 ```sh
 python3 -B -m app.export ORIGINAL.mp4 REVIEW.json TAKES.json palestinian JOB_DIR \
-  --separator-model VOICE_SEPARATOR.onnx --speaker-model-cache MODEL_CACHE --heard JOB_DIR/heard.json
+  --separator-model VOICE_SEPARATOR.onnx --speaker-model-cache MODEL_CACHE --speech-python VOICE_PYTHON
 ```
 
-`heard.json` comes from the voice runtime, which runs its speech recognizer in
-English over each cue of the separated dialogue stem:
+`--soundtrack SOUNDTRACK.wav` reuses a separation of the same original with the
+same model instead of separating again; one that does not fit is ignored. The
+dub job makes it with the 48 kHz dialogue stem the voices copy actors from:
 
 ```sh
-python3 -B -m app.voice.heard JOB_DIR/dialogue.wav REVIEW.json > JOB_DIR/heard.json
+python3 -B -m app.export.stem ORIGINAL.mp4 DIALOGUE.wav --soundtrack SOUNDTRACK.wav \
+  --separator-model VOICE_SEPARATOR.onnx
 ```
 
-It names the review's `sourceId` and `reviewRevision` and, per turn ID, the
-line's English `words` and how many of them the recognizer `heard`. The
-export refuses one made for another review revision. The dub job writes it
-after voicing, only from a separated stem (the mix would still hold the
-actor's words where the separator lost them).
+Without `--soundtrack`, `app.export.stem` separates a 16 kHz analysis WAV, the
+dub job's fallback when the original cannot be separated.
+
+`--speech-python` runs the existing local voice recognizer against the dialogue
+estimate from this export's exact separation. It receives a temporary mono
+16 kHz copy on the playback timeline. The voice-stage dialogue stem and any
+earlier recognition results are not used for tone matching.
 
 The runtime uses the installed NumPy, SciPy, PyTorch, ONNX Runtime, and macOS
 Swift and Core Audio tools. It loads the model from disk and runs offline.
@@ -59,12 +63,12 @@ pauses are within 15 dB of its speech (too noisy to measure), or when it is
 not confirmed as the actor speaking.
 
 Confirming the actor takes two independent checks (`actor.py`). First, speech
-recognition (`--heard`) must have heard at least half of the line's English
+recognition (`--speech-python`) must have heard at least half of the line's English
 words, and at least two, in the dialogue stem under its cue. An alarm, hum or
 other effect the separator kept yields no words, even when the same effect
 sits under several of the actor's lines and sounds identical in each, which a
 speaker model alone would confirm against itself. Second, among the heard
-lines only, the analysis's ECAPA speaker model, loaded offline from
+lines only, the cached ECAPA speaker model, loaded offline from
 `--speaker-model-cache`, embeds each line's separated English audio, resampled
 to 16 kHz, and compares it with its speaker's reference: the centroid of their
 other heard lines of at least 1.5 s, as in the analysis's speaker check. A line
