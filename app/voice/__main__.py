@@ -12,7 +12,7 @@ from time import perf_counter
 from app.dialect.manifest import DIALECTS, read_manifest as read_adapted
 from app.timing.policy import DISABLE_ENV, EXTRA_WALL_FRACTION, SIDECAR_NAME, STAGE_MARGIN_SECONDS
 
-from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VARIANTS, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
+from .designed import (MIN_TURN_SECONDS, SAMPLE_TEXT, VOICES_DIR, VOICES_FILE, load_voices, save_voices,
                        validate_genders, voice_descriptions, voices_decided)
 from .cleaning import clean_references
 from .conversion import ConvertToActor, says_its_line
@@ -21,8 +21,7 @@ from .genders import classify_speakers, dialogue_pitches, read_mono_pcm16
 from .local import CACHE, VOICE_HOME, load_gender_classifier, local_models
 from .phrases import Phrased
 from .manifest import confirmed_lines, job_path, read_json, validate_references, write_manifest
-from .references import (MIN_ACTOR_SECONDS, extract_reference_sets, join_references,
-                         speakers_with_readable_references)
+from .references import MIN_ACTOR_SECONDS, extract_reference_sets, join_references
 
 # A take is rejected only when the classifier is this sure it has the other gender's voice.
 WRONG_GENDER_SHARE = 0.8
@@ -115,15 +114,8 @@ def main():
             if genders is None:
                 # Standalone invocations without a cache still classify once for both uses.
                 genders = source_genders(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
-        missing_references = set()
-        if hasattr(provider, "design"):
-            missing_references = ({turn["speakerId"] for turn in review["turns"]}
-                                  - speakers_with_readable_references(paths, alternate_paths))
-        only = None if args.voices == "designed" else too_little | missing_references
-        if args.source_wav is None:
-            only = missing_references
-        voices = designed_voices(args, review, provider, genders=genders, missing_references=missing_references,
-                                 only=only)
+        voices = designed_voices(args, review, provider,
+                                 only=None if args.voices == "designed" else too_little, genders=genders)
         if not hasattr(provider, "use_voices"):
             voices = {}
         if voices:
@@ -273,7 +265,7 @@ def source_genders(source_wav, review, classify, *, separated_dialogue=False):
         return {}
 
 
-def designed_voices(args, review, provider, *, only=None, classify=None, genders=None, missing_references=()):
+def designed_voices(args, review, provider, *, only=None, classify=None, genders=None):
     """Return this job's voices, settling them on the first pass.
 
     The first pass decides once for the whole job: designed voices when the provider can
@@ -281,20 +273,17 @@ def designed_voices(args, review, provider, *, only=None, classify=None, genders
     ones with too little clean speech to copy) are designed and everyone else copies
     their actor. Later passes, including the fallback model, reuse that decision, so a
     speaker never changes voice mid-dub. A speaker whose gender cannot be judged keeps
-    the copied actor voice when a readable reference exists and defaults to male otherwise.
+    the copied actor voice, so a designed voice never has the wrong gender.
     """
     if voices_decided(args.job_dir):
         return load_voices(args.job_dir)
     if only is not None and not only:
         return settle(args.job_dir, {})
-    if not hasattr(provider, "design") or (args.source_wav is None and not missing_references):
+    if not hasattr(provider, "design") or args.source_wav is None:
         return settle(args.job_dir, {})
     if genders is None:
-        genders = {}
-        if args.source_wav is not None:
-            genders = source_genders(args.source_wav, review, classify or optional_classifier(args.cache),
-                                     separated_dialogue=getattr(args, "separated_dialogue", False))
-    genders = {**dict.fromkeys(missing_references, "male"), **genders}
+        genders = source_genders(args.source_wav, review, classify or optional_classifier(args.cache),
+                                 separated_dialogue=getattr(args, "separated_dialogue", False))
     if only is not None:
         genders = {speaker: gender for speaker, gender in genders.items() if speaker in only}
     if not genders:
@@ -303,16 +292,12 @@ def designed_voices(args, review, provider, *, only=None, classify=None, genders
     # A fresh folder per design pass, so no existing sample is ever overwritten.
     folder = Path(tempfile.mkdtemp(prefix="pass-", dir=Path(args.job_dir) / VOICES_DIR))
     try:
-        pitches = (dialogue_pitches(args.source_wav, review)
-                   if args.source_wav is not None and getattr(args, "separated_dialogue", False) else {})
+        pitches = dialogue_pitches(args.source_wav, review) if getattr(args, "separated_dialogue", False) else {}
     except (OSError, ValueError, wave.Error, EOFError) as error:
         logging.warning("Actor pitch could not be measured: %s", error)
         pitches = {}
     saved = {}
     descriptions = voice_descriptions(genders, review["turns"], pitches)
-    # A speaker without a reference still needs a sample when all distinct styles are used.
-    for speaker in sorted(set(missing_references).intersection(genders).difference(descriptions)):
-        descriptions[speaker] = VARIANTS[genders[speaker]][0]
     for index, (speaker, description) in enumerate(descriptions.items()):
         path = folder / f"voice-{index + 1}.wav"
         try:

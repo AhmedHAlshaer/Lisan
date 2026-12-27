@@ -1,15 +1,15 @@
 import copy
-import json
 import struct
 import sys
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+
+from app.voice.generate import TakeError, Strategy, generate_takes, transcribe_once
 from unittest import mock
 
-from app.voice import __main__ as voice_cli, local
-from app.voice.generate import TakeError, Strategy, generate_takes, transcribe_once
+from app.voice import local
 from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
@@ -124,57 +124,6 @@ class TranscribeOnceTests(unittest.TestCase):
 
 
 class VoiceStageTests(unittest.TestCase):
-    def test_cli_voices_an_unknown_speaker_without_a_readable_reference(self):
-        review, adapted, references = inputs()
-        adapted["lines"][-1]["issues"] = []
-
-        class Provider:
-            name = "test"
-
-            def design(self, description, text, dialect, path, *, seed):
-                audio(path)
-
-            def use_voices(self, voices):
-                self.voices = voices
-
-            def synthesize(inner, line, reference, dialect, attempt, path, *, strategy=Strategy.DEFAULT):
-                if line["speakerId"] == "b":
-                    self.assertIsNone(reference)
-                audio(path)
-                return StopReason.COMPLETE
-
-        for mode, from_source in (("designed", True), ("actors", True), ("designed", False)):
-            with self.subTest(mode=mode, from_source=from_source), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                for name, data in (("review", review), ("adapted", adapted), ("genders", {})):
-                    (root / f"{name}.json").write_text(json.dumps(data))
-                if from_source:
-                    source = root / "source.wav"
-                    with wave.open(str(source), "wb") as stream:
-                        stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-                        tone = struct.pack("<hh", -100, 100) * 4000  # one second
-                        stream.writeframes(tone * 2 + bytes(3 * len(tone)) + tone + bytes(len(tone)))
-                    reference_args = ["--source-wav", str(source)]
-                else:
-                    audio(root / "a.wav")
-                    (root / "b.wav").write_bytes(b"unreadable")
-                    (root / "refs.json").write_text(json.dumps(references))
-                    reference_args = ["--references", str(root / "refs.json")]
-                provider = Provider()
-                argv = ["app.voice", str(root), str(root / "review.json"), "palestinian",
-                        str(root / "adapted.json"), "--speaker-genders", str(root / "genders.json"),
-                        *reference_args, "--voices", mode, "--no-timing-fit"]
-                with mock.patch.object(sys, "argv", argv), mock.patch.object(
-                    voice_cli, "local_models", return_value=(provider, lambda _: "بدنا نخيم هون")
-                ), mock.patch("builtins.print"):
-                    voice_cli.main()
-
-                manifest = read_manifest(root / "voice.json", review, "palestinian", adapted, root)
-                self.assertEqual(manifest["failures"], [])
-                self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1", "t2", "t3", "t4"])
-                self.assertEqual({speaker: voice["gender"] for speaker, voice in provider.voices.items()},
-                                 {"b": "male"})
-
     def test_retries_keep_script_and_speaker_and_exhaustion_stays_visible(self):
         review, adapted, refs = inputs()
 
