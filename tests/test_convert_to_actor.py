@@ -135,7 +135,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(calls, [("t1", 1), ("t1", 2), ("t2", 1), ("t3", 1)])
         self.assertEqual(len(takes), 3)
         self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
-                         ["conversion seed: 2", "conversion seed: 0", "conversion seed: 0"])
+                         ["conversion seed: 4", "conversion seed: 0", "conversion seed: 0"])
 
     def test_each_take_becomes_the_actor_and_is_marked(self):
         converter = self.wrap("ok")
@@ -154,7 +154,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(converter.name, "omnivoice")
         self.assertEqual(list(self.root.glob("*-plain.wav")), [])
         self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
-                         ["conversion seed: 0", "conversion seed: 1"])
+                         ["conversion seed: 0", "conversion seed: 1", "conversion seed: 2", "conversion seed: 3"])
 
     def test_an_unwritable_conversion_restores_the_take(self):
         def broken(source, target, rate):
@@ -177,6 +177,14 @@ class ConversionTests(unittest.TestCase):
         line = {"text": "أهلا يا فيصل"}
         self.assertTrue(check("said", "said", line, StopReason.COMPLETE))
         self.assertFalse(check("said", "blurred", line, StopReason.COMPLETE))
+        # A converted take that fixes a misheard word in the unconverted take must not be rejected
+        # for dropping the unconverted take's non-script hallucination.
+        repaired_line = {"text": "عم بحكي إنها عتمة زاباتو"}
+        repaired = says_its_line(lambda path: {
+            "plain": "يقول أنها عتمة إذاباته",
+            "conv": "عم بحكي انها عتمة زعباته",
+        }[path])
+        self.assertTrue(repaired("plain", "conv", repaired_line, StopReason.COMPLETE))
         converter = self.wrap("ok", keeps_words=says_its_line(lambda path: "أهلا يا"))
         take = self.root / "best-effort.wav"
         converter.synthesize(line, self.actor, "saudi", 1, take, strategy=None)

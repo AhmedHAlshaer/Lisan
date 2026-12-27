@@ -1,8 +1,8 @@
 """Extract up to `count` reusable references per reviewed speaker from local source PCM.
 
 The source is the mono PCM16 analysis copy, or a dialogue stem on that same timeline.
-Speakers without a usable clean turn are omitted, so generation reports their missing
-references. `join_references` gives each actor one sample made of several clean turns.
+Speakers without a usable clean turn are omitted so the caller can choose a fallback.
+`join_references` gives each actor one sample made of several clean turns.
 """
 
 import math
@@ -59,6 +59,21 @@ def rank_candidates(candidates):
 def extract_references(job_dir, source_wav, review):
     """Pick the best usable clean source turn per speaker."""
     return extract_reference_sets(job_dir, source_wav, review, count=1)[0]
+
+
+def speakers_with_readable_references(*reference_path_sets):
+    """Find speakers with a decodable WAV among the validated primary and alternate paths."""
+    speakers = set()
+    for paths in reference_path_sets:
+        for speaker, path in paths.items():
+            if speaker in speakers:
+                continue
+            try:
+                decoded_duration(path)
+            except TakeError:
+                continue
+            speakers.add(speaker)
+    return speakers
 
 
 def extract_reference_sets(job_dir, source_wav, review, *, count):

@@ -110,6 +110,23 @@ def _needs_join(turns, index):
     return crosses or too_short or not turn["text"].strip()
 
 
+def _trim_cross_speaker_overlap(turns, index):
+    if index == 0:
+        return False
+    before, turn = turns[index - 1], turns[index]
+    if before["speakerId"] == turn["speakerId"] or turn["start"] >= before["end"]:
+        return False
+    minimum = round(MIN_VOICE_SECONDS * 1000)
+    if round((turn["end"] - before["end"]) * 1000) >= minimum:
+        turn["start"] = before["end"]
+    elif (round((turn["end"] - turn["start"]) * 1000) >= minimum
+          and round((turn["start"] - before["start"]) * 1000) >= minimum):
+        before["end"] = turn["start"]
+    else:
+        return False
+    return True
+
+
 def _repair_structure(review):
     # Mandatory timeline repairs are independent of fragment eligibility.
     turns = review["turns"]
@@ -119,9 +136,13 @@ def _repair_structure(review):
         if index is None:
             return edits
         target = _join_target(turns, index)
-        if target is None:
+        if target is not None:
+            apply_edit(review, {"turnId": turns[target]["id"], "joinNext": True})
+        elif _trim_cross_speaker_overlap(turns, index):
+            review["approved"] = False
+            review["revision"] += 1
+        else:
             raise _repair_error(turns[index])
-        apply_edit(review, {"turnId": turns[target]["id"], "joinNext": True})
         edits += 1
 
 
@@ -148,7 +169,7 @@ def _assign_speakers(review):
 
 
 def auto_clean(review):
-    """Repair and join via review edits, then note possible diarization changes."""
+    """Repair the timeline and join fragments, then note possible diarization changes."""
     edits = _repair_structure(review) + _assign_speakers(review)
     turns = review["turns"]
     index = 0

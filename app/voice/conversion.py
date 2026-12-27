@@ -24,7 +24,7 @@ from .cleaning import REPO, read_mono, sample_rate, write_pcm16
 # stopped and every later take stays unconverted, so the dub still finishes.
 START_TIMEOUT = 600
 TAKE_TIMEOUT = 120
-CONVERSION_ATTEMPTS = 2
+CONVERSION_ATTEMPTS = 4
 CONVERSION_SIMILARITY_MARGIN = 0.05
 # Seed-VC invents sound where a take is silent, such as a burst after the last word. A
 # converted take may only sound where the original had speech: 10 ms frames within
@@ -77,11 +77,14 @@ def says_its_line(transcribe):
                 or (after.changes_negation and not before.changes_negation)
                 or after.similarity < before.similarity - CONVERSION_SIMILARITY_MARGIN):
             return False
-        # The script check may already report missing words. Also compare against
-        # what the original actually said so a second omission cannot hide there.
-        if normalized_words(original or ""):
-            relative = review_take(original, heard, stop)
-            return "missing_words" not in relative.issues and not relative.changes_negation
+        # If the converted take still misses script words, check that it did not drop any
+        # script word the unconverted take actually said (ignoring non-script mishearings).
+        if "missing_words" in after.issues:
+            script_words = set(normalized_words(line["text"]))
+            kept_script = [word for word in normalized_words(original or "") if word in script_words]
+            if kept_script:
+                relative = review_take(" ".join(kept_script), heard, stop)
+                return "missing_words" not in relative.issues and not relative.changes_negation
         return True
 
     return keeps_words

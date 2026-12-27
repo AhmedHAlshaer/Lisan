@@ -190,6 +190,30 @@ class AutoCleanTests(unittest.TestCase):
         self.assertFalse(clean_and_approve(review))
         self.assertEqual(review["revision"], 4)
 
+    def test_cross_speaker_overlap_trims_one_edge_and_preserves_both_lines(self):
+        for second_end, expected in (
+            (2.3, [(0.0, 2.0), (2.0, 2.3)]),
+            (2.1, [(0.0, 1.7), (1.7, 2.1)]),
+        ):
+            with self.subTest(second_end=second_end):
+                review = review_with([
+                    {"speakerId": "speaker-1", "start": 0.0, "end": 2.0, "text": "Wait."},
+                    {"speakerId": "speaker-2", "start": 1.7, "end": second_end, "text": "No."},
+                ])
+                original = copy.deepcopy(review["originalDraft"])
+                review["approved"] = True
+
+                self.assertEqual(auto_clean(review), 1)
+
+                self.assertEqual([(t["start"], t["end"]) for t in review["turns"]], expected)
+                self.assertEqual([(t["id"], t["speakerId"], t["text"]) for t in review["turns"]],
+                                 [("turn-1", "speaker-1", "Wait."), ("turn-2", "speaker-2", "No.")])
+                self.assertEqual(review["originalDraft"], original)
+                self.assertEqual(review["revision"], 1)
+                self.assertFalse(review["approved"])
+                self.assertTrue(clean_and_approve(review))
+                self.assert_clean_again(review)
+
 
 class AutoCleanSpeakerTests(unittest.TestCase):
     def test_a_short_reply_between_another_speakers_lines_is_never_merged_into_them(self):
