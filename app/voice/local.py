@@ -23,8 +23,10 @@ OMNIVOICE = ("hub/models--oddadmix--lahgtna-omnivoice-v2/snapshots/"
              "55c38a613e316499829eef60b006edc6da9499e2")
 REPLICA_HARF_EG = ("hub/models--tokenaii--Replica-Harf-EG/snapshots/"
                    "85ea014605425bb41a9936e07909dc9118005565")
-REPLICA_HARF_EG_FILES = ("config.json", "inference_config.json", "chat_template.jinja",
-                         "tokenizer.json", "tokenizer_config.json", "model.safetensors")
+REPLICA_HARF_SA = ("hub/models--tokenaii--Replica-Harf-SA/snapshots/"
+                   "f7f8ce850894738f97a8b818f660d09f6a02b351")
+REPLICA_FILES = ("config.json", "inference_config.json", "chat_template.jinja",
+                 "tokenizer.json", "tokenizer_config.json", "model.safetensors")
 AUDIO_TOKENIZER = ("hub/models--eustlb--higgs-audio-v2-tokenizer/snapshots/"
                    "0e3a9177c2991016b8e5e17d23aa474ee665bef2")
 COHERE = "CohereLabs/cohere-transcribe-arabic-07-2026"
@@ -429,6 +431,13 @@ class ReplicaHarfEG(OmniVoice):
     use_mps_half_precision = False
 
 
+class ReplicaHarfSA(OmniVoice):
+    name = "replica-harf-sa"
+    languages = {"saudi": "Najdi Arabic"}
+    language_ids = ["ars"]
+    use_mps_half_precision = False
+
+
 GENDER_MODEL = "prithivMLmods/Common-Voice-Gender-Detection"
 
 
@@ -460,10 +469,10 @@ def load_gender_classifier(cache):
 
 def replica_installed(checkpoint):
     """True only when the pinned Replica snapshot carries every file its loader needs."""
-    missing = [name for name in REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+    missing = [name for name in REPLICA_FILES if not (checkpoint / name).is_file()]
     if missing:
         logging.getLogger(__name__).warning(
-            "Replica Harf EG at %s is incomplete (missing %s); using Lahgtna.",
+            "Replica Harf snapshot at %s is incomplete (missing %s); using Lahgtna.",
             checkpoint, ", ".join(missing),
         )
         return False
@@ -480,11 +489,16 @@ def local_models(cache, checkpoint=None, provider="chatterbox", *, dialect=None)
     cache = Path(cache)
     transcribe = load_transcriber(cache)
     if provider == "omnivoice":
-        replica = cache / REPLICA_HARF_EG
-        if dialect == "egyptian" and checkpoint is None and replica_installed(replica):
-            return ReplicaHarfEG(replica, cache / AUDIO_TOKENIZER, transcribe.transcribe), transcribe
-        return OmniVoice(checkpoint or cache / OMNIVOICE, cache / AUDIO_TOKENIZER,
-                         transcribe.transcribe), transcribe
+        replicas = {"egyptian": (REPLICA_HARF_EG, ReplicaHarfEG),
+                    "saudi": (REPLICA_HARF_SA, ReplicaHarfSA)}
+        model = OmniVoice
+        if checkpoint is None and dialect in replicas:
+            snapshot, replica_model = replicas[dialect]
+            if replica_installed(cache / snapshot):
+                checkpoint = cache / snapshot
+                model = replica_model
+        return model(checkpoint or cache / OMNIVOICE, cache / AUDIO_TOKENIZER,
+                     transcribe.transcribe), transcribe
     if provider != "chatterbox":
         raise ValueError("Choose chatterbox or omnivoice.")
     return Chatterbox(checkpoint or cache / CHATTERBOX), transcribe

@@ -519,16 +519,15 @@ def make_parser():
     parser.add_argument("--seed-vc", type=Path, default=SEED_VC_DIR,
                         help="the Seed-VC checkout; analysis checks speakers with its CAM++ model")
     parser.add_argument("--voice-python", type=Path, help="Python in the installed local voice runtime")
-    # OmniVoice first: it designs each speaker's voice, which the Chatterbox fallback reuses.
     parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
     parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--separator-model", type=Path)
-    parser.add_argument("--clean-references", action="store_true",
+    parser.add_argument("--clean-references", action=argparse.BooleanOptionalAction, default=True,
                         help="remove music and noise from the actors' samples first (needs ClearerVoice)")
-    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=False,
                         help="convert every take's voice to its actor's; without Seed-VC the takes stay as voiced")
-    parser.add_argument("--voices", choices=("actors", "designed"),
-                        help="which voice speaks each line (default: the voice CLI's own)")
+    parser.add_argument("--voices", choices=("actors", "designed"), default="actors",
+                        help="which voice speaks each line (default: actors)")
     return parser
 
 
@@ -543,7 +542,7 @@ def main():
                              args.review_dir.absolute() / "names",
                              tuple(option for option, chosen in (("--clean-references", args.clean_references),
                                                                  ("--convert-to-actor", args.convert_to_actor))
-                                   if chosen) + (("--voices", args.voices) if args.voices else ()),
+                                   if chosen) + ("--voices", args.voices),
                              speaker_model_cache=args.model_cache.absolute())
     if (note := gender_readiness()) is not None:
         logging.warning(note)

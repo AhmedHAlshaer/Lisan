@@ -30,7 +30,7 @@ class LocalModelTests(unittest.TestCase):
 
             checkpoint = cache / local.REPLICA_HARF_EG
             checkpoint.mkdir(parents=True)
-            for name in local.REPLICA_HARF_EG_FILES:
+            for name in local.REPLICA_FILES:
                 (checkpoint / name).touch()
             model, _ = local.local_models(cache, provider="omnivoice", dialect="egyptian")
             self.assertIs(model, replica.return_value)
@@ -47,7 +47,7 @@ class LocalModelTests(unittest.TestCase):
         loaded = mock.Mock()
 
         def replica_loader(checkpoint, *_):
-            missing = [name for name in local.REPLICA_HARF_EG_FILES if not (checkpoint / name).is_file()]
+            missing = [name for name in local.REPLICA_FILES if not (checkpoint / name).is_file()]
             if missing:
                 raise OSError(f"missing {missing}")
             return loaded
@@ -66,11 +66,62 @@ class LocalModelTests(unittest.TestCase):
             self.assertIs(model, lahgtna.return_value)
             replica.assert_not_called()
 
-            for name in local.REPLICA_HARF_EG_FILES:
+            for name in local.REPLICA_FILES:
                 (checkpoint / name).touch()
             model, _ = local.local_models(Path(folder), provider="omnivoice", dialect="egyptian")
             self.assertIs(model, loaded)
             replica.assert_called_once_with(checkpoint, Path(folder) / local.AUDIO_TOKENIZER, mock.ANY)
+
+    def test_saudi_replica_is_preferred_for_saudi_omnivoice(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber") as transcriber, \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfSA") as replica:
+            cache = Path(folder)
+            checkpoint = cache / ("hub/models--tokenaii--Replica-Harf-SA/snapshots/"
+                                  "f7f8ce850894738f97a8b818f660d09f6a02b351")
+            checkpoint.mkdir(parents=True)
+            for name in local.REPLICA_FILES:
+                (checkpoint / name).touch()
+
+            model, transcribe = local.local_models(cache, provider="omnivoice", dialect="saudi")
+            self.assertIs(model, replica.return_value)
+            self.assertIs(transcribe, transcriber.return_value)
+            replica.assert_called_once_with(checkpoint, cache / local.AUDIO_TOKENIZER, transcribe.transcribe)
+
+            override = cache / "custom"
+            model, _ = local.local_models(cache, override, "omnivoice", dialect="saudi")
+            self.assertIs(model, lahgtna.return_value)
+            self.assertEqual(lahgtna.call_args.args[0], override)
+            replica.assert_called_once()
+
+    def test_missing_or_incomplete_saudi_replica_snapshot_falls_back_to_lahgtna(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(sys.modules, {"torch": mock.Mock()}), \
+                mock.patch.dict(local.os.environ), \
+                mock.patch.object(local, "load_transcriber"), \
+                mock.patch.object(local, "OmniVoice") as lahgtna, \
+                mock.patch.object(local, "ReplicaHarfSA") as replica:
+            cache = Path(folder)
+            checkpoint = cache / local.REPLICA_HARF_SA
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="saudi")
+            self.assertIs(model, lahgtna.return_value)
+            self.assertEqual(lahgtna.call_args.args[0], cache / local.OMNIVOICE)
+
+            checkpoint.mkdir(parents=True)
+            for name in ("model.safetensors", "config.json"):
+                (checkpoint / name).touch()
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="saudi")
+            self.assertIs(model, lahgtna.return_value)
+            self.assertEqual(lahgtna.call_args.args[0], cache / local.OMNIVOICE)
+            replica.assert_not_called()
+
+            for name in local.REPLICA_FILES:
+                (checkpoint / name).touch()
+            model, _ = local.local_models(cache, provider="omnivoice", dialect="saudi")
+            self.assertIs(model, replica.return_value)
 
 
 def audio(path):
