@@ -108,12 +108,10 @@ def main():
         provider = Phrased(provider)  # below conversion, so a hesitant line's phrases convert as one take
         media_end = args.media_end
         genders = saved_genders(args.speaker_genders, review)
-        classify = None
-        if args.voices == "actors" and args.source_wav is not None and genders != {}:
+        if args.voices == "actors" and args.source_wav is not None and genders is None:
+            # Without saved genders, classify the source for speakers who need a designed fallback.
             classify = optional_classifier(args.cache)
-            if genders is None:
-                # Standalone invocations without a cache still classify once for both uses.
-                genders = source_genders(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
+            genders = source_genders(args.source_wav, review, classify, separated_dialogue=args.separated_dialogue)
         voices = designed_voices(args, review, provider,
                                  only=None if args.voices == "designed" else too_little, genders=genders)
         if not hasattr(provider, "use_voices"):
@@ -127,9 +125,6 @@ def main():
                                                       skip=() if args.convert_to_actor else set(voices))
             validate_references(references, review, args.job_dir)
             validate_references(alternates, review, args.job_dir)
-        matches_voice = None
-        if classify is not None and genders:
-            matches_voice = voice_check(args.source_wav, review, classify, skip=set(voices), genders=genders)
         converter = None
         if args.convert_to_actor:
             try:
@@ -144,7 +139,7 @@ def main():
             generation_started = perf_counter()
             manifest = generate_takes(args.job_dir, review, args.dialect, adapted, references, provider,
                                       transcribe, alternate_references=alternates,
-                                      voiced_speakers=set(voices), matches_voice=matches_voice,
+                                      voiced_speakers=set(voices),
                                       conversion_unavailable=args.convert_to_actor and converter is None,
                                       retake_inputs=retake_inputs, media_end=media_end)
             screened_at = perf_counter()
@@ -166,7 +161,7 @@ def main():
                     screened_lines = len(manifest["takes"]) + len(manifest["failures"])
                     manifest = fit_screened_takes(
                         args.job_dir, review, manifest, provider=provider, transcribe=transcribe,
-                        matches_voice=matches_voice, inputs=retake_inputs, first_pass=first_pass,
+                        inputs=retake_inputs, first_pass=first_pass,
                         deadline=stage_started + elapsed + allowance, hard_stop=managed,
                         folder=args.job_dir / ("timing-" + output.parent.name) if managed else None,
                         sidecar_path=sidecar_path,

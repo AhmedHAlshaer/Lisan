@@ -1,4 +1,5 @@
 import copy
+import json
 import struct
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from app.voice.generate import TakeError, Strategy, generate_takes, transcribe_once
 from unittest import mock
 
-from app.voice import local
+from app.voice import __main__ as voice_cli, local
 from app.voice.local import chatterbox_settings, omnivoice_options, spoken_text
 from app.voice.manifest import read_manifest, validate_references, write_manifest
 from app.voice.references import extract_references, extract_reference_sets
@@ -124,10 +125,10 @@ class LocalModelTests(unittest.TestCase):
             self.assertIs(model, replica.return_value)
 
 
-def audio(path):
+def audio(path, seconds=0.5):
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
-        stream.writeframes(struct.pack("<hh", -100, 100) * 2000)
+        stream.writeframes(struct.pack("<hh", -100, 100) * round(seconds * 4000))
 
 
 def inputs():
@@ -150,6 +151,44 @@ def inputs():
         {"speakerId": "b", "start": 3, "end": 4, "audioPath": "b.wav"},
     ]
     return review, adapted, refs
+
+
+class VoiceCLITests(unittest.TestCase):
+    def test_actor_clone_is_kept_despite_a_confident_other_gender_verdict(self):
+        review, adapted, _ = inputs()
+        review["turns"] = [dict(review["turns"][0], end=4)]
+        adapted["lines"] = [dict(adapted["lines"][0], end=4)]
+
+        class Provider:
+            name = "omnivoice"
+
+            def synthesize(self, _line, reference, _dialect, _attempt, path, *, strategy):
+                if not reference.is_file():
+                    raise AssertionError("Expected an actor reference")
+                audio(path)
+                return StopReason.COMPLETE
+
+        classifier = mock.Mock(return_value={"male": 0.01, "female": 0.99})
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            source = job / "source.wav"
+            audio(source, seconds=4)
+            (job / "review.json").write_text(json.dumps(review))
+            (job / "adapted.json").write_text(json.dumps(adapted))
+            (job / "genders.json").write_text(json.dumps({"a": "male"}))
+            argv = ["voice", str(job), str(job / "review.json"), "palestinian", str(job / "adapted.json"),
+                    "--source-wav", str(source), "--speaker-genders", str(job / "genders.json"),
+                    "--voices", "actors", "--no-timing-fit"]
+            with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(voice_cli, "local_models", return_value=(Provider(), lambda _: "بدنا نخيم هون")), \
+                    mock.patch.object(voice_cli, "load_gender_classifier", return_value=classifier), \
+                    mock.patch("builtins.print"):
+                voice_cli.main()
+            manifest = json.loads((job / "voice.json").read_text())
+
+        self.assertEqual(manifest["failures"], [])
+        self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
+        classifier.assert_not_called()
 
 
 class TranscribeOnceTests(unittest.TestCase):

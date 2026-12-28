@@ -461,9 +461,9 @@ class GenderPipelineTest(unittest.TestCase):
                 redirect_stdout(StringIO()), patch("sys.stderr", new_callable=StringIO):
             with self.assertRaises(SystemExit):
                 voice_cli.main()
-        # Both speakers have too little speech to copy, so both are designed and both checked.
+        # Both speakers have too little speech to copy, so source genders inform their designed fallbacks.
         self.assertEqual(len(heard), len(self.review["turns"]), "one gender pass over the source turns")
-        self.assertIsNotNone(takes.call_args.kwargs["matches_voice"])
+        self.assertIsNone(takes.call_args.kwargs.get("matches_voice"))
 
     def test_voice_cli_designs_from_saved_genders_without_loading_classifier(self):
         provider, voices = self.design_from_saved_genders(GENDERS)
