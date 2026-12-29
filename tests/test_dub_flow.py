@@ -219,6 +219,50 @@ class DubFlowTest(unittest.TestCase):
             self.assertEqual(request(server, "GET", result["videoUrl"])[0], 404)
             self.assertEqual(request(server, "POST", route, {"dialect": "egyptian", "reviewRevision": 1})[0], 409)
 
+    def test_dialect_voice_options_control_screening_and_checkpoint_reuse(self):
+        review = sample_review(ORIGINAL)
+        turn = review["turns"][0]
+        shared_options = ("--clean-references", "--voices", "actors")
+        egyptian_options = ("--convert-to-actor", "--voices", "designed")
+        runtime = LocalStages(Path(sys.executable), "omnivoice", Path(sys.executable), None,
+                              voice_options=shared_options,
+                              dialect_voice_options={"egyptian": egyptian_options})
+
+        for dialect in ("egyptian", "palestinian", "saudi"):
+            expected = egyptian_options if dialect == "egyptian" else shared_options
+            identity = source_identity(review, dialect)
+            adapted = {**identity, "lines": [
+                {**line_identity(turn), "text": "رايح فين", "issues": []}
+            ]}
+            providers = iter(("omnivoice", "omnivoice+seed-vc"))
+
+            def screen(python, stage, job, review_path, requested_dialect, adaptation, *options, timeout):
+                self.assertEqual(requested_dialect, dialect)
+                self.assertEqual(options[-len(expected):], expected)
+                provider = next(providers)
+                path = f"{provider}.wav"
+                (job / path).write_bytes(b"take")
+                take = dict(turnId=turn["id"], speakerId=adapted["lines"][0]["speakerId"],
+                            start=turn["start"], end=turn["end"], audioPath=path, duration=1,
+                            provider=provider, checks=["fits_cue"])
+                output = options[options.index("--output") + 1]
+                write_manifest(job / output, {**identity, "takes": [take], "failures": []},
+                               review, dialect, adapted, job)
+
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(LocalStages, "run", side_effect=screen) as run:
+                job = Path(tmp)
+                first = runtime.voice(job, job / "source.wav", review, dialect, adapted)
+                second = runtime.voice(job, job / "source.wav", review, dialect, adapted)
+                third = runtime.voice(job, job / "source.wav", review, dialect, adapted)
+                self.assertEqual(second, third)
+                if dialect == "egyptian":
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(second["takes"][0]["provider"], "omnivoice+seed-vc")
+                else:
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(first, second)
+
     def test_voice_retry_keeps_screened_progress_and_invalidates_changed_wording(self):
         review = sample_review(ORIGINAL)
         turns = review["turns"]

@@ -1,8 +1,9 @@
 """Convert each take's voice to its actor's with Seed-VC, when it is installed.
 
 The voice provider still chooses the wording, timing and pronunciation (for example a
-designed voice that speaks the dialect); Seed-VC then changes only the timbre to the
-actor's sample. Seed-VC runs in its own runtime, so this talks to a worker process.
+designed voice that speaks the dialect). Seed-VC uses the actor's timbre and baseline
+pitch, with a pitch offset from the original cue when available. It runs in its own
+runtime, so this talks to a worker process.
 Any failure, including a worker that stops answering or a converted take that no
 longer says its line, keeps the unconverted take.
 """
@@ -99,7 +100,10 @@ class ConvertToActor:
     """
 
     def __init__(self, provider, python, seed_vc, log_path, *, start_timeout=START_TIMEOUT,
-                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_converted_take, keeps_words=None):
+                 take_timeout=TAKE_TIMEOUT, popen=subprocess.Popen, convert=write_converted_take, keeps_words=None,
+                 source_wav=None, turn_bounds=None):
+        self.source_wav = Path(source_wav).resolve() if source_wav is not None else None
+        self.turn_bounds = turn_bounds or {}
         self.provider = provider
         self.keeps_words = keeps_words
         self.converted = False
@@ -160,9 +164,12 @@ class ConvertToActor:
     def convert(self, path, reference, line, stop, seed):
         """Replace the take at `path` with its converted copy; return whether that happened."""
         converted = path.with_name(path.stem + "-actor.wav")
+        job = {"source": str(path), "target": str(reference), "output": str(converted), "seed": seed}
+        bounds = self.turn_bounds.get(line.get("turnId"))
+        if self.source_wav is not None and bounds is not None:
+            job.update(original=str(self.source_wav), start=bounds[0], end=bounds[1])
         try:
-            self.worker.stdin.write(json.dumps({"source": str(path), "target": str(reference),
-                                                "output": str(converted), "seed": seed}) + "\n")
+            self.worker.stdin.write(json.dumps(job) + "\n")
             self.worker.stdin.flush()
         except OSError as error:
             logging.warning("Voice conversion stopped (%s); keeping the unconverted takes.", error)

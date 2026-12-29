@@ -130,7 +130,10 @@ def main():
             try:
                 converter = provider = ConvertToActor(provider, args.seedvc_python, args.seed_vc,
                                                       job_path(args.job_dir, "conversion.log"),
-                                                      keeps_words=says_its_line(transcribe))
+                                                      keeps_words=says_its_line(transcribe),
+                                                      source_wav=args.source_wav,
+                                                      turn_bounds={turn["id"]: (turn["start"], turn["end"])
+                                                                   for turn in review["turns"]})
             except (OSError, RuntimeError) as error:
                 print(f"Voice conversion unavailable ({error}); unconverted takes will be marked voice not matched.")
         enabled = not timing_disabled(args)

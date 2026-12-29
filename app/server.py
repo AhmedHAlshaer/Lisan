@@ -522,13 +522,24 @@ def make_parser():
     parser.add_argument("--voice-provider", choices=("chatterbox", "omnivoice"), default="omnivoice")
     parser.add_argument("--export-python", type=Path, default=Path(sys.executable))
     parser.add_argument("--separator-model", type=Path)
-    parser.add_argument("--clean-references", action=argparse.BooleanOptionalAction, default=True,
-                        help="remove music and noise from the actors' samples first (needs ClearerVoice)")
-    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=False,
-                        help="convert every take's voice to its actor's; without Seed-VC the takes stay as voiced")
-    parser.add_argument("--voices", choices=("actors", "designed"), default="actors",
-                        help="which voice speaks each line (default: actors)")
+    parser.add_argument("--clean-references", action=argparse.BooleanOptionalAction, default=None,
+                        help="remove music and noise from the actors' samples first (default: on except for Egyptian)")
+    parser.add_argument("--convert-to-actor", action=argparse.BooleanOptionalAction, default=None,
+                        help="convert every take's voice to its actor's with Seed-VC (default: on for Egyptian)")
+    parser.add_argument("--voices", choices=("actors", "designed"),
+                        help="which voice speaks each line (default: designed for Egyptian, actors otherwise)")
     return parser
+
+
+def voice_cli_options(args, *, clean_references, convert_to_actor, voices):
+    clean = clean_references if args.clean_references is None else args.clean_references
+    convert = convert_to_actor if args.convert_to_actor is None else args.convert_to_actor
+    options = ()
+    if clean:
+        options += ("--clean-references",)
+    if convert:
+        options += ("--convert-to-actor",)
+    return options + ("--voices", args.voices or voices)
 
 
 def main():
@@ -540,10 +551,11 @@ def main():
                              args.separator_model.absolute() if args.separator_model else None,
                              fallback_python.absolute() if fallback_python.is_file() else None, fallback,
                              args.review_dir.absolute() / "names",
-                             tuple(option for option, chosen in (("--clean-references", args.clean_references),
-                                                                 ("--convert-to-actor", args.convert_to_actor))
-                                   if chosen) + ("--voices", args.voices),
-                             speaker_model_cache=args.model_cache.absolute())
+                             voice_options=voice_cli_options(
+                                 args, clean_references=True, convert_to_actor=False, voices="actors"),
+                             speaker_model_cache=args.model_cache.absolute(),
+                             dialect_voice_options={"egyptian": voice_cli_options(
+                                 args, clean_references=False, convert_to_actor=True, voices="designed")})
     if (note := gender_readiness()) is not None:
         logging.warning(note)
 

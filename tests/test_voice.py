@@ -635,7 +635,7 @@ class VoiceStageTests(unittest.TestCase):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "انا مش رايح البيت النهارده"
         dropped = (1.0, "انا رايح البيت النهارده")
-        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+        with mock.patch(f"{__name__}.inputs", return_value=(review, adapted, refs)):
             _, missing = self.run_line_attempts([dropped] * 3)
             _, kept = self.run_line_attempts([dropped, (0.8, "انا مش رايح البيت"), dropped])
         self.assertEqual(missing["takes"], [])
@@ -965,7 +965,7 @@ class VoiceStageTests(unittest.TestCase):
     def test_a_held_scripted_reaction_passes_but_a_cut_one_stays_in_english(self):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "آه؟"
-        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+        with mock.patch(f"{__name__}.inputs", return_value=(review, adapted, refs)):
             _, kept = self.run_line_attempts([(1.0, "آهههه")] * 3)
             _, cut = self.run_line_attempts([(1.0, "آ")] * 3)
         self.assertEqual([take["turnId"] for take in kept["takes"]], ["t1"])
@@ -984,7 +984,7 @@ class VoiceStageTests(unittest.TestCase):
     def test_scripted_hum_with_an_alternate_spelling_is_kept_strictly(self):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "همم؟"
-        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+        with mock.patch(f"{__name__}.inputs", return_value=(review, adapted, refs)):
             _, manifest = self.run_line_attempts([(1.0, "ممم")] * 3)
         self.assertEqual([take["turnId"] for take in manifest["takes"]], ["t1"])
         self.assertIn("asr_confirmed_ending", manifest["takes"][0]["checks"])
@@ -994,7 +994,7 @@ class VoiceStageTests(unittest.TestCase):
     def test_an_unrelated_reaction_stays_in_english(self):
         review, adapted, refs = inputs()
         adapted["lines"][0]["text"] = "آهههه؟"
-        with mock.patch("test_voice.inputs", return_value=(review, adapted, refs)):
+        with mock.patch(f"{__name__}.inputs", return_value=(review, adapted, refs)):
             _, manifest = self.run_line_attempts([(1.0, "ياه")] * 3)
         self.assertEqual(manifest["takes"], [])
         self.assertEqual([row["turnId"] for row in manifest["failures"]], ["t1"])
