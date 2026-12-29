@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 import subprocess
@@ -144,17 +145,25 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual((self.root / "conversion.log").read_text().splitlines(),
                          ["conversion seed: 4", "conversion seed: 0", "conversion seed: 0"])
 
-    def test_worker_receives_cue_bounds_and_replacement_keeps_take_format(self):
+    def test_worker_receives_cue_bounds(self):
         original = self.root / "original.wav"
-        write_wav(self.actor, 90, rate=44100)
-        converter = self.wrap("ok", convert=write_converted_take, source_wav=original,
-                              turn_bounds={"t1": (1.25, 2.5)})
+        converter = self.wrap("ok", source_wav=original, turn_bounds={"t1": (1.25, 2.5)})
         stdin = mock.Mock(wraps=converter.worker.stdin)
         with mock.patch.object(converter.worker, "stdin", stdin):
             take = self.root / "converted.wav"
             converter.synthesize({"turnId": "t1", "slotEnd": 4}, self.actor, "saudi", 1, take, strategy=None)
             job = json.loads(stdin.write.call_args.args[0])
         self.assertEqual((job["original"], job["start"], job["end"]), (str(original.resolve()), 1.25, 2.5))
+        self.assertEqual(first_byte(take), 9)
+        self.assertTrue(converter.converted)
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy") and importlib.util.find_spec("soundfile"),
+                         "SciPy and soundfile are unavailable in this Python runtime")
+    def test_replacement_keeps_take_format(self):
+        write_wav(self.actor, 90, rate=44100)
+        converter = self.wrap("ok", convert=write_converted_take)
+        take = self.root / "converted.wav"
+        converter.synthesize({"turnId": "t1"}, self.actor, "saudi", 1, take, strategy=None)
         with wave.open(str(take), "rb") as wav:
             self.assertEqual((wav.getframerate(), wav.getnframes()), (8000, 100))
         self.assertGreater(first_byte(take), 1)
