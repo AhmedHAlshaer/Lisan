@@ -107,7 +107,7 @@ class LocalStages:
     fallback_provider: str | None = None
     # Where the names found in each transcript are kept, so every dialect uses the same ones.
     names_dir: Path | None = None
-    # Extra voice CLI settings for every dub, for example ("--clean-references",).
+    # Default extra voice CLI settings for a dub, for example ("--clean-references",).
     voice_options: tuple = ()
     # The analysis model cache, whose ECAPA speaker model confirms each line before export tone-matches it.
     speaker_model_cache: Path | None = None
@@ -116,6 +116,11 @@ class LocalStages:
     unsaved_genders: dict = field(default_factory=dict, init=False, repr=False, compare=False)
     # Uploads whose original could not be separated at full band this session; a restart tries again.
     unseparated: set = field(default_factory=set, init=False, repr=False, compare=False)
+
+    dialect_voice_options: dict[str, tuple] = field(default_factory=dict)
+
+    def voice_options_for(self, dialect):
+        return self.dialect_voice_options.get(dialect, self.voice_options)
 
     @staticmethod
     def unavailable_reason():
@@ -285,7 +290,7 @@ class LocalStages:
             for take in voice["takes"]:
                 turn_id = take["turnId"]
                 # Older checkpoints may contain a silent conversion fallback.
-                conversion_tracked = ("--convert-to-actor" not in self.voice_options
+                conversion_tracked = ("--convert-to-actor" not in self.voice_options_for(dialect)
                                       or take["provider"].endswith("+seed-vc"))
                 if (conversion_tracked and VOICE_NOT_MATCHED not in take["checks"]
                         and turn_id not in invalidated and confirmed.get(turn_id) == previous[turn_id]
@@ -378,7 +383,7 @@ class LocalStages:
                          "--source-wav", wav, "--provider", provider,
                          "--speaker-genders", gender_input, "--stage-timeout", str(VOICE_STAGE_TIMEOUT),
                          "--output", str(output.relative_to(job)), *pitch_options, *media_options,
-                         *self.voice_options, timeout=VOICE_STAGE_TIMEOUT)
+                         *self.voice_options_for(dialect), timeout=VOICE_STAGE_TIMEOUT)
                 screened = manifest.read_manifest(output, review, dialect, pending, job)
             except ValueError:
                 checkpoint = Path(work) / "screened.json"
