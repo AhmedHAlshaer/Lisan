@@ -449,6 +449,8 @@ runTest("demo UI enables all dialects and uses an isolated language chip", () =>
     context,
   ), "egyptian,palestinian,saudi");
   const html = readStatic("index.html");
+  assert.match(html, /<title>Lisan<\/title>/);
+  assert.match(html, /<span>Lisan<\/span>/);
   assert.match(html, /id="hero-dialect">Arabic<\/em>/);
   assert.match(html, /id="upload-thumb"[^>]*preload="auto"/);
   assert.match(html, /id="live-lang-chip"><span dir="ltr">English<\/span> .*aria-hidden="true".*dir="rtl" lang="ar"/);
