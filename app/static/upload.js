@@ -89,7 +89,6 @@ const fileMeta = document.querySelector("#file-meta");
 const readyBadge = document.querySelector("#ready-badge");
 const uploadRetry = document.querySelector("#upload-retry");
 const uploadStatus = document.querySelector("#upload-status");
-const heroDialect = document.querySelector("#hero-dialect");
 const dialectCards = document.querySelector("#dialect-cards");
 const quickStartButton = document.querySelector("#quick-start");
 const editTools = document.querySelector("#edit-tools");
@@ -124,7 +123,6 @@ function setReadyState(mode) {
 
 function updateDialectUi() {
   const dialect = findDialect(activeDialectId);
-  heroDialect.textContent = dialect.fullName;
   quickStartButton.textContent = `Dub it into ${dialect.fullName} →`;
   for (const card of dialectCards.querySelectorAll("button[data-dialect]")) {
     const selected = card.dataset.dialect === dialect.id;
