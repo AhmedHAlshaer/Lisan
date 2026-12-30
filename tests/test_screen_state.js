@@ -1,4 +1,7 @@
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
 const {
   STEPS,
   decideScreenState,
@@ -421,6 +424,68 @@ runTest("manual dub result names each accepted line that needs review, with its 
     + "Check this line at 0.00 s: gender unknown, Arabic may use masculine forms.");
   assert.equal(reviewSummary([], SAMPLE_SCRIPT), "");
   assert.equal(reviewSummary(undefined, SAMPLE_SCRIPT), "");
+});
+
+runTest("demo UI enables all dialects and uses an isolated language chip", () => {
+  const readStatic = (name) => readFileSync(path.join(__dirname, "../app/static", name), "utf8");
+  const element = () => ({
+    addEventListener() {},
+    append() {},
+    replaceChildren() {},
+    querySelectorAll() { return []; },
+    dataset: {},
+  });
+  const context = vm.createContext({
+    document: {
+      addEventListener() {},
+      querySelector: element,
+      createElement: element,
+    },
+    window: { LCScreenState: require("../app/static/screen-state.js") },
+  });
+  vm.runInContext(readStatic("upload.js"), context);
+  assert.equal(vm.runInContext(
+    'window.LC.DIALECTS.filter(({ready}) => ready).map(({id}) => id).join(",")',
+    context,
+  ), "egyptian,palestinian,saudi");
+  const html = readStatic("index.html");
+  assert.match(html, /id="upload-thumb"[^>]*preload="auto"/);
+  assert.match(html, /id="live-lang-chip"><span dir="ltr">English<\/span> .*aria-hidden="true".*dir="rtl" lang="ar"/);
+  assert.match(html, /id="result-new-video">&larr; Try another dialect or video/);
+
+  vm.runInContext(readStatic("quick.js"), context);
+  vm.runInContext(`
+    stepClock.set("listening", { start: 1000, end: 1999 });
+    stepClock.set("voicing", { start: 1000, end: 2000 });
+  `, context);
+  assert.equal(vm.runInContext('stepElapsedText("listening")', context), "");
+  assert.equal(vm.runInContext('stepElapsedText("voicing")', context), "0:01");
+
+  vm.runInContext(`
+    const switches = [];
+    let renderedDialects;
+    showScreen = (screen) => { currentScreen = screen; };
+    renderNames = () => {};
+    switchLanguage = (dialect) => {
+      switches.push(dialect);
+      activeResultDialect = playing = dialect;
+    };
+    renderResultPlayer = (snapshot) => {
+      renderedDialects = snapshot.dialects.map(({ dialect }) => dialect).join(",");
+    };
+    for (const dialect of ["egyptian", "palestinian", "saudi"]) {
+      requestedDialect = dialect;
+      currentScreen = "dubbing";
+      playing = "english";
+      activeResultDialect = null;
+      applySnapshot({
+        step: "done",
+        dialects: [{ dialect, step: "done", videoUrl: "/media/" + dialect }],
+      });
+    }
+  `, context);
+  assert.equal(vm.runInContext('switches.join(",")', context), "egyptian,palestinian,saudi");
+  assert.equal(vm.runInContext('renderedDialects', context), "egyptian,palestinian,saudi");
 });
 
 if (!process.exitCode) {

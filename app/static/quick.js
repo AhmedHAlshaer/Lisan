@@ -93,6 +93,8 @@ let pollFailed = false;
 let pollStatus = null;
 let lastSnapshot = null;
 let activeResultDialect = null;
+let requestedDialect = null;
+const finishedDialects = new Map();
 let playing = "english";
 let shownNames = "";
 let savedNames = {};
@@ -219,6 +221,10 @@ function currentDuration() {
 
 function activeRun(snapshot) {
   if (!snapshot?.dialects?.length) return null;
+  if (currentScreen === "dubbing") {
+    const requestedRun = snapshot.dialects.find((run) => run.dialect === requestedDialect);
+    if (requestedRun) return requestedRun;
+  }
   if (activeResultDialect) {
     const match = snapshot.dialects.find((run) => run.dialect === activeResultDialect && run.videoUrl);
     if (match) return match;
@@ -259,6 +265,7 @@ function stepElapsedText(key) {
   const entry = stepClock.get(key);
   if (!entry) return "";
   const elapsed = ((entry.end ?? Date.now()) - entry.start) / 1000;
+  if (entry.end != null && elapsed < 1) return "";
   return window.LC.formatClock(elapsed);
 }
 
@@ -278,6 +285,17 @@ function stepDetail(key, snapshot, dialect, state) {
   return "Music and effects kept from the original";
 }
 
+function setDirectionalChip(chip, english, arabic) {
+  const source = document.createElement("span");
+  source.dir = "ltr";
+  source.textContent = english;
+  const arrow = document.createElement("span");
+  arrow.className = "chip-arrow";
+  arrow.setAttribute("aria-hidden", "true");
+  arrow.textContent = "→";
+  chip.replaceChildren(source, arrow, window.LC.makeArabic(arabic));
+}
+
 function renderDubbing(snapshot, screenState) {
   const run = activeRun(snapshot);
   const dialect = window.LC.findDialect(run?.dialect || window.LC.selectedDialect().id);
@@ -292,7 +310,7 @@ function renderDubbing(snapshot, screenState) {
   dubbingSub.textContent = active
     ? `${clipName} · Running on this Mac`
     : `${clipName} · Stopped`;
-  liveLangChip.replaceChildren("English → ", window.LC.makeArabic(dialect.arabic));
+  setDirectionalChip(liveLangChip, "English", dialect.arabic);
 
   dubbingSteps.replaceChildren(...progress.states.map(({ key, state }, index) => {
     const row = document.createElement("div");
@@ -730,7 +748,7 @@ function renderNames(snapshot, screenState) {
     chip.type = "button";
     chip.className = "chip chip-btn";
     chip.title = `Edit Arabic name for ${english}`;
-    chip.append(`${english} → `, window.LC.makeArabic(arabic));
+    setDirectionalChip(chip, english, arabic);
     chip.addEventListener("click", () => openNamesEditor(true));
     return chip;
   }));
@@ -795,20 +813,31 @@ quickNames.addEventListener("submit", async (event) => {
 });
 
 function applySnapshot(snapshot, { preserveScreen = false } = {}) {
-  lastSnapshot = snapshot;
+  if (snapshot.stale) finishedDialects.clear();
+  for (const run of snapshot.dialects || []) {
+    if (run.videoUrl) finishedDialects.set(run.dialect, run);
+  }
   pollFailed = false;
   pollStatus = null;
   polling = Boolean(snapshot.running);
   const screenState = currentScreenState(snapshot, preserveScreen);
+  if (screenState.screen === "result" && screenState.producedVideo && !snapshot.stale) {
+    const dialects = new Map(finishedDialects);
+    for (const run of snapshot.dialects || []) dialects.set(run.dialect, run);
+    snapshot = {
+      ...snapshot,
+      dialects: window.LC.DIALECTS.map(({ id }) => dialects.get(id)).filter(Boolean),
+    };
+  }
+  lastSnapshot = snapshot;
   showScreen(screenState.screen);
   renderNames(snapshot, screenState);
 
   if (screenState.screen === "result") {
     const finished = (snapshot.dialects || []).filter((run) => run.videoUrl);
-    const first = finished[0];
-    if (first && playing === "english" && !activeResultDialect) {
-      activeResultDialect = first.dialect;
-      switchLanguage(first.dialect, first.videoUrl);
+    const target = finished.find((run) => run.dialect === requestedDialect) || finished[0];
+    if (target && playing === "english" && !activeResultDialect) {
+      switchLanguage(target.dialect, target.videoUrl);
     }
     renderResultPlayer(snapshot, screenState);
   } else if (screenState.screen === "dubbing") {
@@ -870,6 +899,7 @@ function resumePoll() {
 async function startQuickDub() {
   if (!quickUrl) return;
   const dialect = window.LC.selectedDialect();
+  requestedDialect = dialect.id;
   clearTimeout(pollTimer);
   polling = true;
   pollFailed = false;
@@ -1048,6 +1078,8 @@ document.addEventListener("video-prepared", (event) => {
   clipName = event.detail.name || "";
   clipDuration = event.detail.duration || 0;
   lastSnapshot = null;
+  requestedDialect = null;
+  finishedDialects.clear();
   activeResultDialect = null;
   playing = "english";
   shownNames = "";

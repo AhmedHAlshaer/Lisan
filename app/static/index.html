@@ -51,7 +51,7 @@
               <label class="ghost file-choice" for="video-file">Choose MP4</label>
               <small>30&ndash;60 seconds &middot; up to 150 MB</small>
             </div>
-            <video id="upload-thumb" muted playsinline preload="metadata" aria-label="Selected video frame" hidden></video>
+            <video id="upload-thumb" muted playsinline preload="auto" aria-label="Selected video frame" hidden></video>
             <span class="badge" id="thumb-badge" hidden></span>
             <label class="thumb-replace" id="thumb-replace" for="video-file" hidden>Change video</label>
           </div>
@@ -90,7 +90,7 @@
         <div class="card live">
           <div class="live-head">
             <span class="label">Live script</span>
-            <span class="chip" id="live-lang-chip">English &rarr; <span class="ar" dir="rtl" lang="ar">مصري</span></span>
+            <span class="chip" id="live-lang-chip"><span dir="ltr">English</span> <span class="chip-arrow" aria-hidden="true">&rarr;</span> <span class="ar" dir="rtl" lang="ar">مصري</span></span>
           </div>
           <div class="live-empty" id="live-empty">
             Listening to the English dialogue&hellip; Lines will appear here as soon as transcription finishes.
@@ -148,7 +148,7 @@
           <p class="message error" id="result-playback-error" role="status" hidden></p>
           <div class="result-footer">
             <button type="button" class="ghost" id="result-redub" hidden>Dub it again</button>
-            <button type="button" class="ghost" id="result-new-video">&larr; Dub another video</button>
+            <button type="button" class="ghost" id="result-new-video">&larr; Try another dialect or video</button>
           </div>
         </div>
 

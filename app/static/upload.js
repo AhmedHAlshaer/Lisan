@@ -14,7 +14,7 @@ const LC_DIALECTS = Object.freeze([
     fullName: "Palestinian Arabic",
     arabic: "فلسطيني",
     detail: "Everyday Palestinian · names kept · gender-aware",
-    ready: false,
+    ready: true,
   }),
   Object.freeze({
     id: "saudi",
@@ -22,7 +22,7 @@ const LC_DIALECTS = Object.freeze([
     fullName: "Saudi Arabic",
     arabic: "سعودي",
     detail: "Everyday Saudi · names kept · gender-aware",
-    ready: false,
+    ready: true,
   }),
 ]);
 
@@ -101,6 +101,7 @@ const playbackError = document.querySelector("#playback-error");
 
 let file = null;
 let thumbObjectUrl = null;
+let thumbnailSeek = null;
 let busy = false;
 
 function setUploadStatus(message, error = false) {
@@ -166,13 +167,25 @@ function showThumbnail(src, duration, speakerCount) {
   dropEmpty.hidden = true;
   uploadThumb.hidden = false;
   thumbReplace.hidden = false;
-  if (uploadThumb.getAttribute("src") !== src) {
+  const current = uploadThumb.getAttribute("src");
+  // Keep the decoded local frame when the upload finishes.
+  const hasLocalFrame = current?.startsWith("blob:") && src.startsWith("/media/")
+    && uploadThumb.readyState >= 2 && !uploadThumb.seeking && uploadThumb.currentTime > 0;
+  if (current !== src && !hasLocalFrame) {
+    thumbnailSeek?.abort();
+    const controller = new AbortController();
+    thumbnailSeek = controller;
+    const seekFrame = () => {
+      const length = uploadThumb.duration;
+      if (uploadThumb.readyState < 1 || !Number.isFinite(length) || length <= 0) return;
+      controller.abort();
+      uploadThumb.currentTime = Math.min(
+        2.5, Math.max(0.5, length * 0.12), length - Math.min(0.101, length / 2),
+      );
+    };
+    uploadThumb.addEventListener("loadedmetadata", seekFrame, { signal: controller.signal });
+    uploadThumb.addEventListener("loadeddata", seekFrame, { signal: controller.signal });
     uploadThumb.src = src;
-    uploadThumb.addEventListener("loadeddata", () => {
-      if (Number.isFinite(uploadThumb.duration) && uploadThumb.duration > 0.2) {
-        uploadThumb.currentTime = Math.min(0.5, uploadThumb.duration * 0.1);
-      }
-    }, { once: true });
   }
   const badgeParts = [];
   if (Number.isFinite(duration) && duration > 0) badgeParts.push(formatClock(duration));
