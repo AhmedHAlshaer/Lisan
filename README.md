@@ -1,8 +1,10 @@
-# Language-Converter
+# Lisan
+
+Local English-to-Arabic video dubbing for macOS across **Egyptian**, **Palestinian**, and **Saudi** dialects — preserving each actor's voice and emotional delivery while keeping the original music and sound effects untouched.
 
 ## Local speaker assignment
 
-On the Mac running Language Converter, install the offline NVIDIA Sortformer v2.1 runtime once with `tools/install-sortformer.sh` (Swift 6.2+). New analyses then use it automatically. It can label up to four speakers per clip. The model and audio stay on the Mac during analysis.
+On the Mac running Lisan, install the offline NVIDIA Sortformer v2.1 runtime once with `tools/install-sortformer.sh` (Swift 6.2+). New analyses then use it automatically. It can label up to four speakers per clip. The model and audio stay on the Mac during analysis.
 
 ### Speaker gender model
 
